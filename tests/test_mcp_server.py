@@ -162,7 +162,10 @@ def test_the_allowlist_is_reads_estimates_pause_and_offer_proposals_only():
                      "/api/navigate/pass",
                      # A search inside the standing orders the person set; outside them it
                      # only files a request they answer (tests/test_standing_orders.py).
-                     "/api/discover/agent-run")
+                     "/api/discover/agent-run",
+                     # A link to what waits for the person; it approves nothing by itself
+                     # (tests/test_approve_from_link.py).
+                     "/api/approval-links")
     for method, pattern in agent_policy.AGENT_ROUTES:
         assert method == "GET" or pattern in allowed_posts
     assert not agent_policy.agent_may("POST", "/api/offer")

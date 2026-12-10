@@ -51,6 +51,9 @@ AGENT_ROUTES: tuple[tuple[str, str], ...] = (
     # budget, daily count); outside them it only files a request they answer.
     # It can't change the orders or approve a request (sellbird/standing_orders.py).
     ("POST", r"/api/discover/agent-run"),
+    # A link to what waits for the person. It approves nothing by itself: the
+    # page approves only in a browser they marked as theirs (sellbird/approvals.py).
+    ("POST", r"/api/approval-links"),
     ("POST", r"/api/sending/pause"),       # never resume: that's yours
     ("GET", r"/api/company"),
     ("GET", r"/api/offers/accepted"),
@@ -123,6 +126,7 @@ ROUTE_WORDS: tuple[tuple[str, str], ...] = (
     (r"/api/discover/estimate", "Price a search (runs nothing)"),
     (r"/api/standing-orders", "Read your standing orders"),
     (r"/api/discover/agent-run", "Start a search inside your standing orders, or ask you for one"),
+    (r"/api/approval-links", "Make a link to what waits for your approval (it approves nothing)"),
     (r"/api/sending/pause", "Pause all sending"),
     (r"/api/company", "Read your company"),
     (r"/api/offers/accepted", "Read who said yes to your offer"),

@@ -8,6 +8,7 @@
 <!-- First, so the token leaves the address bar before anything else runs. -->
 <script src="/static/auth.js"></script>
 <link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/ikarus.css">
 <link rel="icon" href="/static/sellbird-mark.svg" type="image/svg+xml">
 </head>
 <body>
@@ -73,6 +74,7 @@
 
 <header class="brandrow">
   <a class="brandbtn" href="#today" onclick="goTab('today');return false" aria-label="Sellbird, Today"><span class="logo" role="img" aria-label="Sellbird"></span></a>
+  <span class="idbadge" title="Custom build by Ikarus Delta"><img src="/static/ikarus-delta-mark.png" alt="" width="13" height="15"><span class="lbl">Custom build by <b>Ikarus Delta</b></span></span>
   <button type="button" class="engine" id="header-status" onclick="goTab('controls')" title="Open the engine controls">
     <span class="status-dot stopped" id="header-dot"></span>
     <span id="header-status-text">Checking…</span>
@@ -437,7 +439,7 @@
 <div id="outbox" class="section">
   <div class="section-head">
     <div>
-      <h1 tabindex="-1">Outbound</h1>
+      <div class="headrow"><h1 tabindex="-1">Waiting for you</h1><span class="head-badge"></span></div>
       <p>Emails waiting for you. Read one, decide, move on.</p>
     </div>
     <div class="page-actions" id="outbox-actions"></div>

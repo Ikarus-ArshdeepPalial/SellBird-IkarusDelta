@@ -47,6 +47,7 @@ PID_FILE = PROJECT_ROOT / "data" / "sellbird.pid"
 LOG_FILE = PROJECT_ROOT / "data" / "sellbird.log"
 TOKEN_FILE = PROJECT_ROOT / "data" / "dashboard-token"
 AGENT_TOKEN_FILE = PROJECT_ROOT / "data" / "agent-token"
+APPROVER_DEVICES_FILE = PROJECT_ROOT / "data" / "approver-devices"
 
 
 def _resolve_config_file() -> Path:
@@ -67,6 +68,9 @@ token_store = auth.TokenStore(TOKEN_FILE)
 agent_token_store = auth.TokenStore(AGENT_TOKEN_FILE)
 # Sign-in codes for the agent's browser pane, and the sessions they open.
 pane_sessions = auth.PaneSessions()
+# Browsers the person marked as theirs, for approving from a link (sellbird/approvals.py).
+from sellbird.approvals import ApproverDevices  # noqa: E402
+approver_devices = ApproverDevices(APPROVER_DEVICES_FILE)
 AGENT_ACCESS_KEY = "agent_access"   # 'off' cuts the agent off; anything else is on
 
 
@@ -84,7 +88,8 @@ async def _record_agent_request(method: str, path: str, status: int) -> None:
 
 # Innermost first: the guard (added next) sets the principal before this runs.
 app.add_middleware(agent_policy.AgentPolicy, is_off=_agent_is_off, record=_record_agent_request)
-app.add_middleware(auth.DashboardGuard, store=token_store, agent_store=agent_token_store, panes=pane_sessions)
+app.add_middleware(auth.DashboardGuard, store=token_store, agent_store=agent_token_store,
+                   panes=pane_sessions, approvers=approver_devices)
 
 
 class home_middleware:
@@ -2877,6 +2882,39 @@ async def outbox_approve(item_id: str):
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
 
 
+async def _edit_problem(state, item: dict, subject: str, text: str) -> tuple[str, str]:
+    """(the subject to keep, why the sender would refuse this edit or '').
+
+    The sender re-checks every email before it goes out; an edit it would
+    block is refused now, while the reviewer can still fix it, instead of
+    failing quietly at send time. Content rules only: the recipient isn't
+    something an edit can change."""
+    if item.get("kind") == "reply":
+        # Gmail threads a reply by its subject: a new one would land as a
+        # fresh, unthreaded email to someone who wrote in. Only the body
+        # of a reply is editable; its stored subject is kept exactly.
+        subject = item.get("subject") or ""
+    if not subject.strip() or not text:
+        return subject, "Subject and body are both required."
+    from sellbird.gate import pre_send_check
+    checked = text
+    footer = _compliance_view()["footer"]
+    if item.get("kind") == "sequence" and footer and not text.rstrip().endswith(footer):
+        checked = text.rstrip() + "\n\n" + footer  # as the Sender will send it
+    gate = pre_send_check("reviewer@example.com", subject, checked)
+    from sellbird.email_style import style_problems
+    prospect = await state.get_prospect(item.get("prospect_id") or "")
+    names = [n for n in (getattr(prospect, "company", ""), getattr(prospect, "first_name", ""),
+                         getattr(prospect, "last_name", "")) if n]
+    style = style_problems(subject, text, shape=False, names=names,
+                           kind="reply" if item.get("kind") == "reply" else "cold")
+    if style:
+        return subject, "The sender would hold this: the email " + "; ".join(style)
+    if not gate:
+        return subject, "The sender would have blocked this: " + "; ".join(gate.reasons)
+    return subject, ""
+
+
 @app.post("/api/outbox/{item_id}/edit")
 async def outbox_edit(item_id: str, request: Request):
     """Rewrite a draft awaiting review. Never approves it."""
@@ -2896,41 +2934,9 @@ async def outbox_edit(item_id: str, request: Request):
             return JSONResponse({"success": False,
                                  "message": "Only drafts awaiting review can be edited."},
                                 status_code=409)
-        if item.get("kind") == "reply":
-            # Gmail threads a reply by its subject: a new one would land as a
-            # fresh, unthreaded email to someone who wrote in. Only the body
-            # of a reply is editable; its stored subject is kept exactly.
-            subject = item.get("subject") or ""
-        if not subject.strip() or not text:
-            return JSONResponse({"success": False,
-                                 "message": "Subject and body are both required."},
-                                status_code=400)
-        # The sender re-checks every email before it goes out; an edit it
-        # would block is refused now, while the reviewer can still fix it,
-        # instead of failing quietly at send time. Content rules only: the
-        # recipient isn't something an edit can change.
-        from sellbird.gate import pre_send_check
-        checked = text
-        footer = _compliance_view()["footer"]
-        if item.get("kind") == "sequence" and footer and not text.rstrip().endswith(footer):
-            checked = text.rstrip() + "\n\n" + footer  # as the Sender will send it
-        gate = pre_send_check("reviewer@example.com", subject, checked)
-        from sellbird.email_style import style_problems
-        prospect = await state.get_prospect(item.get("prospect_id") or "")
-        names = [n for n in (getattr(prospect, "company", ""), getattr(prospect, "first_name", ""),
-                             getattr(prospect, "last_name", "")) if n]
-        style = style_problems(subject, text, shape=False, names=names,
-                               kind="reply" if item.get("kind") == "reply" else "cold")
-        if style:
-            return JSONResponse({"success": False,
-                                 "message": "The sender would hold this: the email "
-                                            + "; ".join(style)},
-                                status_code=400)
-        if not gate:
-            return JSONResponse({"success": False,
-                                 "message": "The sender would have blocked this: "
-                                            + "; ".join(gate.reasons)},
-                                status_code=400)
+        subject, problem = await _edit_problem(state, item, subject, text)
+        if problem:
+            return JSONResponse({"success": False, "message": problem}, status_code=400)
         if not await state.edit_outbox_draft(item_id, subject, text):
             return JSONResponse({"success": False,
                                  "message": "Only drafts awaiting review can be edited."},
@@ -3952,7 +3958,6 @@ async def answer_discovery_request(request_id: str, answer: str, request: Reques
     cover. Approving spends money, so it is yours alone; turning one down
     only takes reach away."""
     from sellbird import standing_orders as so
-    from sellbird.config import load_config
     if answer not in ("approve", "reject"):
         return _refuse("Answer approve or reject.", 404)
     if answer == "approve":
@@ -3967,18 +3972,272 @@ async def answer_discovery_request(request_id: str, answer: str, request: Reques
         if answer == "reject":
             await so.answer_request(state, request_id, False, "dashboard")
             return {"success": True, "status": "rejected"}
-        config = load_config()
-        pending = next((r for r in await so.list_requests(state) if r.get("id") == request_id), None)
-        if pending is None or pending.get("status") != "pending":
-            raise so.OrdersError("That request isn't waiting any more.")
-        plan, cap = so.approved_run_args(config, pending)
-        entry = await so.answer_request(state, request_id, True, "dashboard")
+        return await _approve_discovery_request(state, request_id)
     except so.OrdersError as e:
         return _refuse(str(e), 409)
+
+
+async def _approve_discovery_request(state, request_id: str) -> dict:
+    """Approve a waiting search and start it. Callers have checked that the
+    person is asking (_yours_alone, or a remembered browser) and that no run
+    is going. Raises OrdersError when it isn't waiting any more."""
+    from sellbird import standing_orders as so
+    from sellbird.config import load_config
+    config = load_config()
+    pending = next((r for r in await so.list_requests(state) if r.get("id") == request_id), None)
+    if pending is None or pending.get("status") != "pending":
+        raise so.OrdersError("That request isn't waiting any more.")
+    plan, cap = so.approved_run_args(config, pending)
+    entry = await so.answer_request(state, request_id, True, "dashboard")
     await state.set_setting("discovery_paused", "")
     _launch_discovery(state, config, entry["provider"], plan.queries, cap,
                       started_by=so.BY_REQUEST)
     return {"success": True, "status": "approved", "queries": len(plan.queries), "max_spend": cap}
+
+
+# ── Approve from a link (sellbird/approvals.py) ──
+#
+# The agent may make a link; only a remembered browser (or the person's own
+# dashboard sign-in) may approve through one. The guard sets principal
+# "approver" for a remembered browser, and only on /api/approve/ routes.
+
+NOT_REMEMBERED = ("Open this link in the browser you approve with. To mark this browser, open "
+                  "your dashboard link (sellbird dashboard) here once and go to Set up, Limits "
+                  "and rules, Approve from a link.")
+
+
+def _approver_only(request: Request):
+    if getattr(request.state, "principal", "") not in ("approver", "user"):
+        return _refuse(NOT_REMEMBERED, 403)
+    return None
+
+
+@app.get("/approve", response_class=HTMLResponse)
+async def approve_page():
+    return (WEB_DIR / "approve.html").read_text(encoding="utf-8")
+
+
+@app.post("/api/approval-links")
+async def make_approval_link(request: Request):
+    """A link to everything waiting for the person. The agent may make one:
+    the link approves nothing by itself."""
+    from sellbird import approvals
+    state = _state()
+    await state.init_db()
+    by = "agent" if getattr(request.state, "principal", "") == "agent" else "dashboard"
+    link = await approvals.create_link(state, by)
+    if link is None:
+        return {"success": True, "empty": True, "message": "Nothing is waiting for approval."}
+    host = request.headers.get("host") or "127.0.0.1:5555"
+    remembered = len(approver_devices.listing())
+    return {
+        "success": True, "url": f"http://{host}/approve#ref={link['ref']}",
+        "emails": len(link["outbox_ids"]), "searches": len(link["request_ids"]),
+        "expires_at": link["expires_at"], "remembered_browsers": remembered,
+        "note": ("Opens in the browser the person approves with." if remembered else
+                 "No browser is marked for approvals yet: the person does that once from their "
+                 "own dashboard, under Set up, Limits and rules, Approve from a link."),
+    }
+
+
+@app.get("/api/approver")
+async def get_approver_browsers():
+    """Which browsers may approve from a link."""
+    return {"browsers": approver_devices.listing()}
+
+
+@app.get("/api/approve/this-browser")
+async def approver_this_browser(request: Request):
+    """Whether this browser is a remembered one. Under /api/approve/ because
+    that is the only path its cookie is sent to. (Before /api/approve/{ref}.)"""
+    from sellbird import approvals
+    cookie = approvals.cookie_from(request.headers.getlist("cookie"))
+    return {"remembered": approver_devices.check(cookie)}
+
+
+@app.post("/api/approver/remember")
+async def remember_approver_browser(request: Request):
+    """Mark this browser as one the person approves with. Yours alone: a pane
+    the agent opened, or the agent, must never become an approver."""
+    from sellbird import approvals
+    refused = _yours_alone(request)
+    if refused:
+        return refused
+    token = approver_devices.register(request.headers.get("user-agent", ""))
+    state = _state()
+    await state.init_db()
+    await state.log_action("approver_browser_added", "dashboard", {})
+    response = JSONResponse({"success": True, "browsers": len(approver_devices.listing())})
+    response.headers.append("set-cookie", approvals.cookie_header(token))
+    return response
+
+
+@app.post("/api/approver/forget")
+async def forget_approver_browsers(request: Request):
+    """Forget every remembered browser. Takes reach away, so a pane may too."""
+    from sellbird import approvals
+    if getattr(request.state, "principal", "") not in ("user", "pane"):
+        return _refuse("Only you can do this, from your dashboard.", 403)
+    n = approver_devices.forget_all()
+    state = _state()
+    await state.init_db()
+    await state.log_action("approver_browsers_forgotten", "dashboard", {"count": n})
+    response = JSONResponse({"success": True, "forgotten": n})
+    response.headers.append("set-cookie", approvals.clear_cookie_header())
+    return response
+
+
+async def _link_or_refuse(state, ref: str):
+    from sellbird import approvals
+    link = await approvals.get_link(state, ref)
+    if link is None:
+        return None, _refuse("This link has expired or doesn't exist. Ask for a new one.", 404)
+    return link, None
+
+
+@app.get("/api/approve/{ref}")
+async def approve_link_view(ref: str, request: Request):
+    from sellbird import approvals
+    refused = _approver_only(request)
+    if refused:
+        return refused
+    state = _state()
+    await state.init_db()
+    link, refused = await _link_or_refuse(state, ref)
+    if refused:
+        return refused
+    return {"success": True, **await approvals.link_view(state, link)}
+
+
+async def _approve_one(state, item: dict, fingerprint_sent: str) -> str:
+    """Approve one email from a link if it is still what the person read.
+    Returns '' on success, else why not."""
+    from sellbird import approvals
+    if item.get("status") != "pending_review":
+        return "This email isn't waiting any more."
+    if fingerprint_sent != approvals.fingerprint(item):
+        return "This email changed since you opened the page. Reload to read it again."
+    if not await state.approve_outbox_exact(item["id"], item.get("to_email", ""),
+                                            item.get("subject", ""), item.get("body", "")):
+        return "This email changed or was answered meanwhile. Reload to see it as it is now."
+    await state.log_action("outbox_approved", "dashboard", {
+        "outbox_id": item["id"], "to_email": item.get("to_email", ""), "via": "link"})
+    return ""
+
+
+@app.post("/api/approve/{ref}/emails/{item_id}")
+async def approve_link_email(ref: str, item_id: str, request: Request):
+    """approve | reject | edit (edit approves the edited text)."""
+    from sellbird import approvals
+    refused = _approver_only(request)
+    if refused:
+        return refused
+    body = await _json_body(request)
+    action = body.get("action")
+    if action not in ("approve", "reject", "edit"):
+        return _refuse("Answer approve, reject or edit.", 400)
+    state = _state()
+    await state.init_db()
+    link, refused = await _link_or_refuse(state, ref)
+    if refused:
+        return refused
+    if item_id not in link["outbox_ids"]:
+        return _refuse("That email isn't part of this link.", 404)
+    item = await state.get_outbox_item(item_id)
+    if not item:
+        return _refuse("That email no longer exists.", 404)
+    sent_fp = str(body.get("fingerprint") or "")
+
+    if action == "reject":
+        if item.get("status") != "pending_review" or sent_fp != approvals.fingerprint(item):
+            return _refuse("This email changed or was answered meanwhile. Reload the page.", 409)
+        await state.reject_outbox_item(item_id)
+        await state.log_action("outbox_rejected", "dashboard", {"outbox_id": item_id, "via": "link"})
+        return {"success": True, "status": "rejected"}
+
+    if action == "edit":
+        if item.get("status") != "pending_review" or sent_fp != approvals.fingerprint(item):
+            return _refuse("This email changed or was answered meanwhile. Reload the page.", 409)
+        subject, problem = await _edit_problem(state, item, str(body.get("subject") or "").strip(),
+                                               str(body.get("body") or "").strip())
+        if problem:
+            return _refuse(problem, 400)
+        text = str(body.get("body") or "").strip()
+        if not await state.edit_outbox_draft(item_id, subject, text):
+            return _refuse("This email isn't waiting any more.", 409)
+        await state.log_action("outbox_edited", "dashboard", {
+            "outbox_id": item_id, "to_email": item.get("to_email", ""), "via": "link",
+            "old_subject": item.get("subject", ""), "old_body": item.get("body", "")})
+        item = await state.get_outbox_item(item_id) or {}
+        # What they typed is what they read: approve exactly that text.
+        sent_fp = approvals.fingerprint({**item, "subject": subject, "body": text})
+
+    problem = await _approve_one(state, item, sent_fp)
+    if problem:
+        return _refuse(problem, 409)
+    return {"success": True, "status": "approved"}
+
+
+@app.post("/api/approve/{ref}/all")
+async def approve_link_all(ref: str, request: Request):
+    """Approve every email on the page the person read, as they read it.
+    Emails held for a look (a link to another site, a leak) are skipped:
+    those are approved one at a time."""
+    from sellbird import approvals
+    refused = _approver_only(request)
+    if refused:
+        return refused
+    body = await _json_body(request)
+    prints = body.get("fingerprints")
+    if not isinstance(prints, dict) or not prints:
+        return _refuse("Send the fingerprints of the emails you read.", 400)
+    state = _state()
+    await state.init_db()
+    link, refused = await _link_or_refuse(state, ref)
+    if refused:
+        return refused
+    approved, skipped = 0, []
+    for item_id, fp in prints.items():
+        item = await state.get_outbox_item(str(item_id)) if item_id in link["outbox_ids"] else None
+        if not item:
+            skipped.append({"id": item_id, "why": "Not part of this link."})
+            continue
+        if approvals.held_reason(item):
+            skipped.append({"id": item_id, "why": "Held for a look: approve it on its own."})
+            continue
+        problem = await _approve_one(state, item, str(fp))
+        if problem:
+            skipped.append({"id": item_id, "why": problem})
+        else:
+            approved += 1
+    return {"success": True, "approved": approved, "skipped": skipped}
+
+
+@app.post("/api/approve/{ref}/searches/{request_id}")
+async def approve_link_search(ref: str, request_id: str, request: Request):
+    from sellbird import standing_orders as so
+    refused = _approver_only(request)
+    if refused:
+        return refused
+    action = (await _json_body(request)).get("action")
+    if action not in ("approve", "reject"):
+        return _refuse("Answer approve or reject.", 400)
+    state = _state()
+    await state.init_db()
+    link, refused = await _link_or_refuse(state, ref)
+    if refused:
+        return refused
+    if request_id not in link["request_ids"]:
+        return _refuse("That search isn't part of this link.", 404)
+    try:
+        if action == "reject":
+            await so.answer_request(state, request_id, False, "dashboard")
+            return {"success": True, "status": "rejected"}
+        if _discovery_busy():
+            return _refuse("A search is already running. Approve this one when it has finished.", 409)
+        return await _approve_discovery_request(state, request_id)
+    except so.OrdersError as e:
+        return _refuse(str(e), 409)
 
 
 @app.post("/api/profile/run")

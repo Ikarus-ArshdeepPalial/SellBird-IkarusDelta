@@ -249,6 +249,18 @@ let _report = null;     // /api/agent/report: name, chip, the day, the log
 function agentName() { return (_report && _report.name) || 'Your agent'; }
 function agentWho() { return '<span class="agent-name">' + escHtml(agentName()) + '</span>'; }
 
+// A view among sibling tabs (Outbound): its own title at the usual size, a
+// badge beside it, and where things stand as the usual description line, so
+// the page head is the same shape as its siblings' and the tabs don't jump.
+function setStatus(screen, badgeHtml, sentenceHtml) {
+  const head = document.querySelector('#' + screen + ' .section-head');
+  if (!head) return;
+  const badge = head.querySelector('.head-badge');
+  if (badge) badge.innerHTML = badgeHtml || '';
+  const p = head.firstElementChild.querySelector('p');
+  if (p) p.innerHTML = sentenceHtml;
+}
+
 // The page opens with an eyebrow, one badge and a sentence that says where things stand.
 function setAnswer(screen, badgeHtml, sentenceHtml, eyebrow) {
   const head = document.querySelector('#' + screen + ' .section-head');
@@ -2497,12 +2509,11 @@ function outboxCounts(pending) {
 }
 
 function outboxAnswer(pending) {
-  setAnswer('outbox', pending ? toneBadge('warn', pending + ' waiting') : toneBadge('good', 'All approved'),
+  setStatus('outbox', pending ? toneBadge('warn', pending + ' waiting') : toneBadge('good', 'All approved'),
     pending
       ? agentWho() + ' wrote ' + plural(pending, 'email', 'emails') + ' that ' + (pending === 1 ? 'is' : 'are') +
         ' waiting for you. Each one says why that person, so you can decide in a minute.'
-      : 'Nothing is waiting for you. ' + agentName() + ' adds drafts here as it writes them.',
-    'Outbound');
+      : 'Nothing is waiting for you. ' + agentName() + ' adds drafts here as it writes them.');
 }
 
 async function outboxApproveAll() {
@@ -4960,10 +4971,56 @@ async function removeNeverEmail(id) {
 async function loadLimits() {
   const el = document.getElementById('limits-body');
   if (!el) return;
-  const [d, so] = await Promise.all([api('/api/limits'), api('/api/standing-orders')]);
+  const [d, so, ap, mine] = await Promise.all([api('/api/limits'), api('/api/standing-orders'),
+    api('/api/approver'), approverThisBrowser()]);
   if (!d) { el.innerHTML = offlineState(); return; }
   if (d.error) { el.innerHTML = emptyState(icon('alert'), 'Couldn\'t read the limits', escHtml(d.error)); return; }
-  el.innerHTML = (so && !so.error ? ordersHtml(so) : '') + limitsHtml(d);
+  // The same grid (and gap) as the cards limitsHtml lays out below.
+  el.innerHTML = '<div class="secs one secs-stack">' + approverHtml(ap, mine) +
+    (so && !so.error ? ordersHtml(so) : '') + '</div>' + limitsHtml(d);
+}
+
+// ── Approve from a link (sellbird/approvals.py) ──
+// These calls ask authFetch for cookies (approverCookie): a browser ignores
+// a cookie set on a request made without them, and the approver cookie is
+// only ever sent to /api/approve/.
+
+async function approverFetch(path, method) {
+  try {
+    const r = await authFetch(path, {method: method || 'GET', approverCookie: true});
+    return await r.json().catch(() => ({}));
+  } catch { return {}; }
+}
+
+async function approverThisBrowser() {
+  return !!(await approverFetch('/api/approve/this-browser')).remembered;
+}
+
+function approverHtml(ap, mine) {
+  const n = ((ap && ap.browsers) || []).length;
+  return '<section class="sec span"><h2>Approve from a link</h2><div class="w">' +
+    '<div class="row"><div class="grow"><p class="t">' + (mine ? 'This browser can approve from a link' : 'This browser can\'t approve from a link yet') +
+    '</p><p class="s">Ask your AI "anything for me?" and it gives you a link to what waits for you. ' +
+    'The link only works in a browser you marked here, so the AI can never approve through it itself. ' +
+    (n ? n + ' browser' + (n === 1 ? '' : 's') + ' marked.' : 'No browser is marked yet.') + '</p></div>' +
+    (mine ? '<span class="tag good">Remembered</span>'
+          : '<button class="btn btn-primary btn-sm" onclick="approverRemember()">Remember this browser</button>') +
+    (n ? ' <button class="btn btn-secondary btn-sm" onclick="approverForget()">Forget all</button>' : '') +
+    '</div></div></section>';
+}
+
+async function approverRemember() {
+  const res = await approverFetch('/api/approver/remember', 'POST');
+  if (res && res.success) showToast('This browser can now approve from a link.', 'success');
+  else showToast(failMsg(res, 'Could not remember this browser.'), 'error');
+  loadLimits();
+}
+
+async function approverForget() {
+  const res = await approverFetch('/api/approver/forget', 'POST');
+  if (res && res.success) showToast('Every browser is forgotten. Links won\'t approve anywhere until you mark one again.', 'success');
+  else showToast(failMsg(res, 'Could not forget the browsers.'), 'error');
+  loadLimits();
 }
 
 // ── Standing orders: what Sellbird may find on its own (sellbird/standing_orders.py) ──
@@ -4975,7 +5032,7 @@ function ordersHtml(s) {
   const reqs = pending.length ? '<section class="sec span"><h2>Searches waiting for you</h2><div class="w">' +
     pending.map(r => '<div class="row"><div class="grow"><p class="t">' + escHtml(r.provider_label) + ', ' +
       escHtml(String(r.queries)) + ' searches, about ' + money(r.estimate) + '</p><p class="s">Asked by ' +
-      escHtml(r.by === 'engine' ? 'Sellbird' : r.by === 'agent' ? agentName() : r.by) + '. ' + escHtml(r.reason) + '</p></div>' +
+      escHtml(r.by === 'engine' ? 'Sellbird' : r.by === 'agent' ? 'your AI' : r.by) + '. ' + escHtml(r.reason) + '</p></div>' +
       '<button class="btn btn-primary btn-sm" onclick="ordersAnswer(' + jsq(r.id) + ',\'approve\')">Approve and search</button> ' +
       '<button class="btn btn-secondary btn-sm" onclick="ordersAnswer(' + jsq(r.id) + ',\'reject\')">Turn down</button></div>').join('') +
     '</div></section>' : '';
@@ -4998,12 +5055,12 @@ function ordersHtml(s) {
     '<span class="tag ' + (o.enabled ? 'good' : '') + '">' + (o.enabled ? 'On' : 'Off') + '</span></div>' +
     '<div style="padding:var(--sp-3) var(--sp-4)">' +
     '<p class="form-label">Sources it may use without asking</p><div class="form-group">' + src + '</div>' +
-    '<div class="form-row">' +
+    '<div class="form-row form-row-top">' +
     num('so-budget', 'Weekly budget ($)', o.max_spend_per_week, '0.5', '0 means free sources only.') +
-    num('so-perday', 'New companies a day', o.max_new_companies_per_day, '1', '') +
+    num('so-perday', 'New companies a day', o.max_new_companies_per_day, '1', 'The most it adds in one day.') +
     num('so-below', 'Search when fewer than this are left', o.min_untouched_companies, '1', 'Companies nobody has looked for people at yet.') +
     '</div><div class="form-group">' +
-    yes('so-agent', 'Let ' + escHtml(agentName()) + ' start a search inside these limits', o.agent_may_start) + '<br>' +
+    yes('so-agent', 'Let AI start a search inside these limits', o.agent_may_start) + '<br>' +
     yes('so-ask', 'Ask me before every search anyway', o.ask_before_each_run) + '</div>' +
     '<button class="btn btn-primary btn-sm" onclick="ordersSave(true)">' + (o.enabled ? 'Save' : 'Turn on') + '</button> ' +
     (o.enabled ? '<button class="btn btn-secondary btn-sm" onclick="ordersSave(false)">Turn off</button>' : '') +

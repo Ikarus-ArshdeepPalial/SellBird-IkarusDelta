@@ -2228,6 +2228,22 @@ class StateManager:
             await db.commit()
             return cursor.rowcount
 
+    async def approve_outbox_exact(self, item_id: str, to_email: str, subject: str,
+                                   body: str) -> int:
+        """Approve one pending item only if it still says exactly what the
+        person read (approving from a link). The comparison is part of the
+        same UPDATE, so nothing can change it between the check and the
+        approval. Returns rows changed (0/1)."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE outbox SET status = 'approved', approved_by = 'you', error = '', "
+                "updated_at = ? WHERE id = ? AND status = 'pending_review' "
+                "AND to_email = ? AND subject = ? AND body = ?",
+                (_utcnow().isoformat(), item_id, to_email, subject, body),
+            )
+            await db.commit()
+            return cursor.rowcount
+
     async def note_sends_held(self, reason: str):
         """The heartbeat held sending this cycle. Keeps when it started."""
         now = _utcnow().isoformat()

@@ -1,0 +1,61 @@
+/* Ikarus Delta build: the brand layer over app.css.
+
+   Loaded after app.css, so these win. Kept in its own file so app.css stays
+   as upstream wrote it. Colours come from the Ikarus Delta mark (#DA634B,
+   #EC917C, #181824); the light accent is a shade darker than the mark so
+   white button text keeps 4.5:1 contrast. Errors move toward crimson so a
+   warning never looks like an ordinary orange button. */
+
+:root {
+  --accent: #B84D35; --accent-h: #963A26; --soft: #FDF3F0;
+  --accent-line: #F1CDC2; --chart-muted: #EDC5B9;
+  --active: #B84D35; --active-bg: #FDF3F0;
+  --bad: #B0203A; --bad-bg: #FCEAEC;
+  --c1: #B84D35; --c2: #244B62;
+  --id-ink: #181824; --id-mark-bg: transparent;
+}
+
+:root[data-theme='dark'] {
+  --accent: #EC917C; --accent-h: #F3AE9D; --on: #2A1209; --soft: #3A221B;
+  --accent-line: #5C3326; --chart-muted: #4D3028;
+  --active: #EC917C; --active-bg: #3A221B;
+  --bad: #F2707F; --bad-bg: #2E1519;
+  --c1: #EC917C; --c2: #A3C9DE;
+  --id-ink: #E8EDF0; --id-mark-bg: #F4EEEA;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --accent: #EC917C; --accent-h: #F3AE9D; --on: #2A1209; --soft: #3A221B;
+    --accent-line: #5C3326; --chart-muted: #4D3028;
+    --active: #EC917C; --active-bg: #3A221B;
+    --bad: #F2707F; --bad-bg: #2E1519;
+    --c1: #EC917C; --c2: #A3C9DE;
+    --id-ink: #E8EDF0; --id-mark-bg: #F4EEEA;
+  }
+}
+
+/* The tag: "Custom build by Ikarus Delta". */
+.idbadge {
+  display: inline-flex; align-items: center; gap: 7px; height: 26px; padding: 0 10px 0 7px;
+  flex: none; border: 1px solid var(--accent-line); border-radius: 999px;
+  background: var(--soft); color: var(--id-ink);
+  font: 500 12px/1 var(--sans); white-space: nowrap; user-select: none;
+}
+/* In dark mode the mark's navy cube needs a light backing to show. */
+.idbadge img { width: 13px; height: 15px; display: block; box-sizing: content-box;
+  padding: 1px 2px; border-radius: 4px; background: var(--id-mark-bg); }
+.idbadge b { font-weight: 650; color: var(--accent); }
+/* Narrow windows: the mark alone, the words in its tooltip. */
+@container app (max-width: 640px) {
+  .idbadge { padding: 0 7px; }
+  .idbadge .lbl { display: none; }
+}
+
+/* On the approval page, under the heading. */
+.ap .idbadge { margin: 0 0 16px; }
+
+/* The open place in the dock: orange, like the rest of the brand. */
+.navitem.on {
+  color: var(--accent); background: var(--soft);
+  box-shadow: var(--shadow-xs), 0 0 0 1px var(--accent-line);
+}

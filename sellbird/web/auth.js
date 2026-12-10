@@ -94,12 +94,17 @@ function authFetch(path, opts) {
   const url = sameOriginUrl(path);
   if (!url) return Promise.reject(new Error('refusing to send the dashboard token off-origin'));
   const o = Object.assign({}, opts || {});
+  // Cookies only for "Approve from a link" (sellbird/approvals.py), only
+  // when asked, and only to its own paths: the approver cookie is set and
+  // checked there and nowhere else. Everything else stays cookie-free.
+  const cookies = o.approverCookie === true && /^\/api\/approver?\//.test(url.pathname);
+  delete o.approverCookie;
   const headers = new Headers(o.headers || {});
   const token = authToken();
   if (token) headers.set('Authorization', 'Bearer ' + token);
   o.headers = headers;
   o.mode = 'same-origin';
-  o.credentials = 'omit';
+  o.credentials = cookies ? 'same-origin' : 'omit';
   o.cache = 'no-store';
   o.redirect = 'error';
   // Not 'no-referrer': per the Fetch spec that makes a POST's Origin "null"

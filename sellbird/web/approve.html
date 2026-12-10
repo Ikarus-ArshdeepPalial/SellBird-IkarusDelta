@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="referrer" content="same-origin">
+<title>Approve · Sellbird</title>
+<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/ikarus.css">
+<link rel="icon" href="/static/sellbird-mark.svg" type="image/svg+xml">
+<style>
+  body { background: var(--bg); color: var(--text); margin: 0; }
+  .ap { max-width: 720px; margin: 0 auto; padding: 24px 16px 64px; }
+  .ap h1 { font-size: 22px; margin: 0 0 4px; }
+  .ap .lede { color: var(--text-2); margin: 0 0 20px; }
+  .ap-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 0 0 16px; }
+  .ap-card { border: 1px solid var(--line, #d9dfdc); border-radius: 12px; padding: 14px 16px;
+             margin: 0 0 12px; background: var(--surface); }
+  .ap-card.done { opacity: .6; }
+  .ap-to { font-size: 13px; color: var(--text-2); margin: 0 0 6px; }
+  .ap-subject { font-weight: 600; margin: 0 0 8px; }
+  .ap-body { white-space: pre-wrap; margin: 0 0 12px; line-height: 1.5; }
+  .ap-held { background: var(--soft); border-radius: 8px; padding: 8px 10px; margin: 0 0 10px; font-size: 14px; }
+  .ap-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .ap-status { font-size: 13px; font-weight: 600; }
+  .ap-msg { padding: 12px 14px; border-radius: 10px; background: var(--soft); margin: 0 0 16px; }
+  .ap textarea, .ap input[type=text] { width: 100%; box-sizing: border-box; margin: 0 0 8px; }
+  .ap textarea { min-height: 180px; }
+  .ap h2 { font-size: 16px; margin: 24px 0 10px; }
+</style>
+</head>
+<body>
+<main class="ap">
+  <h1>Waiting for your approval</h1>
+  <p class="lede">Read each one. Nothing goes out until you approve it here.</p>
+  <span class="idbadge" title="Custom build by Ikarus Delta"><img src="/static/ikarus-delta-mark.png" alt="" width="13" height="15"><span class="lbl">Custom build by <b>Ikarus Delta</b></span></span>
+  <div id="ap-msg" class="ap-msg" hidden></div>
+  <div id="ap-bar" class="ap-bar" hidden>
+    <button id="ap-all" class="btn btn-primary"></button>
+    <span id="ap-expires" class="ap-to"></span>
+  </div>
+  <div id="ap-emails"></div>
+  <div id="ap-searches"></div>
+</main>
+<script src="/static/approve.js"></script>
+</body>
+</html>

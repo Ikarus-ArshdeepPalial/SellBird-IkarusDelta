@@ -893,6 +893,8 @@ select.form-input { padding-right: 8px; }
 .form-input::placeholder { color: var(--text-3); }
 .form-row { display: flex; gap: var(--sp-3); align-items: flex-end; flex-wrap: wrap; }
 .form-row .form-group { flex: 1; min-width: 140px; }
+/* Fields with hints under them: line the inputs up by their labels. */
+.form-row-top { align-items: flex-start; }
 @container app (max-width: 640px) { .form-input { font-size: 16px; } }
 
 .test-result { font-size: var(--fs-ui); margin-top: var(--sp-3); padding: 10px 12px; border-radius: var(--r-sm); border: 1px solid transparent; }
@@ -1519,7 +1521,9 @@ body { font-size: 14px; line-height: 20px; background: var(--paper); }
 
 /* ── Panels ── */
 .secs { gap: 24px; }
-@container app (max-width: 760px) { .secs { gap: 20px; } }
+/* Two card grids in a row (Limits and rules): the same gap between them. */
+.secs-stack { margin-bottom: 24px; }
+@container app (max-width: 760px) { .secs { gap: 20px; } .secs-stack { margin-bottom: 20px; } }
 .sec {
   gap: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-panel);
   overflow: clip; box-shadow: none;
@@ -1778,15 +1782,23 @@ th { font: 500 12px/16px var(--sans); letter-spacing: 0; text-transform: none; c
 #screen-nav .pills { margin-bottom: 0; }
 
 /* The answer line holds its room before the data arrives: two lines, three when narrow. */
-:is(#today, #outbox, #leads, #prospects, #calendar, #numbers, #setup, #stat) > .section-head > div:first-child > p { min-height: 60px; }
-@container app (max-width: 560px) { :is(#today, #outbox, #leads, #prospects, #calendar, #numbers, #setup, #stat) > .section-head > div:first-child > p { min-height: 78px; } }
+:is(#today, #leads, #prospects, #calendar, #numbers, #setup, #stat) > .section-head > div:first-child > p { min-height: 60px; }
+@container app (max-width: 560px) { :is(#today, #leads, #prospects, #calendar, #numbers, #setup, #stat) > .section-head > div:first-child > p { min-height: 78px; } }
 .stat.ph b.v { color: transparent; }
 /* Those pages show their title as the eyebrow from the first paint, the same
    height as the eyebrow row with its badge, so nothing moves when it fills. */
-:is(#today, #outbox, #leads, #prospects, #calendar, #numbers, #setup, #stat) > .section-head h1 {
+:is(#today, #leads, #prospects, #calendar, #numbers, #setup, #stat) > .section-head h1 {
   font-size: 12px; line-height: 22px; font-weight: 500; letter-spacing: 0; color: var(--fg3);
 }
 .headrow { min-height: 22px; }
+/* Outbound's views share one head shape (title, then two lines of description,
+   three when narrow), so switching between them never moves the tabs. */
+:is(#outbox, #conversations, #campaigns, #discover, #signals, #social) > .section-head > div:first-child > p { min-height: 40px; }
+@container app (max-width: 560px) { :is(#outbox, #conversations, #campaigns, #discover, #signals, #social) > .section-head > div:first-child > p { min-height: 60px; } }
+/* Their buttons stay beside the title (the description wraps instead), except on a phone. */
+:is(#outbox, #conversations, #campaigns, #discover, #signals, #social) > .section-head { flex-wrap: nowrap; }
+:is(#outbox, #conversations, #campaigns, #discover, #signals, #social) > .section-head > div:first-child { flex: 1 1 auto; min-width: 0; }
+@container app (max-width: 560px) { :is(#outbox, #conversations, #campaigns, #discover, #signals, #social) > .section-head { flex-wrap: wrap; } }
 
 /* ══════════════════════════════════════════════════════════════
    Feedback round (2026-11-24): one column on Today, tiles that open a

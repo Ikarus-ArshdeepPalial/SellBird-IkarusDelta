@@ -77,6 +77,10 @@ def _protected_requests():
             continue
         if route.path in ("/", "/static/{path:path}", "/api/instance"):  # public by design
             continue
+        # The approval page is static HTML; what it shows needs a remembered
+        # browser (tests/test_approve_from_link.py).
+        if route.path == "/approve":
+            continue
         # A one-use sign-in code is swapped here without a token, by design;
         # its own refusals are in test_agent_pane_and_cards.
         if route.path == "/api/pane/redeem":

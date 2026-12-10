@@ -128,44 +128,58 @@ engine's once-a-day rule and Stop, and who may set/approve/reject through the da
 
 ---
 
-### Change B: Approve from a link (no dashboard)
+### Change B: Approve from a link (no dashboard) ✅ built
 
-**What it is.** The agent says "9 emails are waiting" and gives a link. The link opens
-a small page that only shows those emails, with **Approve**, **Edit** and **Skip** on each,
-and **Approve all**. It works on a phone.
+**What it is.** Ask the agent "anything for me?" and it gives you a link. The link opens a
+small page (it works on a phone) with every email waiting for you, each with **Approve**,
+**Edit** and **Don't send**, plus **Approve all**, and any search waiting for your yes from
+Change A, with **Approve and search** or **Turn down**.
 
-**The hard part, and how we solve it.** The agent creates the link, so the agent knows
-the URL. If the URL alone could approve, the agent could open it and press the button itself.
-So the URL alone **must not be enough**. The page approves only if the browser is also signed in
-as the person:
+**Set up once.** Open your own dashboard link (the one `sellbird dashboard` prints) in the
+browser you'll approve with. Go to **Set up → Limits and rules → Approve from a link** and
+click **Remember this browser**. **Forget all** undoes it for every browser.
 
-1. **A "this device is mine" sign-in.** The first time, the person opens their own
-   dashboard link (the one `sellbird dashboard` prints) and ticks **"Remember this browser
-   for approvals."** Sellbird stores a separate approval key in that browser as a cookie
-   (`HttpOnly`, `SameSite=Strict`, scoped to `127.0.0.1`). The agent's tools never see this
-   cookie: the agent talks to Sellbird with its own token over HTTP, and a pane the agent
-   opens is a different browser session.
-2. **The approval link** (`/approve#ref=<one-time id>`) carries only *which* emails to show,
-   not any power. Opening it without the cookie shows "Open this on the browser you approved
-   with" and nothing else.
-3. **Approve is bound to exactly what you read.** The page sends back a fingerprint (a hash)
-   of each email's recipient, subject and body. If the email changed after the page loaded,
-   the approval is refused and the page reloads. Editing on that page approves the edited text.
-4. **Links expire** after 24 hours and work once per email.
-5. **Emails Sellbird already "holds"** (a link to an outside domain, or quoted Sellbird
-   instructions) still have to be approved one at a time and show the reason, as they do now.
+**Why the agent can't approve through it.** The agent makes the link, so it knows the URL.
+The URL alone approves nothing:
 
-**What changes in Sellbird:**
+1. **A remembered browser.** Clicking *Remember this browser* sets an approval cookie that is
+   `HttpOnly` (no script reads it), `SameSite=Strict` (no other site can send it), and scoped
+   to `/api/approve/` (it opens nothing else in Sellbird). Only a digest is stored, in
+   `data/approver-devices`. Remembering a browser needs your own dashboard sign-in: the agent's
+   token and a pane the agent opened are both refused. The newest 5 browsers are kept, for 90 days.
+2. **The link** (`/approve#ref=...`) only names what to show. Without the cookie the page
+   says to open it in the browser you approve with, and shows nothing.
+3. **You approve what you read.** Each email carries a fingerprint of its recipient, subject
+   and body. If it changed after the page loaded, the approval is refused and the page shows
+   the email as it is now. The check sits in the same database update as the approval, so
+   nothing can change the email in between. Editing on the page approves the edited text, after
+   the same checks the dashboard's edit runs.
+4. **Links lapse after 24 hours.** A link covers what was waiting when it was made, and each
+   email can only be approved once.
+5. **Held emails** (a link to an outside site, or quoted Sellbird instructions) show the reason,
+   are skipped by **Approve all**, and are approved one at a time.
 
-- `sellbird/dashboard_auth.py`: a new principal `"approver"` for requests that carry the
-  approval cookie, next to the existing `"user"`, `"agent"` and `"pane"`.
-- `sellbird/dashboard.py`: `GET /approve`, `POST /api/approve/<ref>` (approver only), and
-  `POST /api/approval-links` (agent allowed: creates a link, approves nothing).
-- `sellbird/web/approve.html`: one small page, no build step, like the rest of the dashboard.
-- `sellbird/state.py`: an `approval_links` table (id, item ids, created, expires, used) as a
-  new migration.
-- MCP tool `approval_link`: "make a link for what's waiting".
-- The same link type covers **discovery requests** from Change A ("Approve a $1.20 search?").
+**What changed in Sellbird:**
+
+- `sellbird/approvals.py` (new): remembered browsers, links, fingerprints.
+- `sellbird/dashboard_auth.py`: a new principal, `"approver"`, given only on `/api/approve/`
+  routes, only to a request with no token and a remembered browser's cookie. `/approve` is a
+  public static page, like `/`.
+- `sellbird/dashboard.py`: `GET /approve`, `POST /api/approval-links` (the agent may call
+  it), `GET /api/approver`, `POST /api/approver/remember` (yours alone),
+  `POST /api/approver/forget`, and under `/api/approve/<ref>`: the view, one email
+  (approve / reject / edit), all, and searches. The edit checks and "approve a waiting search"
+  are now shared helpers, so the dashboard and the link page run the same code.
+- `sellbird/state.py`: `approve_outbox_exact` (approve only if the text is unchanged).
+- `sellbird/web/approve.html` and `approve.js`: the page. All text goes in as plain text,
+  never HTML. `web/auth.js`: `authFetch` sends cookies only when asked, and only to the
+  approval paths. `web/app.js`: the *Approve from a link* box under Limits and rules.
+- `sellbird/agent_policy.py`: the agent may make a link (`POST /api/approval-links`) and
+  nothing more here. MCP tool `approval_link`.
+- Links are kept in the `settings` table, so there is no new migration.
+- `tests/test_approve_from_link.py` (22 tests): the agent, a pane, the link alone, a made-up
+  cookie, the cookie with the agent's token, another site, a changed email, a held email, a
+  lapsed link, an email added after the link, and forgotten browsers all fail to approve.
 
 **Honest limit of this design.** Any program running as your own Windows/Mac user can,
 in principle, read files and browser data. Sellbird's docs already say the dashboard token
@@ -173,7 +187,8 @@ doesn't protect against that, and the same goes here. What this design guarantee
 agent *through its normal tools* can't approve. That's the real risk: a prompt injection steering
 the agent. It doesn't protect against malware on your computer. One related case: if you give an
 agent control of your own browser (for example Claude in Chrome), it could click the page, so
-don't approve from a browser an agent is driving.
+don't approve from a browser an agent is driving. Also open the dashboard and the links the
+same way (`127.0.0.1`, not `localhost`): the browser keeps the cookie per name.
 
 ---
 

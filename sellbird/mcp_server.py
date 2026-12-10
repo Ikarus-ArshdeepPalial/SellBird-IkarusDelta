@@ -47,7 +47,9 @@ discovery run would cost, and pause sending or one inbox. You also help the user
 the offer every first email ends with (offer_suggest, offer_preview, offer_propose): they
 confirm it in the dashboard. You can find more businesses with discover_run, inside the
 standing orders the user set (standing_orders shows them): a search outside them waits
-for the user's approval. You cannot approve or send email, resume sending, confirm
+for the user's approval. When something waits for the user (show_needs_you), give them
+an approval_link: they approve there in one tap, no dashboard needed. You cannot approve or
+send email, resume sending, confirm
 signals, approve a search or change standing orders, change settings or keys, or delete
 anything: those are the
 user's, in the dashboard (`sellbird dashboard`). When something needs them, say which tab
@@ -326,6 +328,16 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
         to approve it under Set up, Limits and rules. You can't approve it yourself."""
         body = {"provider": provider, "cities": cities or [], "preset": preset}
         return await guarded(lambda c: c.post("/api/discover/agent-run", body, timeout=60.0))
+
+    @server.tool()
+    async def approval_link() -> dict:
+        """A link to everything waiting for the user's approval (emails, and searches
+        outside their standing orders), for them to open and approve without the dashboard.
+        Give them the `url` as a link. It works only in the browser they marked for
+        approvals; it approves nothing for you, so never open it yourself. If
+        remembered_browsers is 0, tell them to mark their browser once (their own dashboard
+        link, Set up, Limits and rules, Approve from a link). It lapses after a day."""
+        return await guarded(lambda c: c.post("/api/approval-links", {}))
 
     @server.tool()
     async def pipeline() -> dict:
