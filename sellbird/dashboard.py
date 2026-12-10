@@ -3824,32 +3824,161 @@ async def start_discovery(request: Request):
         await state.init_db()
         await state.set_setting("discovery_provider", provider)
         await state.set_setting("discovery_paused", "")
-
-        global _discovery_kind
-        _discovery_kind = "discover"
-
-        async def _go():
-            global _discovery_report
-            try:
-                # Discovery chains straight into profiling: reading the sites
-                # is free, and it is what makes the results worth anything.
-                result = await run_prospecting(state, config, provider, queries,
-                                               max_spend=max_spend)
-                _discovery_report = {
-                    **(result.discover or {}),
-                    "profiled_companies": result.profiled_companies,
-                    "profile_observations": result.profile_observations,
-                    "errors": result.errors,
-                }
-            except Exception as exc:
-                logger.exception("discovery run failed")
-                _discovery_report = {"errors": [str(exc)], "stopped": "failed"}
-
-        _discovery_report = None
-        _discovery_task = asyncio.create_task(_go())
+        _launch_discovery(state, config, provider, queries, max_spend)
         return {"success": True, "queries": len(queries)}
     except Exception as e:
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
+
+
+def _discovery_busy() -> bool:
+    return bool(_discovery_task and not _discovery_task.done())
+
+
+def _launch_discovery(state, config, provider: str, queries, max_spend: float, *,
+                      max_new: int | None = None, started_by: str = "") -> None:
+    """Start a run in the background: every route that starts one comes here."""
+    global _discovery_task, _discovery_report, _discovery_kind
+    from sellbird.pipeline import run_prospecting
+
+    _discovery_kind = "discover"
+
+    async def _go():
+        global _discovery_report
+        try:
+            # Discovery chains straight into profiling: reading the sites
+            # is free, and it is what makes the results worth anything.
+            result = await run_prospecting(state, config, provider, queries,
+                                           max_spend=max_spend, max_new_companies=max_new,
+                                           started_by=started_by)
+            _discovery_report = {
+                **(result.discover or {}),
+                "profiled_companies": result.profiled_companies,
+                "profile_observations": result.profile_observations,
+                "errors": result.errors,
+                **({"started_by": started_by} if started_by else {}),
+            }
+        except Exception as exc:
+            logger.exception("discovery run failed")
+            _discovery_report = {"errors": [str(exc)], "stopped": "failed"}
+
+    _discovery_report = None
+    _discovery_task = asyncio.create_task(_go())
+
+
+# ── Standing orders: what Sellbird may find on its own (sellbird/standing_orders.py) ──
+
+
+@app.get("/api/standing-orders")
+async def get_standing_orders():
+    """The limits, the room left in them, and searches waiting for the person."""
+    from sellbird import standing_orders as so
+    state = _state()
+    await state.init_db()
+    try:
+        return await so.status(state)
+    except Exception as e:
+        logger.exception("standing orders status failed")
+        return {"error": str(e)}
+
+
+@app.post("/api/standing-orders")
+async def set_standing_orders(request: Request):
+    """Turn standing orders on or off, or change them. Yours alone: neither
+    the agent nor a pane it opened can widen what Sellbird does without you."""
+    from sellbird import standing_orders as so
+    refused = _yours_alone(request)
+    if refused:
+        return refused
+    body = await _json_body(request)
+    if "enabled" not in body:
+        return _refuse("Send the standing orders as a JSON object with \"enabled\".", 400)
+    state = _state()
+    await state.init_db()
+    try:
+        orders = await so.save(state, body, "dashboard")
+    except so.OrdersError as e:
+        return _refuse(str(e), 400)
+    return {"success": True, "orders": orders.as_dict()}
+
+
+@app.post("/api/discover/agent-run")
+async def agent_run_discovery(request: Request):
+    """The agent asks for a search. Inside the person's standing orders it
+    starts; outside them it becomes a request the person answers; with the
+    orders off it is refused. Nothing here can change the orders."""
+    from sellbird import standing_orders as so
+    from sellbird.config import load_config, load_env
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    orders = await so.load(state)
+    if not orders.enabled or not orders.agent_may_start:
+        return _refuse("Standing orders don't let the agent start searches. The person turns "
+                       "them on under Set up, Limits and rules (or `sellbird orders`).", 403)
+    env = load_env().model_dump()
+    provider = str(body.get("provider") or "") or so.first_ready_provider(orders, env)
+    if not provider:
+        return _refuse("None of the sources allowed in standing orders is set up in .env.", 409)
+    if _discovery_busy() or await state.discovery_running():
+        return _refuse("A search is already running. Ask again when it has finished.", 409)
+    if await state.get_setting("discovery_paused"):
+        return _refuse("The person stopped searching on Find businesses. They start it again there.", 409)
+    config = load_config()
+    by = so.BY_AGENT
+    cities = body.get("cities") if isinstance(body.get("cities"), list) else []
+    decision = await so.decide(state, config, orders, provider, by, env,
+                               cities=cities, preset=str(body.get("preset") or ""))
+    if decision.action == "refuse":
+        return _refuse(decision.reason, 403)
+    if decision.action == "request":
+        entry = await so.add_request(state, decision, by)
+        return {"success": True, "started": False, "requested": entry["id"],
+                "reason": decision.reason,
+                "message": "This search waits for the person's approval under Set up, "
+                           "Limits and rules (or `sellbird orders --approve " + entry["id"] + "`)."}
+    plan = decision.plan
+    await state.log_action("discovery_started", by, {
+        "provider": provider, "queries": len(plan.queries), "estimate": plan.estimate})
+    _launch_discovery(state, config, provider, plan.queries, decision.max_spend,
+                      max_new=decision.max_new, started_by=so.BY_AGENT)
+    return {"success": True, "started": True, "provider": provider,
+            "queries": len(plan.queries), "estimate": plan.estimate,
+            "max_new_companies": decision.max_new}
+
+
+@app.post("/api/discover/requests/{request_id}/{answer}")
+async def answer_discovery_request(request_id: str, answer: str, request: Request):
+    """Approve (and start) or turn down a search standing orders didn't
+    cover. Approving spends money, so it is yours alone; turning one down
+    only takes reach away."""
+    from sellbird import standing_orders as so
+    from sellbird.config import load_config
+    if answer not in ("approve", "reject"):
+        return _refuse("Answer approve or reject.", 404)
+    if answer == "approve":
+        refused = _yours_alone(request)
+        if refused:
+            return refused
+        if _discovery_busy():
+            return _refuse("A search is already running. Approve this one when it has finished.", 409)
+    state = _state()
+    await state.init_db()
+    try:
+        if answer == "reject":
+            await so.answer_request(state, request_id, False, "dashboard")
+            return {"success": True, "status": "rejected"}
+        config = load_config()
+        pending = next((r for r in await so.list_requests(state) if r.get("id") == request_id), None)
+        if pending is None or pending.get("status") != "pending":
+            raise so.OrdersError("That request isn't waiting any more.")
+        plan, cap = so.approved_run_args(config, pending)
+        entry = await so.answer_request(state, request_id, True, "dashboard")
+    except so.OrdersError as e:
+        return _refuse(str(e), 409)
+    await state.set_setting("discovery_paused", "")
+    _launch_discovery(state, config, entry["provider"], plan.queries, cap,
+                      started_by=so.BY_REQUEST)
+    return {"success": True, "status": "approved", "queries": len(plan.queries), "max_spend": cap}
 
 
 @app.post("/api/profile/run")

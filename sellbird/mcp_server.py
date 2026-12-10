@@ -45,8 +45,11 @@ You can read everything (today's summary, campaigns, prospects, companies, conve
 the Outbox, signals, inboxes, usage, setup, the company profile), estimate what a
 discovery run would cost, and pause sending or one inbox. You also help the user design
 the offer every first email ends with (offer_suggest, offer_preview, offer_propose): they
-confirm it in the dashboard. You cannot approve or send email, resume sending, confirm
-signals, run discovery, change settings or keys, or delete anything: those are the
+confirm it in the dashboard. You can find more businesses with discover_run, inside the
+standing orders the user set (standing_orders shows them): a search outside them waits
+for the user's approval. You cannot approve or send email, resume sending, confirm
+signals, approve a search or change standing orders, change settings or keys, or delete
+anything: those are the
 user's, in the dashboard (`sellbird dashboard`). When something needs them, say which tab
 to open (Today, Outbound, Inbound, People, Set up) and what to click. To open it for them,
 call dashboard_open and open the link in your built-in browser or side panel: it signs that
@@ -302,6 +305,27 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
         body = {"provider": provider, "cities": cities or [], "depth": depth,
                 "limit": limit, "preset": preset}
         return await guarded(lambda c: c.post("/api/discover/estimate", body))
+
+    @server.tool()
+    async def standing_orders() -> dict:
+        """What the user lets Sellbird find on its own: allowed sources, weekly budget,
+        new companies a day, when the engine searches by itself, whether you may start a
+        search. Also the room left this week and today, and searches waiting for their
+        approval. Only the user changes these (Set up, Limits and rules)."""
+        return await read("/api/standing-orders")
+
+    @server.tool()
+    async def discover_run(provider: str = "", cities: list[str] | None = None,
+                           preset: str = "") -> dict:
+        """Find more businesses now, inside the user's standing orders. It searches who
+        they sell to (their industries and places), or `cities` / a `preset` (yc, hiring,
+        accelerator, funding) if given. `provider` defaults to the first allowed source.
+        If the search fits their limits it starts and you get started=true; if not (a
+        source they didn't allow, over their weekly budget or today's limit, or they want
+        to approve every search) nothing runs and it waits for their approval: tell them
+        to approve it under Set up, Limits and rules. You can't approve it yourself."""
+        body = {"provider": provider, "cities": cities or [], "preset": preset}
+        return await guarded(lambda c: c.post("/api/discover/agent-run", body, timeout=60.0))
 
     @server.tool()
     async def pipeline() -> dict:

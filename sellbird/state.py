@@ -3021,6 +3021,60 @@ class StateManager:
             await db.commit()
             return cursor.rowcount
 
+    # ── Standing orders: what they may still spend and add ──
+
+    async def discovery_spend_since(self, days: int = 7,
+                                    started_by: tuple[str, ...] = ("engine", "agent")) -> float:
+        """Dollars spent by discovery runs that standing orders started in the
+        last ``days`` days. A search the person ran by hand isn't counted: the
+        weekly budget is what Sellbird may spend without asking."""
+        if not started_by:
+            return 0.0
+        marks = ",".join("?" * len(started_by))
+        async with self._connect() as db:
+            async with db.execute(
+                f"SELECT COALESCE(SUM(cost_usd), 0) FROM runs "
+                f"WHERE stage = 'discover' AND started_at >= datetime('now', ?) "
+                f"AND json_extract(params_json, '$.by') IN ({marks})",
+                (f"-{int(days)} days", *started_by),
+            ) as cursor:
+                (total,) = await cursor.fetchone()
+                return float(total or 0.0)
+
+    async def count_new_companies_today(self) -> int:
+        """Companies discovery added since midnight (UTC), whoever started it."""
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT COUNT(*) FROM companies WHERE source LIKE 'discover:%' "
+                "AND date(created_at) = date('now')"
+            ) as cursor:
+                (n,) = await cursor.fetchone()
+                return int(n or 0)
+
+    async def count_untouched_companies(self) -> int:
+        """Companies with a website that nobody has looked for people at yet:
+        the list the engine works through. When it runs low, standing orders
+        may search for more."""
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT COUNT(*) FROM companies c WHERE c.domain != '' "
+                "AND c.prospects_checked_at IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM prospects p WHERE p.company_id = c.id)"
+            ) as cursor:
+                (n,) = await cursor.fetchone()
+                return int(n or 0)
+
+    async def discovery_running(self, within_hours: int = 2) -> bool:
+        """A discovery run is open and was started recently (a killed run
+        stays 'running' until swept, so an old one doesn't count)."""
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT 1 FROM runs WHERE stage = 'discover' AND status = 'running' "
+                "AND started_at >= datetime('now', ?) LIMIT 1",
+                (f"-{int(within_hours)} hours",),
+            ) as cursor:
+                return await cursor.fetchone() is not None
+
     async def get_runs(self, limit: int = 25) -> list[dict]:
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row

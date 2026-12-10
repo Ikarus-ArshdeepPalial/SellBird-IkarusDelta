@@ -496,6 +496,20 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             except Exception as e:
                 logger.warning(f"Mentions: this cycle's check failed: {type(e).__name__}")
 
+            # 6a3. Standing orders (sellbird.standing_orders): find more
+            # businesses once a day when the list of untouched companies runs
+            # low, inside the limits the person set. Off until they turn it on;
+            # never in quiet hours (a send-only cycle is still quiet hours).
+            if not send_only:
+                try:
+                    from sellbird import standing_orders
+                    auto = await asyncio.wait_for(standing_orders.tick(state, config, env.model_dump()),
+                                                  timeout=1800)
+                    if auto:
+                        logger.info(f"Standing orders: {auto}")
+                except Exception as e:
+                    logger.warning(f"Standing orders: this cycle's check failed: {type(e).__name__}: {e}")
+
             # 6b. Events for other tools (sellbird.events): send whatever this
             # cycle, or the dashboard since the last one, has queued.
             try:

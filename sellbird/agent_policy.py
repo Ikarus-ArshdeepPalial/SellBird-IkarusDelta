@@ -46,6 +46,11 @@ AGENT_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", r"/api/discover/providers"),
     ("GET", r"/api/inboxes"),
     ("POST", r"/api/discover/estimate"),   # computes a price, runs nothing
+    ("GET", r"/api/standing-orders"),      # the person's limits; reading them changes nothing
+    # A search inside the standing orders the person set (sources, weekly
+    # budget, daily count); outside them it only files a request they answer.
+    # It can't change the orders or approve a request (sellbird/standing_orders.py).
+    ("POST", r"/api/discover/agent-run"),
     ("POST", r"/api/sending/pause"),       # never resume: that's yours
     ("GET", r"/api/company"),
     ("GET", r"/api/offers/accepted"),
@@ -116,6 +121,8 @@ ROUTE_WORDS: tuple[tuple[str, str], ...] = (
     (r"/api/discover/providers", "Read the sources for finding businesses"),
     (r"/api/inboxes", "Read inboxes"),
     (r"/api/discover/estimate", "Price a search (runs nothing)"),
+    (r"/api/standing-orders", "Read your standing orders"),
+    (r"/api/discover/agent-run", "Start a search inside your standing orders, or ask you for one"),
     (r"/api/sending/pause", "Pause all sending"),
     (r"/api/company", "Read your company"),
     (r"/api/offers/accepted", "Read who said yes to your offer"),

@@ -1704,12 +1704,19 @@ async def run_discovery(
     queries: list[DiscoveryQuery] | None = None,
     max_spend: float = 1.0,
     dry_run: bool = False,
+    max_new_companies: int | None = None,
+    started_by: str = "",
 ) -> DiscoveryReport:
     """Discover businesses and record what was learned about them.
 
     ``dry_run`` estimates and returns without calling anything. Run it first,
     every time: the first small trial is what exposes the data-quality
     problems that would otherwise poison every market you scale to.
+
+    ``max_new_companies`` stops the run once that many new companies are in
+    (standing orders' daily limit). ``started_by`` is recorded on the run
+    ("engine", "agent", "request"), so a week's spend under standing orders
+    can be added up apart from searches the person ran by hand.
     """
     from sellbird.config import live_do_not_contact, load_env
     from sellbird.gate import do_not_contact_domain_match
@@ -1756,8 +1763,11 @@ async def run_discovery(
 
     report.run_id = await state.start_run(
         "discover", provider=provider_key,
-        params={"queries": len(queries), "estimate": report.estimated_cost},
+        params={"queries": len(queries), "estimate": report.estimated_cost,
+                **({"by": started_by} if started_by else {})},
     )
+    cap_reached = (lambda: max_new_companies is not None
+                   and report.new_companies >= max_new_companies)
 
     # Resolved once per run, not per result: the list may live in a file, and
     # re-reading it a few hundred times would turn a config lookup into I/O
@@ -1780,6 +1790,9 @@ async def run_discovery(
                     break
                 if report.actual_cost > max_spend:
                     report.stopped = "budget reached"
+                    break
+                if cap_reached():
+                    report.stopped = "new-company limit reached"
                     break
                 if i and provider.key == "osm":
                     await asyncio.sleep(OpenStreetMap.MIN_INTERVAL)
@@ -1811,6 +1824,8 @@ async def run_discovery(
                 report.found += len(found)
                 batch = []
                 for biz in found:
+                    if cap_reached():
+                        break
                     if query.preset == "hiring" and biz.domain and not is_junk(biz.domain):
                         # Judged on the host as found first: jobs.lever.co
                         # stripped would be lever.co, a vendor, not junk.

@@ -4234,7 +4234,7 @@ function setupHtml(st, engine, mode, setup) {
     sec('su-agent', 'Your agent', '<div class="w">' +
       row('agent', 'Connect and permissions', 'Connect ' + escHtml(agentName()) + ', what it may do, everything it did, and the switch that cuts it off', '', '') + '</div>' +
       '<div class="cant"><p class="cant-h">What ' + escHtml(agentName()) + ' can\'t do</p>' +
-      ['Approve or send an email, a reply or a text', 'Buy anything or start a paid search', 'Turn sending back on, or turn on autopilot',
+      ['Approve or send an email, a reply or a text', 'Search beyond your standing orders, or change them', 'Turn sending back on, or turn on autopilot',
        'Let itself back in after you cut it off'].map(x => '<div>' + LOCK_SVG + '<span>' + x + '</span></div>').join('') +
       '<p>Those stay your clicks, here.</p></div>') +
     sec('su-account', 'Account', '<div class="w">' +
@@ -4960,10 +4960,78 @@ async function removeNeverEmail(id) {
 async function loadLimits() {
   const el = document.getElementById('limits-body');
   if (!el) return;
-  const d = await api('/api/limits');
+  const [d, so] = await Promise.all([api('/api/limits'), api('/api/standing-orders')]);
   if (!d) { el.innerHTML = offlineState(); return; }
   if (d.error) { el.innerHTML = emptyState(icon('alert'), 'Couldn\'t read the limits', escHtml(d.error)); return; }
-  el.innerHTML = limitsHtml(d);
+  el.innerHTML = (so && !so.error ? ordersHtml(so) : '') + limitsHtml(d);
+}
+
+// ── Standing orders: what Sellbird may find on its own (sellbird/standing_orders.py) ──
+
+function ordersHtml(s) {
+  const o = s.orders || {};
+  const money = v => '$' + Number(v || 0).toFixed(2);
+  const pending = (s.requests || []).filter(r => r.status === 'pending');
+  const reqs = pending.length ? '<section class="sec span"><h2>Searches waiting for you</h2><div class="w">' +
+    pending.map(r => '<div class="row"><div class="grow"><p class="t">' + escHtml(r.provider_label) + ', ' +
+      escHtml(String(r.queries)) + ' searches, about ' + money(r.estimate) + '</p><p class="s">Asked by ' +
+      escHtml(r.by === 'engine' ? 'Sellbird' : r.by === 'agent' ? agentName() : r.by) + '. ' + escHtml(r.reason) + '</p></div>' +
+      '<button class="btn btn-primary btn-sm" onclick="ordersAnswer(' + jsq(r.id) + ',\'approve\')">Approve and search</button> ' +
+      '<button class="btn btn-secondary btn-sm" onclick="ordersAnswer(' + jsq(r.id) + ',\'reject\')">Turn down</button></div>').join('') +
+    '</div></section>' : '';
+  const src = (s.sources || []).map(x => '<label class="cohort-pick"><input type="checkbox" name="so-src" value="' + escHtml(x.key) + '"' +
+    ((o.providers || []).includes(x.key) ? ' checked' : '') + '> ' + escHtml(x.label) +
+    ' <span class="s">' + escHtml(x.cost_note || '') + (x.configured ? '' : ' (needs its key in .env)') + '</span></label>').join('<br>');
+  const num = (id, label, value, step, hint) => '<div class="form-group"><label class="form-label" for="' + id + '">' + label +
+    '</label><input class="form-input" id="' + id + '" type="number" min="0" step="' + step + '" value="' + escHtml(String(value)) + '">' +
+    (hint ? '<div class="form-hint">' + hint + '</div>' : '') + '</div>';
+  const yes = (id, label, on) => '<label class="cohort-pick"><input type="checkbox" id="' + id + '"' + (on ? ' checked' : '') + '> ' + label + '</label>';
+  const state = o.enabled
+    ? 'On. Sellbird searches by itself once a day when fewer than ' + escHtml(String(o.min_untouched_companies)) +
+      ' companies are left to work on (now ' + escHtml(String(s.untouched_companies)) + '). This week: ' + money(s.spent_this_week) +
+      ' of ' + money(o.max_spend_per_week) + ' spent. Today: ' + escHtml(String(s.new_companies_today)) + ' of ' +
+      escHtml(String(o.max_new_companies_per_day)) + ' new companies.'
+    : 'Off. Sellbird only searches when you press Run on Find businesses' + (s.stopped ? '' : '.');
+  return reqs + '<section class="sec span"><h2>Finding businesses on its own</h2><div class="w">' +
+    '<div class="row"><div class="grow"><p class="t">Standing orders</p><p class="s">' + state +
+    (s.stopped ? ' Searching is stopped (' + escHtml(s.stopped) + '). Saving these turns it back on.' : '') + '</p></div>' +
+    '<span class="tag ' + (o.enabled ? 'good' : '') + '">' + (o.enabled ? 'On' : 'Off') + '</span></div>' +
+    '<div style="padding:var(--sp-3) var(--sp-4)">' +
+    '<p class="form-label">Sources it may use without asking</p><div class="form-group">' + src + '</div>' +
+    '<div class="form-row">' +
+    num('so-budget', 'Weekly budget ($)', o.max_spend_per_week, '0.5', '0 means free sources only.') +
+    num('so-perday', 'New companies a day', o.max_new_companies_per_day, '1', '') +
+    num('so-below', 'Search when fewer than this are left', o.min_untouched_companies, '1', 'Companies nobody has looked for people at yet.') +
+    '</div><div class="form-group">' +
+    yes('so-agent', 'Let ' + escHtml(agentName()) + ' start a search inside these limits', o.agent_may_start) + '<br>' +
+    yes('so-ask', 'Ask me before every search anyway', o.ask_before_each_run) + '</div>' +
+    '<button class="btn btn-primary btn-sm" onclick="ordersSave(true)">' + (o.enabled ? 'Save' : 'Turn on') + '</button> ' +
+    (o.enabled ? '<button class="btn btn-secondary btn-sm" onclick="ordersSave(false)">Turn off</button>' : '') +
+    '</div><p class="w-f">A search outside these limits never runs on its own: it waits here for you. Only you can change them.</p>' +
+    '</div></section>';
+}
+
+async function ordersSave(enabled) {
+  const val = id => { const el = document.getElementById(id); return el ? Number(el.value) : 0; };
+  const on = id => { const el = document.getElementById(id); return !!(el && el.checked); };
+  const body = {
+    enabled: enabled,
+    providers: Array.from(document.querySelectorAll('input[name="so-src"]:checked')).map(x => x.value),
+    max_spend_per_week: val('so-budget'), max_new_companies_per_day: val('so-perday'),
+    min_untouched_companies: val('so-below'), agent_may_start: on('so-agent'), ask_before_each_run: on('so-ask'),
+  };
+  const res = await api('/api/standing-orders', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)});
+  if (res && res.success) showToast(enabled ? 'Standing orders saved.' : 'Standing orders are off.', 'success');
+  else showToast(failMsg(res, 'Could not save the standing orders.'), 'error');
+  loadLimits();
+}
+
+async function ordersAnswer(id, answer) {
+  const res = await api('/api/discover/requests/' + encodeURIComponent(id) + '/' + answer, {method: 'POST'});
+  if (res && res.success) showToast(answer === 'approve' ? 'Approved. The search is running.' : 'Turned down.', 'success');
+  else showToast(failMsg(res, 'Could not answer that request.'), 'error');
+  loadLimits();
 }
 
 function limitsHtml(d) {

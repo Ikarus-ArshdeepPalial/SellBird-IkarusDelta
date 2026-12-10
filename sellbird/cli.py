@@ -1082,6 +1082,93 @@ def cmd_sending(args):
     asyncio.run(_run())
 
 
+def cmd_orders(args):
+    """Standing orders: what Sellbird may find on its own. Shows them, changes
+    them, and answers searches waiting for approval. You run this, so it may
+    do what the agent can't."""
+    from sellbird import standing_orders as so
+    from sellbird.state import StateManager
+
+    async def _run():
+        state = StateManager()
+        await state.init_db()
+
+        if args.approve or args.reject:
+            rid = args.approve or args.reject
+            if args.reject:
+                await so.answer_request(state, rid, False, "user")
+                print(f"\n  Turned down search {rid}.\n")
+                return
+            from sellbird.config import load_config
+            from sellbird.pipeline import run_prospecting
+            config = load_config()
+            pending = next((r for r in await so.list_requests(state) if r.get("id") == rid), None)
+            if pending is None or pending.get("status") != "pending":
+                raise so.OrdersError("That request isn't waiting any more.")
+            plan, cap = so.approved_run_args(config, pending)
+            await so.answer_request(state, rid, True, "user")
+            await state.set_setting("discovery_paused", "")
+            print(f"\n  Approved. Searching {pending['provider_label']}: {len(plan.queries)} queries, "
+                  f"spending at most ${cap:.2f}...\n")
+            result = await run_prospecting(state, config, plan.provider, plan.queries,
+                                           max_spend=cap, started_by=so.BY_REQUEST)
+            print(f"  Done: {result.summary_line()}.")
+            for err in result.errors[:5]:
+                print(f"  ! {err}")
+            print()
+            return
+
+        changes = {k: v for k, v in {
+            "providers": [p.strip() for p in args.sources.split(",")] if args.sources else None,
+            "max_spend_per_week": args.weekly_budget,
+            "max_new_companies_per_day": args.per_day,
+            "min_untouched_companies": args.when_below,
+            "ask_before_each_run": {"yes": True, "no": False}.get(args.ask_each_time),
+            "agent_may_start": {"yes": True, "no": False}.get(args.agent),
+        }.items() if v is not None}
+        if args.on or args.off or changes:
+            current = (await so.load(state)).as_dict()
+            current.update(changes)
+            if args.on or args.off:
+                current["enabled"] = bool(args.on)
+            orders = await so.save(state, current, "user")
+            print("\n  Saved." + ("" if orders.enabled else " Standing orders are off."))
+
+        s = await so.status(state)
+        o = s["orders"]
+        labels = {x["key"]: x["label"] + ("" if x["configured"] else " (not set up in .env)")
+                  for x in s["sources"]}
+        print("\n  Standing orders: " + ("ON" if o["enabled"] else "OFF"))
+        print("  " + "=" * 60)
+        print(f"  Sources it may use:        {', '.join(labels.get(p, p) for p in o['providers'])}")
+        print(f"  Weekly budget:             ${o['max_spend_per_week']:.2f}"
+              f"   (${s['spent_this_week']:.2f} spent, ${s['budget_left']:.2f} left)")
+        print(f"  New companies a day:       {o['max_new_companies_per_day']}"
+              f"   ({s['new_companies_today']} today)")
+        print(f"  Searches by itself when:   fewer than {o['min_untouched_companies']} companies are "
+              f"left to work on (now {s['untouched_companies']}), once a day")
+        print(f"  Asks before every search:  {'yes' if o['ask_before_each_run'] else 'no'}")
+        print(f"  Agent may start searches:  {'yes' if o['agent_may_start'] else 'no'}")
+        if s["stopped"]:
+            print(f"  Stopped: {s['stopped']} (turning the orders on again clears this)")
+        pending = [r for r in s["requests"] if r.get("status") == "pending"]
+        if pending:
+            print(f"\n  Waiting for you ({len(pending)}):")
+            for r in pending:
+                print(f"    [{r['id']}] {r['provider_label']}, {r['queries']} queries, "
+                      f"about ${r['estimate']:.2f}. Asked by {r['by']}: {r['reason']}")
+            print("\n  Approve: sellbird orders --approve ID    Turn down: sellbird orders --reject ID")
+        if not o["enabled"]:
+            print("\n  Turn on: sellbird orders --on --sources osm,tinyfish --weekly-budget 0 --per-day 30")
+        print()
+
+    try:
+        asyncio.run(_run())
+    except so.OrdersError as e:
+        print(f"\n  {e}\n")
+        raise SystemExit(2)
+
+
 def _carry_over_from_harvey():
     """Move a Harvey-era install's files to their new names and say so once."""
     import sellbird
@@ -1483,6 +1570,27 @@ def main():
     sub.add_argument("sending_action", nargs="?", default="status",
                      choices=["pause", "resume", "status"])
     sub.set_defaults(func=cmd_sending)
+
+    sub = subparsers.add_parser(
+        "orders", help="Standing orders: what Sellbird may find on its own, and searches waiting for you")
+    switch = sub.add_mutually_exclusive_group()
+    switch.add_argument("--on", action="store_true", help="Turn standing orders on")
+    switch.add_argument("--off", action="store_true", help="Turn standing orders off")
+    sub.add_argument("--sources", default="", help="Comma-separated source keys, e.g. osm,tinyfish "
+                                                   "(see: sellbird discover --providers)")
+    sub.add_argument("--weekly-budget", type=float, default=None,
+                     help="Dollars a week it may spend without asking (0 = free sources only)")
+    sub.add_argument("--per-day", type=int, default=None, help="New companies it may add a day")
+    sub.add_argument("--when-below", type=int, default=None,
+                     help="Search by itself when fewer companies than this are left to work on")
+    sub.add_argument("--ask-each-time", choices=["yes", "no"], default=None,
+                     help="Approve every search yourself, even inside the limits")
+    sub.add_argument("--agent", choices=["yes", "no"], default=None,
+                     help="Whether Claude/Codex may start a search inside the limits")
+    answer = sub.add_mutually_exclusive_group()
+    answer.add_argument("--approve", metavar="ID", default="", help="Approve and run a waiting search")
+    answer.add_argument("--reject", metavar="ID", default="", help="Turn down a waiting search")
+    sub.set_defaults(func=cmd_orders)
 
     sub = subparsers.add_parser(
         "warmup", help="Check if your sending domain is set up and warmed up for cold email")
