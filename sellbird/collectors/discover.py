@@ -27,7 +27,7 @@ import logging
 import math
 import re
 from html import unescape
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, timedelta
 from urllib.parse import urlparse
 
@@ -507,6 +507,11 @@ class DiscoveryProvider:
 
     def configured(self, env: dict) -> bool:
         return not self.missing_keys(env)
+
+    def cant_search(self, query: DiscoveryQuery) -> bool:
+        """True when this source can't answer this query at all, known before
+        anything is called (OpenStreetMap only knows some trades)."""
+        return False
 
     def estimate(self, queries: list[DiscoveryQuery]) -> float:
         """Projected spend, in dollars, before anything is called."""
@@ -1134,6 +1139,9 @@ class OpenStreetMap(DiscoveryProvider):
                 return tags
         return []
 
+    def cant_search(self, query) -> bool:
+        return not self._tags(query.term)
+
     async def fetch(self, client, env, query):
         if not query.coordinate:
             logger.warning("osm: no coordinate for %r — Overpass needs a "
@@ -1691,6 +1699,35 @@ def build_queries(config, cities: list[str] | None = None,
     ]
 
 
+def split_searchable(provider_key: str, queries: list[DiscoveryQuery]
+                     ) -> tuple[list[DiscoveryQuery], list[str]]:
+    """(queries this source can answer, what it can't search), checked before a
+    run starts so nobody waits through searches that can only fail."""
+    provider = PROVIDERS.get(provider_key)
+    if provider is None:
+        return list(queries), []
+    ok, skipped = [], []
+    for q in queries:
+        if provider.cant_search(q):
+            if q.term not in skipped:
+                skipped.append(q.term)
+        else:
+            ok.append(q)
+    return ok, skipped
+
+
+def cant_search_message(provider_key: str, skipped: list[str], nothing_left: bool) -> str:
+    """Plain words for what a source can't search, and what to do."""
+    provider = PROVIDERS.get(provider_key)
+    label = provider.label if provider else provider_key
+    what = ", ".join(f"'{t}'" for t in skipped[:2]) + (f" and {len(skipped) - 2} more" if len(skipped) > 2 else "")
+    if nothing_left:
+        return (f"{label} can't search your industries ({what}): it only knows local trades "
+                "such as plumbers, dentists and lawyers. Pick another source, such as TinyFish, "
+                "Serper or DataForSEO.")
+    return f"{label} can't search {what}: those are skipped, the rest are searched."
+
+
 def estimate_cost(provider_key: str, queries: list[DiscoveryQuery]) -> float:
     """Projected spend. Always call this before a run — and print it."""
     provider = PROVIDERS.get(provider_key)
@@ -1727,6 +1764,14 @@ async def run_discovery(
         raise ValueError(f"unknown discovery provider: {provider_key!r}")
 
     queries = queries or build_queries(config)
+    # The safety net: callers check first (split_searchable), so a search this
+    # source can't answer never runs only to fail.
+    queries, skipped = split_searchable(provider_key, queries)
+    if not queries:
+        report = DiscoveryReport(provider=provider_key, queries=0)
+        report.errors.append("Nothing was started. " + cant_search_message(provider_key, skipped, True))
+        report.stopped = "nothing this source can search"
+        return report
     if provider.needs_coordinates:
         queries = await resolve_coordinates(state, queries)
     report = DiscoveryReport(provider=provider_key, queries=len(queries))
@@ -1768,6 +1813,20 @@ async def run_discovery(
     )
     cap_reached = (lambda: max_new_companies is not None
                    and report.new_companies >= max_new_companies)
+    # What Resume needs if this process dies part-way (sellbird/progress.py).
+    resume = {"provider": provider_key, "queries": [asdict(q) for q in queries],
+              "max_spend": max_spend, "max_new": max_new_companies, "started_by": started_by}
+
+    from datetime import datetime as _dt, timezone as _tz
+    began = _dt.now(_tz.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+    async def progress(done: int, now: str = ""):
+        note = (f"{report.new_companies} new companies, ${report.actual_cost:.2f}"
+                + (f", now: {now}" if now else ""))
+        await state.set_run_progress(report.run_id, done, len(queries), note,
+                                     resume={**resume, "spent": report.actual_cost,
+                                             "new": report.new_companies})
+    await progress(0)
 
     # Resolved once per run, not per result: the list may live in a file, and
     # re-reading it a few hundred times would turn a config lookup into I/O
@@ -1785,8 +1844,8 @@ async def run_discovery(
             for i, query in enumerate(queries):
                 # The kill switch is read between batches, not once at the
                 # top: a long run has to be stoppable while it is running.
-                if await state.get_setting("discovery_paused"):
-                    report.stopped = "paused"
+                if await state.stop_requested(began):
+                    report.stopped = "stopped by you"
                     break
                 if report.actual_cost > max_spend:
                     report.stopped = "budget reached"
@@ -1794,6 +1853,7 @@ async def run_discovery(
                 if cap_reached():
                     report.stopped = "new-company limit reached"
                     break
+                await progress(i, query.keyword())
                 if i and provider.key == "osm":
                     await asyncio.sleep(OpenStreetMap.MIN_INTERVAL)
 
@@ -1907,7 +1967,9 @@ async def run_discovery(
                     report.stopped = provider.stop_reason
                     break
 
-        await state.finish_run(report.run_id, status="completed",
+        await progress(report.queries_ran if report.stopped else len(queries))
+        await state.finish_run(report.run_id,
+                               status="stopped" if report.stopped == "stopped by you" else "completed",
                                records=report.new_companies + report.known_companies,
                                cost_usd=report.actual_cost)
     except Exception as e:

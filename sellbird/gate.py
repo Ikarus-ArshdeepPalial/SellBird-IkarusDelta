@@ -372,6 +372,11 @@ def allowed_link_domains(config) -> set[str]:
         out.add(_host(address.rsplit("@", 1)[1]))
     for entry in getattr(email_cfg, "link_domains", None) or []:
         out.update(find_link_domains(str(entry)) or [_host(str(entry))])
+    # Your library's links and your signature's: the user added them in the
+    # dashboard, so they're yours.
+    from sellbird.media import link_domains
+    for entry in link_domains(config):
+        out.update(find_link_domains(str(entry)))
     return {d for d in out if d}
 
 
@@ -510,6 +515,15 @@ def autopilot_review(subject: str, body: str, config, root=None, recipient: str 
         reasons.append(
             f"links to {', '.join(foreign[:3])}, not one of your domains "
             "(add it to channels.email.link_domains if it's yours)")
+    # A picture or link from your library always waits for you, even on
+    # autopilot: you see what's shared before it goes.
+    from sellbird.media import PICTURE_RE, items as library_items
+    shared = [i.title for i in library_items(config)
+              if (i.kind == "picture" and re.search(r"\[picture:\s*" + re.escape(i.id) + r"\s*\]", body or ""))
+              or (i.kind == "link" and i.url and i.url.rstrip("/") in (body or ""))]
+    if shared or PICTURE_RE.search(body or ""):
+        reasons.append("shares " + (f'"{shared[0]}"' if shared else "a picture") +
+                       " from your pictures and links, which always waits for you")
     ours = own_phone_numbers(config)
     numbers = list(dict.fromkeys(n for n in find_phone_numbers(text) if not _is_our_number(n, ours)))
     if numbers:

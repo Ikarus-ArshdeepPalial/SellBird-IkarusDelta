@@ -171,6 +171,17 @@ def cmd_train(args):
         print(f"  {e}")
         sys.exit(2)
 
+    if brain_config.provider == "claude":
+        # Say so now, not as a failed model call halfway through training.
+        from sellbird.claude_runtime import codex_hint, find_claude
+        if not find_claude():
+            print("  Claude CLI isn't installed here, and training needs a model.")
+            print("  Install it: https://code.claude.com/docs/en/setup, then run 'claude login'.")
+            hint = codex_hint(url).strip()
+            if hint:
+                print(f"  {hint}")
+            sys.exit(2)
+
     trainer = Trainer(brain_config=brain_config)
     asyncio.run(trainer.train(url, max_pages=args.max_pages))
 
@@ -332,6 +343,90 @@ def cmd_status(args):
     if not asyncio.run(_status()):
         # `sellbird status --check` failing is something scripts can act on.
         raise SystemExit(1)
+
+
+WAIT_STEP = 5          # sellbird wait checks this often (seconds)
+WAIT_SETTLE = 2        # quiet checks in a row before it calls the run over:
+                       # finding businesses hands over to reading websites
+WAIT_MAX_MINUTES = 90
+
+
+def _sellbird_working() -> bool:
+    try:
+        from sellbird.pidfile import pid_alive, read_pid
+        pid = read_pid()
+        return bool(pid) and pid_alive(pid)
+    except Exception:
+        return True      # unsure: don't push a start
+
+
+def _waited_for(running: list[dict]) -> list[dict]:
+    """Runs someone started: the engine's regular round never ends, so it isn't waited on."""
+    return [r for r in running if not r.get("by_engine")]
+
+
+async def wait_for_runs(state, max_minutes: float = WAIT_MAX_MINUTES, step: float = WAIT_STEP,
+                        sleep=None) -> dict:
+    """Block until nothing someone started is running, then say how it ended.
+
+    Returns {"waited": bool, "timed_out": bool, "summary": str, "ended": [lines], "next": str}.
+    """
+    import asyncio
+    from sellbird import progress
+
+    sleep = sleep or asyncio.sleep
+    deadline = max(0.0, float(max_minutes)) * 60
+    elapsed, quiet, waited = 0.0, 0, False
+    while True:
+        out = await progress.overview(state)
+        if _waited_for(out["running"]):
+            waited, quiet = True, 0
+        else:
+            quiet += 1
+            if quiet >= WAIT_SETTLE or not waited:
+                break
+        if elapsed >= deadline:
+            return {"waited": waited, "timed_out": True, "summary": out["summary"], "ended": [],
+                    "next": "Still running. Tell the user where it stands; run `sellbird wait` "
+                            "again to keep waiting."}
+        await sleep(step)
+        elapsed += step
+    ended = [r["line"] for r in out["recent"][:2]]
+    if out["stopped"]:
+        nxt = ("It stopped before finishing. Tell the user; only they can press Resume on the "
+               "dashboard's Today page.")
+    elif not waited:
+        nxt = "Nothing was running. Tell the user what finished last."
+    else:
+        nxt = ("Tell the user how it went, then carry on with what they asked for next. "
+               "Emails that need sending wait for their approval: call approve_emails for the "
+               "link to the Approvals screen and give it to them, "
+               "never approve them yourself.")
+        if not _sellbird_working():
+            nxt = ("Tell the user how it went. Sellbird is paused, so nobody reads these sites "
+                   "or writes to them yet: offer to start it, and on yes call start_sellbird "
+                   "(Sellbird asks them itself).")
+    return {"waited": waited, "timed_out": False, "summary": out["summary"], "ended": ended,
+            "next": nxt}
+
+
+def cmd_wait(args):
+    """Wait until the running search or website reading finishes, then say how it ended."""
+    from sellbird.state import StateManager
+
+    async def _wait():
+        state = StateManager()
+        await state.init_db()
+        return await wait_for_runs(state, max_minutes=args.max_minutes)
+
+    r = asyncio.run(_wait())
+    if r["timed_out"]:
+        print(f"Still running after {args.max_minutes:g} minutes. {r['summary']}")
+    elif not r["waited"]:
+        print(r["summary"])
+    else:
+        print("Done. " + " ".join(r["ended"] or [r["summary"]]))
+    print("Next: " + r["next"])
 
 
 def cmd_usage(args):
@@ -1105,13 +1200,13 @@ def cmd_orders(args):
             pending = next((r for r in await so.list_requests(state) if r.get("id") == rid), None)
             if pending is None or pending.get("status") != "pending":
                 raise so.OrdersError("That request isn't waiting any more.")
-            plan, cap = so.approved_run_args(config, pending)
+            plan, cap, max_new = so.approved_run_args(config, pending)
             await so.answer_request(state, rid, True, "user")
-            await state.set_setting("discovery_paused", "")
             print(f"\n  Approved. Searching {pending['provider_label']}: {len(plan.queries)} queries, "
                   f"spending at most ${cap:.2f}...\n")
             result = await run_prospecting(state, config, plan.provider, plan.queries,
-                                           max_spend=cap, started_by=so.BY_REQUEST)
+                                           max_spend=cap, max_new_companies=max_new,
+                                           started_by=so.BY_REQUEST)
             print(f"  Done: {result.summary_line()}.")
             for err in result.errors[:5]:
                 print(f"  ! {err}")
@@ -1132,13 +1227,13 @@ def cmd_orders(args):
             if args.on or args.off:
                 current["enabled"] = bool(args.on)
             orders = await so.save(state, current, "user")
-            print("\n  Saved." + ("" if orders.enabled else " Standing orders are off."))
+            print("\n  Saved." + ("" if orders.enabled else " Auto-search is off."))
 
         s = await so.status(state)
         o = s["orders"]
         labels = {x["key"]: x["label"] + ("" if x["configured"] else " (not set up in .env)")
                   for x in s["sources"]}
-        print("\n  Standing orders: " + ("ON" if o["enabled"] else "OFF"))
+        print("\n  Auto-search: " + ("ON" if o["enabled"] else "OFF"))
         print("  " + "=" * 60)
         print(f"  Sources it may use:        {', '.join(labels.get(p, p) for p in o['providers'])}")
         print(f"  Weekly budget:             ${o['max_spend_per_week']:.2f}"
@@ -1465,6 +1560,13 @@ def main():
                      help="Print the unlock link (with its token) and exit")
     sub.set_defaults(func=cmd_dashboard)
 
+    # sellbird wait
+    sub = subparsers.add_parser(
+        "wait", help="Wait until the running search or website reading finishes, then say how it ended")
+    sub.add_argument("--max-minutes", type=float, default=WAIT_MAX_MINUTES,
+                     help=f"Give up waiting after this long (default {WAIT_MAX_MINUTES})")
+    sub.set_defaults(func=cmd_wait)
+
     # sellbird status
     sub = subparsers.add_parser("status", help="Show pipeline status")
     sub.add_argument(
@@ -1572,10 +1674,10 @@ def main():
     sub.set_defaults(func=cmd_sending)
 
     sub = subparsers.add_parser(
-        "orders", help="Standing orders: what Sellbird may find on its own, and searches waiting for you")
+        "orders", help="Auto-search: what Sellbird may find on its own, and searches waiting for you")
     switch = sub.add_mutually_exclusive_group()
-    switch.add_argument("--on", action="store_true", help="Turn standing orders on")
-    switch.add_argument("--off", action="store_true", help="Turn standing orders off")
+    switch.add_argument("--on", action="store_true", help="Turn auto-search on")
+    switch.add_argument("--off", action="store_true", help="Turn auto-search off")
     sub.add_argument("--sources", default="", help="Comma-separated source keys, e.g. osm,tinyfish "
                                                    "(see: sellbird discover --providers)")
     sub.add_argument("--weekly-budget", type=float, default=None,

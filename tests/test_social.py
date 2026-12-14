@@ -145,7 +145,9 @@ async def test_the_mcp_tools_reach_the_social_routes():
     server = mcp_server.build_server(lambda: Client())
     names = {t.name for t in await server.list_tools()}
     assert {"social_playbooks", "social_playbook_get", "social_post_draft", "social_post_mark_posted"} <= names
-    assert not any("approve" in n for n in names)
+    # Approving a post is the person's alone: no tool does it. (approve_search and
+    # approve_emails ask the person Sellbird's own Yes / No: sellbird/chat_approvals.py.)
+    assert not any("approve" in n for n in names - {"approve_search", "approve_emails"})
     await server.call_tool("social_post_draft", {"playbook": "proof", "platform": "x", "body": "Hi"})
     await server.call_tool("social_post_mark_posted", {"post_id": "p/1", "url": "https://social.example/1"})
     assert calls[0][:2] == ("POST", "/api/social/posts") and calls[0][2]["platform"] == "x"

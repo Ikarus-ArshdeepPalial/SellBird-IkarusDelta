@@ -96,6 +96,10 @@ def _read_knowledge(folder: str, name: str) -> str:
         return read_user_text(shipped / folder / f"{name}.md")
 
 
+# Filled by the sender for each recipient, never by a prompt.
+EMAIL_MERGE_VARS = {"first_name", "last_name", "company", "title"}
+
+
 class Brain:
     def __init__(self, state: StateManager, brain_config=None, transport=None):
         """``transport``, when given, replaces the Claude and Codex CLIs: an
@@ -419,8 +423,10 @@ class Brain:
                 return response
 
             except FileNotFoundError:
+                from sellbird.claude_runtime import codex_hint
                 logger.error(
                     "Claude CLI not found. Install it: https://code.claude.com/docs/en/setup"
+                    + codex_hint()
                 )
                 return ""  # not retryable
             except asyncio.CancelledError:
@@ -732,7 +738,9 @@ class Brain:
         for key, value in kwargs.items():
             template = template.replace(f"{{{{{key}}}}}", str(value))
         # Surface templating mistakes early instead of sending {{foo}} to Claude
-        leftover = re.findall(r"\{\{(\w+)\}\}", template)
+        # ...but not the email merge variables: the model may put them in an
+        # email on purpose, and the sender fills them for each recipient.
+        leftover = [v for v in re.findall(r"\{\{(\w+)\}\}", template) if v not in EMAIL_MERGE_VARS]
         if leftover:
             logger.warning(
                 f"Prompt '{prompt_name}' has unfilled variables: {sorted(set(leftover))}"

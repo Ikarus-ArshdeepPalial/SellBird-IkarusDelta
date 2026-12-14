@@ -22,6 +22,7 @@ from sellbird.config import (
 )
 from sellbird.form_mail import is_form_notification
 from sellbird.gate import autopilot_review, do_not_contact_match, pre_send_check
+from sellbird import media
 from sellbird.email_style import style_problems, tidy
 from sellbird.humanize import humanize, humanizer_enabled
 from sellbird.integrations.instantly import InstantlyClient
@@ -1659,6 +1660,7 @@ Write a reply that:"""
 - Makes it easy for them to refer (one-line ask)
 - Under 50 words"""
 
+        prompt += media.prompt_block(self.config, "replies")
         prompt += "\n\nWrite ONLY the email body. No subject line, no greeting label, no signature block, no markdown."
 
         response = await self.brain.think(
@@ -1677,11 +1679,15 @@ Write a reply that:"""
         if response.lower().startswith(("i can't", "i cannot", "as an ai", "sorry,")):
             logger.warning("Handler: Model returned meta-text instead of an email. Discarding.")
             return ""
+        # A picture's marker stays out of the rewrites and goes back at the end.
+        response, ids = media.take_pictures(response)
+        usable = {i.id for i in media.allowed_in(self.config, "replies") if i.kind == "picture"}
         polished = await humanize(
             self.brain, [{"subject": "", "body": response}], agent="handler",
             enabled=humanizer_enabled(self.config),
         )
-        return await self._keep_to_rules(tidy(polished[0]["body"]), prospect)
+        kept = await self._keep_to_rules(tidy(polished[0]["body"]), prospect)
+        return media.put_pictures(kept, [i for i in ids if i in usable]) if kept else kept
 
     async def _keep_to_rules(self, body: str, prospect) -> str:
         """``body`` after at most one rewrite for Sellbird's writing rules

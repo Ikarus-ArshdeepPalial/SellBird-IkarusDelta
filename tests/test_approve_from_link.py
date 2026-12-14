@@ -277,7 +277,7 @@ def test_nothing_waiting_gives_no_link(client, agent, devices):  # noqa: F811
 def test_the_link_says_when_no_browser_is_marked_yet(client, agent, devices):  # noqa: F811
     _email(client)
     out = agent.post("/api/approval-links", json={}).json()
-    assert out["remembered_browsers"] == 0 and "mark" in out["note"]
+    assert out["remembered_browsers"] == 0 and "dashboard" in out["note"]
 
 
 def test_a_waiting_search_is_approved_from_the_link(client, agent, devices, launched):  # noqa: F811
@@ -320,3 +320,64 @@ def test_only_a_digest_is_stored(tmp_path):
     store = approvals.ApproverDevices(tmp_path / "d")
     token = store.register("test")
     assert token not in (tmp_path / "d").read_text(encoding="utf-8")
+
+
+# ── A browser you open your own dashboard in is remembered by itself ──
+
+
+def test_your_own_dashboard_remembers_the_browser(client, devices):  # noqa: F811
+    got = client.post("/api/approver/auto")
+    assert got.json()["remembered"] is True and got.cookies.get(approvals.APPROVER_COOKIE)
+    assert len(devices.listing()) == 1
+
+
+def test_the_agent_and_its_pane_are_never_remembered(client, agent, devices):  # noqa: F811
+    assert agent.post("/api/approver/auto").status_code == 403
+    with _browser() as http:
+        got = http.post("/api/approver/auto", headers=_pane_headers(agent))
+        assert got.status_code in (200, 403) and not got.cookies.get(approvals.APPROVER_COOKIE)
+    assert devices.listing() == []
+
+
+def test_forget_all_stops_remembering_until_you_remember_by_hand(client, devices):  # noqa: F811
+    client.post("/api/approver/auto")
+    client.post("/api/approver/forget")
+    assert client.post("/api/approver/auto").json()["remembered"] is False
+    assert devices.listing() == []
+    _remember(client)
+    assert client.post("/api/approver/auto").json()["remembered"] is True
+
+
+def test_a_remembered_browser_uploads_a_picture_from_the_link(client, agent, devices, tmp_path, monkeypatch):  # noqa: F811
+    import base64
+    import io
+
+    import yaml
+    from PIL import Image
+
+    from sellbird import media
+    from sellbird.config import load_config
+    from tests.test_media import CONFIG
+    path = tmp_path / "sellbird.local.yaml"
+    path.write_text(yaml.safe_dump(CONFIG), encoding="utf-8")
+    monkeypatch.setattr(dash, "_offer_config_file", lambda: path)
+    monkeypatch.setattr("sellbird.config.load_config", lambda *a: load_config(str(path)))
+    monkeypatch.setattr(media, "PROJECT_ROOT", tmp_path)
+    buf = io.BytesIO()
+    Image.new("RGB", (40, 30), (90, 120, 160)).save(buf, "PNG")
+    pic = {"kind": "picture", "title": "Sofa render", "when": "",
+           "data": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()}
+
+    _email(client)
+    ref = _ref(agent)
+    assert agent.post(f"/api/approve/{ref}/pictures", json=pic).status_code == 403
+    jar = _remember(client)
+    with _browser() as http:
+        assert http.post(f"/api/approve/{ref}/pictures", json=pic).status_code == 401
+        assert http.post(f"/api/approve/{ref}/pictures", headers=jar,
+                         json={**pic, "kind": "link", "url": "https://example.org"}).status_code == 400
+        got = http.post(f"/api/approve/{ref}/pictures", headers=jar, json=pic).json()
+        assert got["success"] and got["id"]
+        assert [p["id"] for p in got["pictures"]] == [got["id"]]
+        assert got["pictures"][0]["preview"].startswith("data:image/png")
+        assert http.post("/api/approve/no-such-link/pictures", headers=jar, json=pic).status_code == 404

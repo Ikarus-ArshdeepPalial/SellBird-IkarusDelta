@@ -116,6 +116,24 @@ def _sender_country(value, strict: bool = True) -> str:
     return code
 
 
+def _ask_timezone() -> str:
+    """A real time zone name, confirmed by the time it is there now: quiet
+    hours in the wrong zone put Sellbird to sleep in the middle of your day."""
+    import pytz
+    from datetime import datetime
+    default = _saved_timezone() or "America/New_York"
+    while True:
+        zone = _ask("Your timezone (like Asia/Kolkata or America/New_York)", default=default).strip()
+        try:
+            here = datetime.now(pytz.timezone(zone))
+        except pytz.UnknownTimeZoneError:
+            print(f"    I don't know '{zone}'. Use a name like Asia/Kolkata, Europe/London "
+                  "or America/Los_Angeles.")
+            continue
+        print(f"    It's {here:%H:%M} there now.")
+        return zone
+
+
 def _saved_timezone() -> str:
     """usage.quiet_hours.timezone in the file setup writes to, or ""."""
     try:
@@ -669,7 +687,14 @@ class SetupWizard:
         print("\n  I won't send emails or do outreach during quiet hours.")
         quiet_start = _ask("Quiet hours start (24h format)", default="22:00")
         quiet_end = _ask("Quiet hours end (24h format)", default="07:00")
-        timezone = _ask("Your timezone", default="America/New_York")
+        timezone = _ask_timezone()
+
+        # Postal address: US law (CAN-SPAM) puts one in every cold email.
+        print()
+        print("  Every cold email ends with your postal address (US law requires it).")
+        print("  A street address, PO box or virtual mailbox all work. Enter skips it,")
+        print("  but cold email to US recipients then waits until you add one.")
+        postal_address = _ask("Your postal address", default=self._saved_postal_address())
 
         # Daily send limit
         daily_sends = _ask(
@@ -698,8 +723,17 @@ class SetupWizard:
             }
             if "channels" in self.config and "email" in self.config["channels"]:
                 self.config["channels"]["email"]["max_daily_sends"] = daily_sends
+            if postal_address.strip():
+                compliance = self.config.get("compliance")
+                if not isinstance(compliance, dict):
+                    compliance = self.config["compliance"] = {}
+                compliance["postal_address"] = postal_address.strip()
 
         _print_sellbird("Perfect. All configured.")
+
+    def _saved_postal_address(self) -> str:
+        compliance = (self.config or {}).get("compliance")
+        return str(compliance.get("postal_address") or "") if isinstance(compliance, dict) else ""
 
     def _timezone(self) -> str:
         """The timezone this run of setup chose (step 6), else the saved one."""

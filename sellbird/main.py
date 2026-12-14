@@ -4,7 +4,7 @@ import asyncio
 import logging
 import signal
 import sys
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 
 import pytz
 
@@ -116,6 +116,37 @@ def seconds_until_quiet_hours_end(config: SellbirdConfig) -> int:
 
     delta = end_today - now
     return max(int(delta.total_seconds()), 60)
+
+
+def _span(seconds: float) -> str:
+    minutes = max(0, int(seconds // 60))
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h{minutes:02d}m" if hours else f"{minutes}m"
+
+
+def quiet_hours_line(config: SellbirdConfig, now: datetime | None = None) -> str:
+    """Quiet hours in words, with their time zone and how long until they
+    change: "Quiet hours until 07:00 America/New_York (in 2h20m; it's 04:40
+    there)." Said when the engine starts, so a time zone mix-up (the engine
+    asleep at 3 pm) shows at once instead of looking like a hang."""
+    qh = config.usage.quiet_hours
+    tz = pytz.timezone(qh.timezone)
+    local = (now or datetime.now(timezone.utc)).astimezone(tz)
+    start, end = time.fromisoformat(qh.start), time.fromisoformat(qh.end)
+
+    def until(t: time) -> float:
+        at = local.replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
+        if at <= local:
+            at += timedelta(days=1)
+        return (at - local).total_seconds()
+    now_t = local.time()
+    quiet = (start <= now_t <= end) if start <= end else (now_t >= start or now_t <= end)
+    there = f"it's {local:%H:%M} there"
+    if quiet:
+        return (f"Quiet hours until {qh.end} {qh.timezone} (in {_span(until(end))}; {there}). "
+                "Sellbird sleeps until then. Change usage.quiet_hours if that time zone is wrong.")
+    return (f"Quiet hours are {qh.start}-{qh.end} {qh.timezone}, starting in {_span(until(start))} "
+            f"({there}).")
 
 
 # When nothing is writable, prospecting pauses for the rest of the day once
@@ -292,6 +323,10 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             raise
         logger.error(f"Cannot start — configuration error:\n{e}")
         return
+    try:
+        logger.info(quiet_hours_line(config))
+    except Exception:
+        pass   # a bad time zone is reported where quiet hours are checked
     env = load_env()
     state = StateManager()
     brain = Brain(state, config.brain)
@@ -339,7 +374,7 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             send_only = quiet and sender.is_native and sends_through_quiet_hours(config)
             if quiet and not send_only:
                 sleep_for = seconds_until_quiet_hours_end(config)
-                logger.info(f"Quiet hours. Sleeping for {sleep_for // 60} minutes.")
+                logger.info(f"{quiet_hours_line(config)} Sleeping for {sleep_for // 60} minutes.")
                 # Sleep in short polled chunks rather than one multi-hour
                 # wait: found in production that a system sleep/wake cycle
                 # during a long asyncio.wait_for left the process silently
@@ -552,37 +587,45 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
     logger.info("Sellbird shutting down. Deals don't close themselves, but I need a break.")
 
 
-def _needs_setup() -> bool:
-    """Check if Sellbird needs first-time setup."""
+def setup_problem() -> str:
+    """Why Sellbird isn't set up, in words that say what to do; '' when it is.
+
+    Each check names itself, so "run sellbird setup" never comes without the
+    reason (a missing .env and an untrained company need different fixes)."""
     from sellbird.paths import PROJECT_ROOT
+    from pathlib import Path
     from sellbird.config import _find_config_file, ConfigFileNotFoundError
 
     env_file = PROJECT_ROOT / ".env"
-
-    # If .env doesn't exist, definitely needs setup
     if not env_file.exists():
-        return True
+        return (f"there is no .env file in {PROJECT_ROOT}. Copy .env.example to .env "
+                "(or run `sellbird setup`) and add your keys")
 
     # sellbird.local.yaml wins over the tracked sellbird.yaml template, same
     # resolution order the real config loader uses (see config.py).
     try:
-        config_file = _find_config_file()
+        config_file = Path(_find_config_file())
     except ConfigFileNotFoundError:
-        return True
+        return "there is no sellbird.yaml or sellbird.local.yaml. Run `sellbird setup`"
 
     try:
         import yaml
         from sellbird.textio import read_user_text
         config = yaml.safe_load(read_user_text(config_file))
-        if not isinstance(config, dict):
-            return True
-        company = (config.get("persona") or {}).get("company", "")
-        if company in ("Your Company", ""):
-            return True
-    except Exception:
-        return True
+    except Exception as e:
+        return f"{config_file.name} can't be read ({e}). Fix it or run `sellbird setup`"
+    if not isinstance(config, dict):
+        return f"{config_file.name} is empty or not a settings file. Run `sellbird setup`"
+    company = (config.get("persona") or {}).get("company", "")
+    if company in ("Your Company", ""):
+        return (f"your company in {config_file.name} is still \"{company or 'empty'}\". "
+                "Train Sellbird on your website (`sellbird train <your site>`) or run `sellbird setup`")
+    return ""
 
-    return False
+
+def _needs_setup() -> bool:
+    """Check if Sellbird needs first-time setup."""
+    return bool(setup_problem())
 
 
 async def _run_with_signals():
@@ -611,9 +654,10 @@ def main():
     """Entry point."""
     # Check for first-time setup
     if _needs_setup():
+        problem = setup_problem() or "run `sellbird setup` in a terminal first"
         if not sys.stdin.isatty():
             # Started by the dashboard or a service: nobody can answer the wizard.
-            print("Sellbird isn't set up yet. Run `sellbird setup` in a terminal first.")
+            print(f"Sellbird isn't set up yet: {problem}.")
             sys.exit(1)
         print("\n  First time running Sellbird? Let's get you set up.\n")
         from sellbird.setup import run_setup

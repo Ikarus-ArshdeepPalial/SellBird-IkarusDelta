@@ -12,6 +12,7 @@ stdout is the protocol channel, so nothing here prints.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import logging
@@ -23,8 +24,10 @@ from typing import Annotated, Awaitable, Callable
 from urllib.parse import quote
 
 import httpx
-from mcp.server.mcpserver import MCPServer
-from pydantic import Field
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.elicitation import AcceptedElicitation, ElicitationResult
+from mcp.server.mcpserver.resolve import Elicit, Resolve
+from pydantic import BaseModel, Field
 
 from sellbird import dashboard_instance
 from sellbird.dashboard_auth import TokenError, load_or_create_token
@@ -46,11 +49,21 @@ the Outbox, signals, inboxes, usage, setup, the company profile), estimate what 
 discovery run would cost, and pause sending or one inbox. You also help the user design
 the offer every first email ends with (offer_suggest, offer_preview, offer_propose): they
 confirm it in the dashboard. You can find more businesses with discover_run, inside the
-standing orders the user set (standing_orders shows them): a search outside them waits
-for the user's approval. When something waits for the user (show_needs_you), give them
-an approval_link: they approve there in one tap, no dashboard needed. You cannot approve or
-send email, resume sending, confirm
-signals, approve a search or change standing orders, change settings or keys, or delete
+auto-search limits the user set (auto_search shows them): a search outside them waits for
+the user. Asked "anything for me?" or what happened today, call daily_brief and answer with
+its summary. When a search or emails wait, don't ask "should I?" yourself: call
+approve_search or approve_emails right away. Sellbird asks the user a plain Yes / No
+question itself, which only they can answer; you get their answer. Never ask twice. If their
+app can't show it, you get approval_url: give it to them as a link. If approving from the chat is turned off, give them
+the approval link (approval_link). Never lead with "open the dashboard".
+Asked how a search or
+reading websites is going, call run_status once and answer with its summary. Never poll it
+to watch a run. When a search starts, in Claude Code run `sellbird wait` in the background
+(you're told when it ends, then carry on); elsewhere tell the user and stop. Sellbird works only while it's started: start_sellbird asks the user Yes / No
+(call it when they ask to start it, or offer it when daily_brief says it's paused);
+pause_sellbird pauses it at once. Call it "Sellbird", never "the engine". You never approve
+anything yourself: the approve tools ask the user, and only their Yes approves. You cannot
+resume sending, confirm signals, change auto-search, change settings or keys, or delete
 anything: those are the
 user's, in the dashboard (`sellbird dashboard`). When something needs them, say which tab
 to open (Today, Outbound, Inbound, People, Set up) and what to click. To open it for them,
@@ -115,10 +128,13 @@ class CoreClient:
     async def _request(self, method: str, path: str, *, json: dict | None = None,
                        timeout: float = 15.0) -> dict:
         base, token = await self._connection()
+        headers = {"Authorization": f"Bearer {token}"}
+        if CLIENT_NAME.get():
+            # Which agent is calling, so the dashboard names it (not the brain setting).
+            headers[AGENT_HEADER] = CLIENT_NAME.get()
         try:
             async with self._client(base, timeout) as http:
-                response = await http.request(
-                    method, path, json=json, headers={"Authorization": f"Bearer {token}"})
+                response = await http.request(method, path, json=json, headers=headers)
         except (httpx.TransportError, httpx.InvalidURL, OSError):
             raise CoreUnavailable() from None
         try:
@@ -143,6 +159,334 @@ class CoreClient:
 
 def default_client() -> CoreClient:
     return CoreClient(PROJECT_ROOT / "data")
+
+
+# ── Which agent is calling ──
+#
+# The client names itself when it connects ("claude-code", "codex-mcp-client").
+# Every tool is wrapped to take MCP's Context, read that name, and put it in
+# CLIENT_NAME for the request it makes, so the dashboard's top bar says
+# "Codex" when Codex is the one connected, whatever brain writes the emails.
+
+AGENT_HEADER = "X-Sellbird-Agent"
+CLIENT_NAME: ContextVar[str] = ContextVar("sellbird_mcp_client", default="")
+
+
+def agent_label(client: str) -> str:
+    """A person-facing name for an MCP client's own name."""
+    low = (client or "").lower()
+    for key, label in (("claude", "Claude"), ("codex", "Codex"), ("cursor", "Cursor"),
+                       ("gemini", "Gemini"), ("copilot", "Copilot"), ("windsurf", "Windsurf")):
+        if key in low:
+            return label
+    clean = "".join(ch for ch in (client or "") if ch.isalnum() or ch in " -_.")[:40].strip()
+    return clean[:1].upper() + clean[1:] if clean else ""
+
+
+def _client_of(ctx) -> str:
+    try:
+        return agent_label(ctx.session.client_params.client_info.name)
+    except Exception:  # an older or newer protocol may not say; the dashboard falls back
+        return ""
+
+
+def _with_client_name(fn):
+    sig = inspect.signature(fn, eval_str=True)
+    param = inspect.Parameter("mcp_context", inspect.Parameter.KEYWORD_ONLY, default=None,
+                              annotation=Context)
+
+    @functools.wraps(fn)
+    async def wrapper(*args, mcp_context: Context = None, **kwargs):
+        token = CLIENT_NAME.set(_client_of(mcp_context) if mcp_context is not None else "")
+        try:
+            return await fn(*args, **kwargs)
+        finally:
+            CLIENT_NAME.reset(token)
+
+    wrapper.__signature__ = sig.replace(parameters=[*sig.parameters.values(), param])
+    wrapper.__annotations__ = {**{p.name: p.annotation for p in sig.parameters.values()},
+                               "mcp_context": Context, "return": sig.return_annotation}
+    return wrapper
+
+
+def _add_client_name(server: MCPServer) -> None:
+    register_tool = server.tool
+
+    def tool(*args, **kwargs):
+        register = register_tool(*args, **kwargs)
+        return lambda fn: register(_with_client_name(fn))
+    server.tool = tool
+
+
+# ── Approve in the chat (sellbird/chat_approvals.py) ──
+#
+# approve_search and approve_emails ask the person themselves: a Yes / No
+# question (an MCP elicitation) their app shows them, which the model can't
+# answer. It is built from the search or emails as they are now. An app that
+# can't show it gets the approval link.
+
+# An Outbox email held for a human look starts its error with this
+# (sellbird.state.HELD_FOR_REVIEW): those are approved in the dashboard.
+HELD_PREFIX = "held for your review: "
+RUN_WAIT_STEP = 3      # run_status(wait_seconds=...) checks this often,
+RUN_WAIT_MAX = 120     # for at most this long
+def _wait_cmd() -> str:
+    from sellbird.mcp_install import wait_command
+    return wait_command()
+
+
+_WAIT = _wait_cmd()
+STARTED_NEXT = ("The search is running and takes a few minutes. If you can run a shell command "
+                "in the background and be told when it ends (Claude Code), run exactly this "
+                "that way now: `" + _WAIT + "`. Tell the user it started and that you'll say when it's done, "
+                "then stop. When it ends, tell them how it went and carry on with what they "
+                "asked for next. Otherwise tell the user it started and stop: they can ask "
+                "\"how's it going?\" later. Never call run_status to watch it.")
+NOT_HERE = ("This app can't ask the user Sellbird's question, so nothing was approved. Give them "
+            "approval_url as a link: they approve there in one tap. Don't open it yourself.")
+
+
+class Question(BaseModel):
+    """No fields: the app shows the question with its Yes / No (accept / decline)."""
+
+
+# `sellbird connect` sets this in the Codex entry: the newer MCP protocol may not
+# say which app is calling, and Codex approves in the dashboard.
+CLIENT_ENV = "SELLBIRD_MCP_CLIENT"
+
+
+def can_ask_here(ctx) -> bool:
+    """Whether this app shows Sellbird's question to the person (and isn't Codex)."""
+    import os
+    if ctx is None or os.environ.get(CLIENT_ENV, "").lower() == "codex":
+        return False
+    if _client_of(ctx) not in ("Claude", ""):
+        return False
+    try:
+        caps = ctx.client_capabilities
+    except Exception:
+        return False
+    found = getattr(caps, "elicitation", None) if caps is not None else None
+    return found is not None and (found.form is not None or found.url is None)
+
+
+class Skip:
+    """A resolver's answer when nothing was asked: `out` is what the tool returns."""
+
+    def __init__(self, out: dict) -> None:
+        self.out = out
+
+
+def _client_for(ctx):
+    return ctx.mcp_server._sellbird_client_factory()
+
+
+async def _setting_off(c) -> bool:
+    setting = await c.get("/api/chat-approvals")
+    return isinstance(setting, dict) and setting.get("enabled") is False
+
+
+EMAILS_HERE = ("{n} email(s) wait for the user. Emails are approved one by one on the Approvals "
+               "screen, never in the chat: give them approval_url as a link and say they can "
+               "read, edit and approve or skip each one there. Don't open it yourself, don't "
+               "approve anything, and don't say the app couldn't show a question.")
+OFF_HERE = "The user turned off approving from the chat. Give them approval_url as a link."
+
+
+# The resolvers below run before approve_search / approve_emails, through the
+# SDK's Resolve: it asks the question mid-call on older protocols and as an
+# "input required" round on 2026-07-28+, and ties each answer to the exact
+# question text. They live at module level so their names resolve (a resolver
+# the SDK can't see would leave the answer for the model to fill in).
+
+async def _search_waiting(request_id: str, ctx: Context):
+    """The waiting search, or Skip with what to tell the agent."""
+    try:
+        c = _client_for(ctx)
+        orders = await c.get("/api/standing-orders")
+        waiting = [r for r in (orders or {}).get("requests") or [] if r.get("status") == "pending"]
+        entry = next((r for r in waiting if not request_id or r.get("id") == request_id), None)
+        if entry is None:
+            return Skip({"ok": False, "message": "No search is waiting for approval."})
+        if await _setting_off(c):
+            return Skip(await _fallback(c, OFF_HERE))
+        if not can_ask_here(ctx):
+            return Skip(await _fallback(c))
+        return entry
+    except Exception:
+        logger.exception("Sellbird couldn't read the waiting search")
+        return Skip({"ok": False, "message": NOT_RUNNING})
+
+
+async def _search_answer(waiting: Annotated[object, Resolve(_search_waiting)]):
+    if isinstance(waiting, Skip):
+        return waiting
+    return Elicit(search_question(waiting), Question)
+
+
+START_HERE = ("Sellbird can't ask the user here, so it isn't started. Tell them to open their "
+              "dashboard and press Start Sellbird on Today. Don't start it any other way.")
+
+
+async def _engine_waiting(ctx: Context):
+    """Sellbird's state, for the start question, or Skip with what to tell the agent."""
+    try:
+        c = _client_for(ctx)
+        st = await c.get("/api/sellbird/status")
+        if not isinstance(st, dict):
+            return Skip({"ok": False, "message": NOT_RUNNING})
+        if st.get("running"):
+            return Skip({"ok": True, "status": "already_working",
+                         "message": "Sellbird is already working. Nothing to start."})
+        if st.get("setup_problem"):
+            return Skip({"ok": False, "status": "needs_setup",
+                         "message": f"Sellbird isn't set up yet: {st['setup_problem']}. Help the "
+                                    "user finish setup first."})
+        if await _setting_off(c) or not can_ask_here(ctx):
+            return Skip({"ok": False, "asked": False, "message": START_HERE})
+        return st
+    except Exception:
+        logger.exception("Sellbird couldn't read whether it's working")
+        return Skip({"ok": False, "message": NOT_RUNNING})
+
+
+def engine_question(st: dict) -> str:
+    sending = ("Autopilot is on: it also sends emails without asking you, inside your limits."
+               if st.get("autopilot") else
+               "Nothing is sent without your approval.")
+    return ("Start Sellbird working?\n\n"
+            "It reads websites, finds the right person at each company and writes your "
+            "emails, every few minutes, until you pause it.\n" + sending)
+
+
+async def _engine_answer(waiting: Annotated[object, Resolve(_engine_waiting)]):
+    if isinstance(waiting, Skip):
+        return waiting
+    return Elicit(engine_question(waiting), Question)
+
+
+async def _emails_waiting(ids: list[str] | None, ctx: Context):
+    """{"items", "held", "more"} for the question, or Skip."""
+    try:
+        c = _client_for(ctx)
+        box = await c.get("/api/outbox")
+        pending = [p for p in (box or {}).get("pending") or [] if not ids or p.get("id") in ids]
+        held = [p for p in pending if str(p.get("error") or "").startswith(HELD_PREFIX)]
+        ready = [p for p in pending if p not in held]
+        if not ready:
+            return Skip({"ok": False, "message": "No email is waiting for approval." + (
+                f" {len(held)} held for a closer look: those are approved in the dashboard." if held else "")})
+        # Emails are never approved in a chat question: one Yes for several emails
+        # is too easy to give without reading them. The user reads, edits and
+        # approves each one on the Approvals screen.
+        return Skip(await _fallback(c, EMAILS_HERE.format(n=len(ready))))
+    except Exception:
+        logger.exception("Sellbird couldn't read the waiting emails")
+        return Skip({"ok": False, "message": NOT_RUNNING})
+
+
+async def _emails_answer(waiting: Annotated[object, Resolve(_emails_waiting)]):
+    if isinstance(waiting, Skip):
+        return waiting
+    return Elicit(emails_question(waiting["items"], waiting["held"], waiting["more"]), Question)
+
+
+async def _not_approved(c, what: str) -> dict:
+    """No, or an app that declined a question it couldn't show (Claude Code in print
+    mode, as some IDE panels run it): the two look the same, so offer the link either way."""
+    out = await _fallback(c, (
+        f"Not approved; the {what} still waits. Say only that: don't guess why, and don't "
+        "say the app couldn't show the question. Give them approval_url as a link in case "
+        "they want to approve it later. Don't call this again unless they ask."))
+    out.update(asked=True, answer="not_approved")
+    return out
+
+
+def _said(answer) -> str:
+    """'yes', 'no', or '' when nothing was asked."""
+    if isinstance(answer, AcceptedElicitation):
+        return "yes" if isinstance(answer.data, Question) else ""
+    return "no"
+
+
+def _money(amount) -> str:
+    try:
+        value = float(amount or 0)
+    except (TypeError, ValueError):
+        value = 0.0
+    return "free" if value <= 0 else f"up to about ${value:.2f}"
+
+
+def _clip(text, limit: int) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def search_question(entry: dict) -> str:
+    where = ", ".join(entry.get("cities") or []) or "the industries and places you sell to"
+    preset = {"yc": "startups backed by Y Combinator", "hiring": "companies hiring for your roles",
+              "accelerator": "accelerator-backed startups", "funding": "companies that just raised"}
+    what = preset.get(entry.get("preset") or "", "businesses that match who you sell to")
+    most = f", up to {entry['max_new']} new companies" if entry.get("max_new") else ""
+    skipped = entry.get("skipped") or []
+    if skipped:
+        where += (f".\nSkips {', '.join(skipped[:3])}{' and more' if len(skipped) > 3 else ''}: "
+                  "this source can't search them")
+    return (f"Start finding new businesses?\n\n"
+            f"{entry.get('queries')} searches on {entry.get('provider_label') or entry.get('provider')}, "
+            f"{_money(entry.get('estimate'))}{most}.\nLooking for {what}, in {where}.")
+
+
+def emails_question(items: list[dict], held: int, more: int) -> str:
+    lines = []
+    for n, item in enumerate(items, 1):
+        context = item.get("context") or {}
+        name = context.get("contact") or ""
+        who = f"{name} ({item.get('to_email')})" if name else item.get("to_email")
+        at = f", {context['company']}" if context.get("company") else ""
+        lines.append(f"{n}. To {who}{at}\n   \"{_clip(item.get('subject'), 100)}\"\n"
+                     f"   {_clip(item.get('body'), 220)}")
+    count = "this email" if len(items) == 1 else f"these {len(items)} emails"
+    tail = []
+    if more:
+        tail.append(f"{more} more wait after these.")
+    if held:
+        tail.append(f"{held} held for a closer look are approved in the dashboard.")
+    return (f"Send {count}?\n\nThey go out on schedule, within your daily limit and quiet hours.\n\n"
+            + "\n\n".join(lines) + ("\n\n" + " ".join(tail) if tail else ""))
+
+
+async def _add_working(c, out: dict) -> None:
+    """Say whether Sellbird is working, in the answer the user reads."""
+    try:
+        st = await c.get("/api/sellbird/status")
+    except Exception:
+        return
+    if not isinstance(st, dict):
+        return
+    out["sellbird_working"] = bool(st.get("running"))
+    if st.get("running"):
+        line = "Sellbird is working."
+    elif st.get("setup_problem"):
+        line = f"Sellbird isn't set up yet: {st['setup_problem']}."
+    elif st.get("problem"):
+        line = st["problem"]
+    else:
+        line = ("Everything's set, but Sellbird has never been started."
+                if st.get("wanted") == "never" else "Sellbird is paused.")
+        out["offer"] = ("Tell the user, and offer to start it: on yes, call start_sellbird "
+                        "(Sellbird asks them itself).")
+    if isinstance(out.get("summary"), str):
+        out["summary"] = line + " " + out["summary"]
+    else:
+        out["working"] = line
+
+
+async def _fallback(c, why: str = NOT_HERE) -> dict:
+    link = await c.post("/api/approval-links", {})
+    link = link if isinstance(link, dict) else {}
+    return {"ok": False, "asked": False, "approval_url": link.get("url", ""),
+            "remembered_browsers": link.get("remembered_browsers"), "message": why}
 
 
 # ── A `workspace` argument on every tool, for a server reaching several ──
@@ -210,8 +554,10 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
                  unavailable_message: str | None = None,
                  instructions: str = INSTRUCTIONS) -> MCPServer:
     server = MCPServer("sellbird", instructions=instructions)
+    server._sellbird_client_factory = client_factory   # for the approve tools' resolvers
     if workspace_arg is not None:
         _add_workspace_arg(server, workspace_arg)
+    _add_client_name(server)
 
     async def guarded(call):
         """Run one tool's call; a tool never raises, it answers ok: false."""
@@ -309,8 +655,8 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
         return await guarded(lambda c: c.post("/api/discover/estimate", body))
 
     @server.tool()
-    async def standing_orders() -> dict:
-        """What the user lets Sellbird find on its own: allowed sources, weekly budget,
+    async def auto_search() -> dict:
+        """Auto-search: what the user lets Sellbird find on its own: allowed sources, weekly budget,
         new companies a day, when the engine searches by itself, whether you may start a
         search. Also the room left this week and today, and searches waiting for their
         approval. Only the user changes these (Set up, Limits and rules)."""
@@ -318,21 +664,153 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
 
     @server.tool()
     async def discover_run(provider: str = "", cities: list[str] | None = None,
-                           preset: str = "") -> dict:
-        """Find more businesses now, inside the user's standing orders. It searches who
+                           preset: str = "", count: int = 0) -> dict:
+        """Find more businesses now, inside the user's auto-search limits. It searches who
         they sell to (their industries and places), or `cities` / a `preset` (yc, hiring,
-        accelerator, funding) if given. `provider` defaults to the first allowed source.
+        accelerator, funding) if given. `provider` defaults to the source they picked,
+        then free ones; the search moves on to the next allowed source while there is room.
         If the search fits their limits it starts and you get started=true; if not (a
         source they didn't allow, over their weekly budget or today's limit, or they want
-        to approve every search) nothing runs and it waits for their approval: tell them
-        to approve it under Set up, Limits and rules. You can't approve it yourself."""
-        body = {"provider": provider, "cities": cities or [], "preset": preset}
-        return await guarded(lambda c: c.post("/api/discover/agent-run", body, timeout=60.0))
+        to approve every search) nothing runs and it waits for them: call approve_search
+        with `waiting_search.request_id` straight away, without asking in words first.
+        Sellbird asks the user itself. Never send them to a settings page or a command.
+        `count`: how many new companies the user wants (empty: what today's limit has room
+        for). If it's more than today's limit allows, nothing starts and you're told the
+        limit: tell the user and ask whether to raise it or find that many now."""
+        body = {"provider": provider, "cities": cities or [], "preset": preset, "count": count}
+
+        async def run(c):
+            out = await c.post("/api/discover/agent-run", body, timeout=60.0)
+            if not isinstance(out, dict):
+                return out
+            if out.get("started"):
+                out["next"] = STARTED_NEXT
+            elif out.get("requested"):
+                out.pop("approval_url", None)
+                out["waiting_search"] = {"request_id": out["requested"]}
+                out["message"] = ("This search waits for the user. Call approve_search with this "
+                                  "request_id now, without asking first: Sellbird asks them a Yes / "
+                                  "No question itself.")
+            return out
+        return await guarded(run)
+
+    @server.tool()
+    async def approve_search(
+            request_id: str = "",
+            waiting: Annotated[object, Resolve(_search_waiting)] = None,
+            answer: Annotated[ElicitationResult[Question], Resolve(_search_answer)] = None) -> dict:
+        """Ask the user whether to start a waiting search, and start it on Yes. Sellbird asks
+        them itself, in a Yes / No question their app shows them: call this as soon as a search
+        waits, without asking in words first, and never ask twice. `request_id` is from
+        discover_run's waiting_search or auto_search's requests (empty: the oldest waiting).
+        On No it stays waiting: don't call again unless they bring it up. If their app can't
+        show the question you get approval_url instead: give it to them as a link."""
+        if isinstance(waiting, Skip):
+            return waiting.out
+        if _said(answer) != "yes":
+            return await guarded(lambda c: _not_approved(c, "search"))
+        entry = waiting
+
+        async def run(c):
+            out = await c.post(f"/api/chat-approve/searches/{quote(entry['id'], safe='')}",
+                               {"approve": True, "source": entry.get("provider_label") or entry.get("provider"),
+                                "searches": entry.get("queries"), "cost": entry.get("estimate")},
+                               timeout=60.0)
+            if isinstance(out, dict):
+                out["asked"], out["answer"] = True, "yes"
+                if out.get("status") == "approved":
+                    out["next"] = STARTED_NEXT
+            return out
+        return await guarded(run)
+
+    @server.tool()
+    async def reject_search(request_id: str) -> dict:
+        """Turn down a waiting search, when the user said no to it in words."""
+        return await guarded(lambda c: c.post(
+            f"/api/chat-approve/searches/{quote(request_id, safe='')}", {"approve": False}))
+
+    @server.tool()
+    async def approve_emails(
+            ids: list[str] | None = None,
+            waiting: Annotated[object, Resolve(_emails_waiting)] = None,
+            answer: Annotated[ElicitationResult[Question], Resolve(_emails_answer)] = None) -> dict:
+        """When emails wait for the user: returns approval_url, the Approvals screen where they
+        read, edit and approve or skip each email one by one. It never approves anything and
+        asks no question in the chat. Give them the link; don't open it yourself. `ids` are
+        outbox ids from outbox_list (empty: all waiting)."""
+        if isinstance(waiting, Skip):
+            return waiting.out
+        if _said(answer) != "yes":
+            return await guarded(lambda c: _not_approved(c, "emails"))
+        refs = [{"id": i["id"], "to": i.get("to_email", ""), "subject": i.get("subject", "")}
+                for i in waiting["items"]]
+
+        async def run(c):
+            out = await c.post("/api/chat-approve/emails", {"approve": refs}, timeout=60.0)
+            if isinstance(out, dict):
+                out["asked"], out["answer"] = True, "yes"
+            return out
+        return await guarded(run)
+
+    @server.tool()
+    async def reject_emails(ids: list[str]) -> dict:
+        """Reject waiting emails the user said no to in words: they won't be sent. `ids` are
+        outbox ids from outbox_list."""
+        async def run(c):
+            box = await c.get("/api/outbox")
+            refs = [{"id": p["id"], "to": p.get("to_email", ""), "subject": p.get("subject", "")}
+                    for p in (box or {}).get("pending") or [] if p.get("id") in ids]
+            return await c.post("/api/chat-approve/emails", {"reject": refs})
+        return await guarded(run)
+
+    @server.tool()
+    async def daily_brief() -> dict:
+        """Answer "anything for me?" / "what happened today?" in one message. `summary` says what
+        was found, written, sent and replied in the last day, what waits for the user, and any
+        job running or stopped. When a search waits, call approve_search (Sellbird asks the user
+        itself: don't ask first). When emails wait, give approval_url: each one is approved there.
+        `approval_link.url` is the fallback when approving from the chat is off: give it as a
+        link, and never open it yourself. Lead with this, not with "open the dashboard"."""
+        async def brief(c):
+            out = await c.get("/api/brief")
+            if isinstance(out, dict) and (out.get("waiting") or {}).get("total"):
+                out["approval_link"] = await c.post("/api/approval-links", {})
+            if isinstance(out, dict):
+                await _add_working(c, out)
+            return out
+        return await guarded(brief)
+
+    @server.tool()
+    async def run_status(wait_seconds: int = 0) -> dict:
+        """How long jobs are going: finding businesses and reading websites. `summary` answers
+        "how's it going?" in one line; `running` has done of total, what it's on now and time
+        left; `stopped` lists runs that stopped before finishing (the dashboard was closed, the
+        computer slept), with what Resume would do. You can't resume: tell the user to press
+        Resume on the dashboard's Today page. If nothing is running, say what finished last.
+        Call it once, when the user asks. Never call it again and again to watch a run. If they
+        want to wait for the result, call it once with wait_seconds (up to 120): it returns
+        when the run finishes or the time is up."""
+        wait = max(0, min(int(wait_seconds or 0), RUN_WAIT_MAX))
+
+        async def run(c):
+            out = await c.get("/api/runs/status")
+            waited = 0
+            while wait and waited < wait and isinstance(out, dict) and out.get("running"):
+                await asyncio.sleep(RUN_WAIT_STEP)
+                waited += RUN_WAIT_STEP
+                out = await c.get("/api/runs/status")
+            if isinstance(out, dict) and out.get("running"):
+                out["next"] = ("Still running. Tell the user where it stands and stop here: don't "
+                               "call run_status again unless they ask.")
+            if isinstance(out, dict):
+                await _add_working(c, out)
+            return out
+        return await guarded(run)
 
     @server.tool()
     async def approval_link() -> dict:
         """A link to everything waiting for the user's approval (emails, and searches
-        outside their standing orders), for them to open and approve without the dashboard.
+        outside their auto-search limits), for them to open and approve without the dashboard.
         Give them the `url` as a link. It works only in the browser they marked for
         approvals; it approves nothing for you, so never open it yourself. If
         remembered_browsers is 0, tell them to mark their browser once (their own dashboard
@@ -556,6 +1034,47 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
             if live.get("ok") is False:
                 return live
             return {"live": live, "mode": mode}
+        return await guarded(call)
+
+    @server.tool()
+    async def start_sellbird(
+            waiting: Annotated[object, Resolve(_engine_waiting)] = None,
+            answer: Annotated[ElicitationResult[Question], Resolve(_engine_answer)] = None) -> dict:
+        """Start Sellbird working (reading websites, finding people, writing emails, every few
+        minutes until paused). Sellbird asks the user Yes / No itself: call this when they ask
+        to start it, or after a search finishes while Sellbird is paused, without asking in
+        words first, and never ask twice. Only their Yes starts it. If their app can't show
+        the question, tell them to press Start Sellbird on Today in their dashboard."""
+        if isinstance(waiting, Skip):
+            return waiting.out
+        if _said(answer) != "yes":
+            return {"ok": False, "asked": True, "answer": "not_approved",
+                    "message": ("Sellbird wasn't started. Don't say they said no: some apps "
+                                "decline a question they can't show. Say it isn't started, and "
+                                "that they can press Start Sellbird on Today in their dashboard. "
+                                "Don't call this again unless they ask.")}
+        st = waiting
+
+        async def run(c):
+            out = await c.post("/api/chat-approve/engine", {"autopilot": bool(st.get("autopilot"))})
+            if isinstance(out, dict):
+                out["asked"], out["answer"] = True, "yes"
+                if out.get("success"):
+                    out["message"] = ("Sellbird is working. It keeps going, also after a "
+                                      "restart, until the user pauses it.")
+            return out
+        return await guarded(run)
+
+    @server.tool()
+    async def pause_sellbird() -> dict:
+        """Pause Sellbird: it stops working (no reading, writing or sending) until the user
+        starts it again. Safe at any time; do it when they ask."""
+        async def call(c: CoreClient) -> dict:
+            out = await c.post("/api/sellbird/stop")
+            if isinstance(out, dict) and out.get("success"):
+                out["message"] = ("Sellbird is paused. To start again, they say so here "
+                                  "(start_sellbird asks them) or press Start Sellbird on Today.")
+            return out
         return await guarded(call)
 
     @server.tool()

@@ -27,6 +27,10 @@
   .ap textarea, .ap input[type=text] { width: 100%; box-sizing: border-box; margin: 0 0 8px; }
   .ap textarea { min-height: 180px; }
   .ap h2 { font-size: 16px; margin: 24px 0 10px; }
+  .ap .ed-frame { margin: 0 0 12px; }
+  .ap .desk-edit-body.ed { margin-top: 0; max-width: none; min-height: 180px; border-radius: 0 0 var(--r-ctl) var(--r-ctl); white-space: pre-wrap;
+    overflow-wrap: anywhere; line-height: 1.65; padding: 12px 14px; }
+  .ap .ed-warn { margin: -4px 0 12px; }
 </style>
 </head>
 <body>
@@ -42,6 +46,7 @@
   <div id="ap-emails"></div>
   <div id="ap-searches"></div>
 </main>
+<script src="/static/editor.js"></script>
 <script src="/static/approve.js"></script>
 </body>
 </html>

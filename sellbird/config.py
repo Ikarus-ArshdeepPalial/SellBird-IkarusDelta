@@ -225,6 +225,19 @@ class SignatureConfig(BaseModel):
     alt: str = ""             # shown when images are off; empty → persona.company
     link: str = ""            # optional https:// address the logo opens
     direction: str = "auto"   # "rtl" for Hebrew or Arabic email, "ltr", or "auto"
+    # Lines under the sender's name in every email ("Example Studio",
+    # "example.com", "Book a call: https://..."). Plain text; a web address
+    # in one counts as yours on autopilot.
+    lines: list[str] = []
+
+    @field_validator("lines", mode="before")
+    @classmethod
+    def _clean_lines(cls, v):
+        if not v:
+            return []
+        if isinstance(v, str):
+            v = v.splitlines()
+        return [" ".join(str(x).split())[:120] for x in v if str(x).strip()][:4]
 
     @field_validator("logo", "alt", "link", mode="before")
     @classmethod
@@ -252,6 +265,34 @@ class SignatureConfig(BaseModel):
         if v not in ("auto", "rtl", "ltr"):
             raise ValueError("signature.direction must be rtl, ltr or auto.")
         return v
+
+
+class LibraryItem(BaseModel):
+    """One picture or link Sellbird may share in a follow-up or a reply
+    (see sellbird/media.py)."""
+
+    id: str
+    kind: str = "link"        # "picture" or "link"
+    title: str = ""           # what it is: "3D configurator demo"
+    when: str = ""            # when it helps: "they ask what the result looks like"
+    file: str = ""            # a picture: relative to the project folder
+    url: str = ""             # a link: https://...
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _known_kind(cls, v):
+        v = str(v or "link").strip().lower()
+        if v not in ("picture", "link"):
+            raise ValueError("a library item is a picture or a link.")
+        return v
+
+
+class LibraryConfig(BaseModel):
+    """Pictures and links for later emails. Never in a first email."""
+
+    replies: bool = True       # replies to people who wrote back may use them
+    follow_ups: bool = False   # follow-ups (email 2 on) may use them
+    items: list[LibraryItem] = []
 
 
 class EmailChannelConfig(BaseModel):
@@ -302,6 +343,13 @@ class EmailChannelConfig(BaseModel):
     send_window: SendWindowConfig | None = None
     # A logo under every email (see SignatureConfig). Native providers only.
     signature: SignatureConfig = SignatureConfig()
+    # Pictures and links follow-ups and replies may share (see LibraryConfig).
+    library: LibraryConfig = LibraryConfig()
+
+    @field_validator("library", mode="before")
+    @classmethod
+    def _blank_library(cls, v):
+        return LibraryConfig() if v is None else v
 
     @field_validator("warmup", mode="before")
     @classmethod

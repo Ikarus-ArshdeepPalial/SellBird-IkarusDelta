@@ -76,7 +76,7 @@ def parse(raw: dict, known_providers=None) -> Orders:
     """Orders from a request body or the stored JSON. Unknown keys are
     ignored; a bad value raises OrdersError naming it."""
     if not isinstance(raw, dict):
-        raise OrdersError("Standing orders must be an object.")
+        raise OrdersError("Auto-search settings must be an object.")
     if known_providers is None:
         from sellbird.collectors.discover import PROVIDERS
         known_providers = PROVIDERS
@@ -116,7 +116,7 @@ async def load(state) -> Orders:
     try:
         return parse(json.loads(raw))
     except (OrdersError, ValueError, TypeError):
-        logger.warning("Stored standing orders can't be read; treating them as off.")
+        logger.warning("Stored auto-search settings can't be read; treating auto-search as off.")
         return Orders()
 
 
@@ -126,10 +126,6 @@ async def save(state, raw: dict, by: str) -> Orders:
     orders = parse(raw)
     orders.confirmed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     await state.set_setting(ORDERS_KEY, json.dumps(orders.as_dict()))
-    if orders.enabled:
-        # Turning them on is the person saying "search": a Stop pressed earlier
-        # on Find businesses would otherwise keep every run from starting.
-        await state.set_setting("discovery_paused", "")
     await state.log_action("standing_orders", by, orders.as_dict())
     return orders
 
@@ -144,6 +140,7 @@ class Plan:
     estimate: float
     cities: list[str] = field(default_factory=list)
     preset: str = ""
+    skipped: list[str] = field(default_factory=list)   # what this source can't search
 
 
 @dataclass
@@ -152,7 +149,7 @@ class Decision:
     reason: str = ""
     plan: Plan | None = None
     max_spend: float = 0.0      # the run's hard cap, when it runs
-    max_new: int = 0            # new companies it may add, when it runs
+    max_new: int = 0            # new companies it may add (a request: once approved)
 
 
 def _label(provider: str) -> str:
@@ -161,18 +158,37 @@ def _label(provider: str) -> str:
     return p.label if p else provider
 
 
-def first_ready_provider(orders: Orders, env: dict) -> str:
-    """The first allowed source whose keys are in .env, or ''."""
-    from sellbird.collectors.discover import PROVIDERS
-    for key in orders.providers:
-        p = PROVIDERS.get(key)
-        if p is not None and p.configured(env):
-            return key
-    return ""
+PICKED_KEY = "discovery_provider"   # the source picked on Find businesses
+
+
+def ready_sources(orders: Orders, env: dict, picked: str = "") -> list[str]:
+    """The allowed sources whose keys are in .env, in the order a search
+    tries them: the one picked on Find businesses first, then free ones,
+    then paid ones (each in the order the person listed them)."""
+    from sellbird.collectors.discover import PROVIDERS, DiscoveryQuery
+    ready = [k for k in orders.providers if k in PROVIDERS and PROVIDERS[k].configured(env)]
+
+    def free(key: str) -> bool:
+        try:
+            return PROVIDERS[key].estimate([DiscoveryQuery(term="x")]) == 0
+        except Exception:
+            return False
+    return sorted(ready, key=lambda k: (k != picked, not free(k)))
+
+
+async def source_order(state, orders: Orders, env: dict) -> list[str]:
+    return ready_sources(orders, env, await state.get_setting(PICKED_KEY) or "")
+
+
+def first_ready_provider(orders: Orders, env: dict, picked: str = "") -> str:
+    """The source a search starts with, or ''."""
+    order = ready_sources(orders, env, picked)
+    return order[0] if order else ""
 
 
 def make_plan(config, provider: str, new_left: int, cities=None, preset: str = "") -> Plan:
-    from sellbird.collectors.discover import build_queries, estimate_cost, preset_problem
+    from sellbird.collectors.discover import (build_queries, cant_search_message, estimate_cost,
+                                              preset_problem, split_searchable)
     problem = preset_problem(preset, provider, config=config)
     if problem:
         raise OrdersError(problem)
@@ -180,19 +196,55 @@ def make_plan(config, provider: str, new_left: int, cities=None, preset: str = "
     # No query asks for more results than the day still has room for.
     limit = max(1, min(100, int(new_left)))
     queries = build_queries(config, cities=cities or None, limit=limit, preset=preset)
+    queries, skipped = split_searchable(provider, queries)
+    if skipped and not queries:
+        raise OrdersError("Nothing was started. " + cant_search_message(provider, skipped, True))
     return Plan(provider=provider, queries=queries,
                 estimate=round(estimate_cost(provider, queries), 4),
-                cities=cities, preset=preset)
+                cities=cities, preset=preset, skipped=skipped)
+
+
+# Many results are companies Sellbird knows already or junk, so a plan asks for
+# a little more than the count it wants; the run still stops at the count.
+PLAN_HEADROOM = 1.5
+MAX_PER_SEARCH = 100
+
+
+def plan_for_count(config, provider: str, count: int, cities=None, preset: str = "") -> dict:
+    """What finding `count` new companies takes: the searches, results asked of
+    each, depth and cost. A calculation only: no limit applies here."""
+    import math
+    from sellbird.collectors.discover import (build_queries, cant_search_message, estimate_cost,
+                                              preset_problem, split_searchable)
+    problem = preset_problem(preset, provider, config=config)
+    if problem:
+        raise OrdersError(problem)
+    count = max(1, int(count))
+    cities = [c.strip() for c in (cities or []) if isinstance(c, str) and c.strip()]
+    probe, skipped = split_searchable(provider, build_queries(config, cities=cities or None,
+                                                              preset=preset))
+    if not probe:
+        if skipped:
+            raise OrdersError(cant_search_message(provider, skipped, True))
+        raise OrdersError("There is nothing to search for: add industries and places to who "
+                          "you sell to.")
+    per = max(1, min(MAX_PER_SEARCH, math.ceil(count * PLAN_HEADROOM / len(probe))))
+    depth = max(10, min(100, math.ceil(per / 10) * 10))
+    queries, _ = split_searchable(provider, build_queries(
+        config, cities=cities or None, depth=depth, limit=per, preset=preset))
+    return {"queries": queries, "count": count, "per_search": per, "depth": depth,
+            "estimate": round(estimate_cost(provider, queries), 4), "skipped": skipped,
+            "most": len(queries) * MAX_PER_SEARCH, "cities": cities, "preset": preset}
 
 
 async def decide(state, config, orders: Orders, provider: str, by: str,
-                 env: dict, cities=None, preset: str = "") -> Decision:
+                 env: dict, cities=None, preset: str = "", count: int = 0) -> Decision:
     """Whether a search may run now, must wait for the person, or can't
     happen at all. Every path that starts a search under standing orders
     comes through here."""
     from sellbird.collectors.discover import PROVIDERS
     if not orders.enabled:
-        return Decision("refuse", "Standing orders are off. The person turns them on "
+        return Decision("refuse", "Auto-search is off. The person turns it on "
                                   "under Set up, Limits and rules (or `sellbird orders`).")
     if by == BY_AGENT and not orders.agent_may_start:
         return Decision("refuse", "The person hasn't allowed the agent to start searches.")
@@ -204,6 +256,11 @@ async def decide(state, config, orders: Orders, provider: str, by: str,
                                   f"in .env first.")
     new_today = await state.count_new_companies_today()
     new_left = max(0, orders.max_new_companies_per_day - new_today)
+    if count and count > new_left:
+        # Said before anything starts, so nobody comes back to fewer than they asked for.
+        return Decision("refuse", over_limit_message(count, new_left, orders.max_new_companies_per_day))
+    if count:
+        new_left = count
     try:
         plan = make_plan(config, provider, max(new_left, 1), cities, preset)
     except OrdersError as e:
@@ -227,8 +284,25 @@ async def decide(state, config, orders: Orders, provider: str, by: str,
         reasons.append("you asked to approve every search")
     if reasons:
         reason = "; ".join(reasons)
-        return Decision("request", reason[:1].upper() + reason[1:] + ".", plan=plan)
+        # What approving it allows: the room left today, or one more day's worth
+        # when the day's limit is why it waits. Never unlimited.
+        allowed = new_left if new_left > 0 else orders.max_new_companies_per_day
+        return Decision("request", reason[:1].upper() + reason[1:] + ".", plan=plan,
+                        max_new=allowed)
     return Decision("run", "", plan=plan, max_spend=budget_left, max_new=new_left)
+
+
+def over_limit_message(count: int, left: int, per_day: int, to_agent: bool = True) -> str:
+    """Why nothing started: the count is over what today's limit has room for."""
+    if left <= 0:
+        return (f"Nothing was started: today's limit of {per_day} new companies is reached. "
+                "Raise it under Set up, Limits and rules, or search again tomorrow.")
+    if to_agent:
+        return (f"Nothing was started: {count} new companies is more than today's limit allows "
+                f"({left} left of {per_day} a day). Ask the person whether to raise the limit "
+                f"(Set up, Limits and rules) or find {left} now.")
+    return (f"{count} is more than today's limit allows: {left} left of {per_day} a day. "
+            f"Raise the limit, or find {left}.")
 
 
 # ── Requests: searches waiting for the person ──
@@ -269,6 +343,7 @@ async def add_request(state, decision: Decision, by: str) -> dict:
         "provider": plan.provider, "provider_label": _label(plan.provider),
         "cities": plan.cities, "preset": plan.preset, "queries": len(plan.queries),
         "estimate": plan.estimate, "reason": decision.reason, "by": by,
+        "max_new": int(decision.max_new or 0), "skipped": list(plan.skipped),
         "created_at": _now().isoformat(timespec="seconds"),
     })
     if same is None:
@@ -297,16 +372,18 @@ async def answer_request(state, request_id: str, approve: bool, by: str) -> dict
     return entry
 
 
-def approved_run_args(config, entry: dict) -> tuple[Plan, float]:
-    """The search an approved request runs, rebuilt from what it asked for,
-    and its spending cap. The person approved this source and roughly this
-    cost, nothing about the day's or week's limits."""
-    plan = make_plan(config, entry["provider"], 100, entry.get("cities"), entry.get("preset", ""))
+def approved_run_args(config, entry: dict) -> tuple[Plan, float, int | None]:
+    """The search an approved request runs, rebuilt from what it asked for, its
+    spending cap, and how many new companies it may add (what the request
+    said when it was filed; None only for requests filed before that)."""
+    max_new = int(entry.get("max_new") or 0) or None
+    plan = make_plan(config, entry["provider"], max_new or 100, entry.get("cities"),
+                     entry.get("preset", ""))
     # If the search grew since (more industries or places), its estimate is
     # over this cap and discovery refuses it rather than spend more than
     # the person agreed to.
     cap = round(float(entry.get("estimate") or 0.0) * APPROVED_SPEND_MARGIN, 4)
-    return plan, cap
+    return plan, cap, max_new
 
 
 # ── What the person and the agent see ──
@@ -330,8 +407,8 @@ async def status(state, env: dict | None = None) -> dict:
         "new_left_today": max(0, orders.max_new_companies_per_day - new_today),
         "untouched_companies": await state.count_untouched_companies(),
         "last_auto_run": await state.get_setting(LAST_AUTO_KEY),
-        "stopped": await state.get_setting("discovery_paused") or "",
-        "ready_provider": first_ready_provider(orders, env),
+        "ready_provider": (await source_order(state, orders, env) or [""])[0],
+        "source_order": await source_order(state, orders, env),
         "sources": [{"key": m["key"], "label": m["label"], "cost_note": m["cost_note"],
                      "configured": m["configured"]} for m in provider_menu(env)],
         "requests": await list_requests(state),
@@ -348,8 +425,6 @@ async def tick(state, config, env: dict | None = None) -> dict | None:
     orders = await load(state)
     if not orders.enabled:
         return None
-    if await state.get_setting("discovery_paused"):
-        return None                     # the person pressed Stop
     today = date.today().isoformat()
     if await state.get_setting(LAST_AUTO_KEY) == today:
         return None
@@ -363,34 +438,37 @@ async def tick(state, config, env: dict | None = None) -> dict | None:
         env = load_env().model_dump()
 
     await state.set_setting(LAST_AUTO_KEY, today)   # once a day, whatever happens next
-    provider = first_ready_provider(orders, env)
+    order = await source_order(state, orders, env)
+    provider = order[0] if order else ""
     if not provider:
-        logger.warning("Standing orders: none of the allowed sources (%s) is set up in .env; "
+        logger.warning("Auto-search: none of the allowed sources (%s) is set up in .env; "
                        "no search today.", ", ".join(orders.providers))
         return {"skipped": "no allowed source is set up"}
 
     decision = await decide(state, config, orders, provider, BY_ENGINE, env)
     if decision.action == "refuse":
-        logger.warning("Standing orders: no search today: %s", decision.reason)
+        logger.warning("Auto-search: no search today: %s", decision.reason)
         return {"skipped": decision.reason}
     if decision.action == "request":
         entry = await add_request(state, decision, BY_ENGINE)
-        logger.info("Standing orders: a search waits for you (%s): %s",
+        logger.info("Auto-search: a search waits for you (%s): %s",
                     entry["id"], decision.reason)
         return {"requested": entry["id"], "reason": decision.reason}
 
     from sellbird.pipeline import run_prospecting
     plan = decision.plan
-    logger.info("Standing orders: %d companies left to work on (under %d). Searching %s: "
+    logger.info("Auto-search: %d companies left to work on (under %d). Searching %s: "
                 "%d queries, about $%.2f, up to %d new companies.",
                 untouched, orders.min_untouched_companies, _label(provider),
                 len(plan.queries), plan.estimate, decision.max_new)
     # Profiling rides along every heartbeat already; this run only finds.
     result = await run_prospecting(
         state, config, provider, plan.queries, max_spend=decision.max_spend,
-        profile=False, max_new_companies=decision.max_new, started_by=BY_ENGINE)
+        profile=False, max_new_companies=decision.max_new, started_by=BY_ENGINE,
+        also=order[1:])
     found = result.discover or {}
     await state.log_action("discovery_auto", "discover", {
         "provider": provider, "new_companies": found.get("new_companies", 0),
-        "cost": found.get("actual_cost", 0.0), "stopped": found.get("stopped", "")})
+        "cost": found.get("actual_cost", 0.0), "stopped": found.get("stopped", ""),
+        "sources": found.get("sources", [])})
     return {"ran": provider, **found}

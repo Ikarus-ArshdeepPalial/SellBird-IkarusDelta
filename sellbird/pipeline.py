@@ -56,6 +56,48 @@ class PipelineReport:
         return ", ".join(parts) or "nothing to do"
 
 
+_ADDED = ("queries", "queries_ran", "queries_succeeded", "found", "junk", "excluded",
+          "new_companies", "known_companies", "observations")
+
+
+async def _more_sources(state, config, queries, first, also, max_spend, max_new,
+                        started_by, errors) -> dict:
+    """After the first source, try the next allowed ones while there is room
+    under the day's new-company limit and the money left. Each gets what the
+    ones before left over, so the limits hold across all of them; a paid
+    source whose estimate is over what's left refuses itself. Returns one
+    report for the whole search, with what each source found."""
+    from sellbird.collectors.discover import run_discovery
+    total = first.as_dict()
+    sources = [{"provider": first.provider, "new_companies": first.new_companies,
+                "cost": round(first.actual_cost, 4), "stopped": first.stopped}]
+    for provider in also:
+        if total.get("stopped") in ("stopped by you", "paused"):
+            break
+        spent = sum(s["cost"] for s in sources)
+        new = sum(s["new_companies"] for s in sources)
+        if max_new is not None and new >= max_new:
+            break
+        if spent >= max_spend and max_spend > 0:
+            break
+        more = await run_discovery(
+            state, config, provider, queries or None,
+            max_spend=max(0.0, max_spend - spent),
+            max_new_companies=None if max_new is None else max_new - new,
+            started_by=started_by)
+        errors.extend(more.errors)
+        sources.append({"provider": provider, "new_companies": more.new_companies,
+                        "cost": round(more.actual_cost, 4), "stopped": more.stopped})
+        d = more.as_dict()
+        for k in _ADDED:
+            total[k] = total.get(k, 0) + d.get(k, 0)
+        total["actual_cost"] = round(total.get("actual_cost", 0.0) + more.actual_cost, 4)
+        total["stopped"] = more.stopped
+    total["sources"] = sources
+    total["provider"] = ", ".join(s["provider"] for s in sources)
+    return total
+
+
 async def run_profile_stage(
     state,
     limit: int = 100,
@@ -92,6 +134,7 @@ async def run_prospecting(
     dry_run: bool = False,
     max_new_companies: int | None = None,
     started_by: str = "",
+    also=(),
 ) -> PipelineReport:
     """Discover businesses, then read what their websites say about them.
 
@@ -110,12 +153,20 @@ async def run_prospecting(
     )
     report.discover = discovery.as_dict()
     report.errors.extend(discovery.errors)
+    if not dry_run and also:
+        report.discover = await _more_sources(
+            state, config, queries, discovery, list(also), max_spend,
+            max_new_companies, started_by, report.errors)
 
     if dry_run:
         report.skipped = "dry run"
         return report
     if not profile:
         report.skipped = "profiling skipped"
+        return report
+    if discovery.stopped in ("stopped by you", "paused"):
+        # Stop means stop: don't go on to read the sites it found.
+        report.skipped = "stopped by you"
         return report
 
     # Profile runs even when discovery found nothing new: a previous run may

@@ -68,4 +68,5 @@ def test_a_run_that_went_quiet_is_not_shown_as_running(client):
     _sql(client.db_path, "INSERT INTO runs (id, stage, status, started_at) VALUES ('new', 'profile', 'running', ?)",
          ((now - timedelta(minutes=2)).isoformat(),))
     runs = {r["id"]: r["status"] for r in client.get("/api/runs").json()}
-    assert runs == {"old": "stalled", "new": "running"}
+    # Closed as interrupted (it can be resumed), not left "running" (sellbird/progress.py).
+    assert runs == {"old": "interrupted", "new": "running"}
