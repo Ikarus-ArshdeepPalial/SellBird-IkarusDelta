@@ -449,6 +449,43 @@ _BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 _HEADER = re.compile(r"^\s*\[")
 _OUR_HEADER = re.compile(
     r"""^\s*\[\s*mcp_servers\s*\.\s*(sellbird|"sellbird"|'sellbird')\s*\]\s*(#.*)?$""")
+# Codex's own tables under our entry, such as [mcp_servers.sellbird.tools.daily_brief]
+# with approval_mode, written when the user picks "always allow" for a tool.
+_OUR_SUB_HEADER = re.compile(
+    r"""^\s*\[\s*mcp_servers\s*\.\s*(sellbird|"sellbird"|'sellbird')\s*\.""")
+
+
+def _codex_own(entry) -> dict:
+    """The tables Codex keeps under our entry (the user's per-tool choices)."""
+    if not isinstance(entry, dict):
+        return {}
+    ours = codex_entry()
+    return {k: v for k, v in entry.items() if k not in ours and isinstance(v, dict)}
+
+
+def _codex_core(entry):
+    """Our entry without Codex's own tables, to compare with codex_entry()."""
+    if not isinstance(entry, dict):
+        return entry
+    own = _codex_own(entry)
+    return {k: v for k, v in entry.items() if k not in own}
+
+
+def _sub_blocks(text: str) -> list[tuple[int, int]]:
+    """Line ranges of Codex's own tables under our entry, each up to the next
+    header, less trailing blank and comment lines."""
+    lines = text.splitlines(keepends=True)
+    out = []
+    for i, line in enumerate(lines):
+        if _OUR_SUB_HEADER.match(line):
+            end = i + 1
+            while end < len(lines) and not _HEADER.match(lines[end]):
+                end += 1
+            while end > i + 1 and (not lines[end - 1].strip()
+                                   or lines[end - 1].lstrip().startswith("#")):
+                end -= 1
+            out.append((i, end))
+    return out
 
 
 def _codex_path(env: Mapping[str, str], home: Path) -> Path:
@@ -523,7 +560,7 @@ def plan_codex(*, env: Mapping[str, str], home: Path) -> PlannedChange:
     if refusal:
         return PlannedChange("codex", "refuse", path, "", refusal)
     current = (doc.get("mcp_servers") or {}).get(SERVER_NAME)
-    if current is not None and current == codex_entry():
+    if current is not None and _codex_core(current) == codex_entry():
         return PlannedChange("codex", "none", path, "")
     new = _prefixed("+", render_codex_block(codex_entry()))
     if current is None:
@@ -547,7 +584,8 @@ def plan_uninstall_codex(*, env: Mapping[str, str], home: Path) -> PlannedChange
     block = _our_block(text or "")
     if block is None:
         return PlannedChange("codex", "refuse", path, "", REFUSE_FOREIGN_CODEX)
-    old = "".join(text.splitlines(keepends=True)[block[0]:block[1]])
+    lines = text.splitlines(keepends=True)
+    old = "".join("".join(lines[a:b]) for a, b in [block] + _sub_blocks(text))
     return PlannedChange("codex", "remove", path, "\n".join(_prefixed("-", old)),
                          old_json=json.dumps((doc.get("mcp_servers") or {}).get(SERVER_NAME)))
 
@@ -566,7 +604,16 @@ def _codex_new_text(action: str, text: str) -> str:
         return "".join(lines[:start]) + render_codex_block(codex_entry()) + "".join(lines[end:])
     if start > 0 and not lines[start - 1].strip():
         start -= 1                                     # the blank line the add put there
-    return "".join(lines[:start] + lines[end:])
+    # Codex's own tables under our entry go with it: left alone they'd bring a
+    # half entry back.
+    drop = [(start, end)]
+    for a, b in _sub_blocks(text):
+        if a > 0 and not lines[a - 1].strip():
+            a -= 1
+        drop.append((a, b))
+    for a, b in sorted(drop, reverse=True):
+        del lines[a:b]
+    return "".join(lines)
 
 
 def _codex_parts(text: str) -> tuple[dict, object]:
@@ -726,10 +773,15 @@ def _apply_file(change: PlannedChange, now: datetime) -> None:
     try:
         _write_atomic(path, _same_style(new_text, raw))
         rest_after, ours_after = parts(_text(path.read_bytes()))
-        rest_before, _ = parts(original)
+        rest_before, ours_before = parts(original)
         wanted = None if change.action == "remove" else (
             codex_entry() if change.client == "codex" else server_entry())
-        ok = rest_after == rest_before and ours_after == wanted
+        if change.client == "codex" and change.action != "remove":
+            # The user's per-tool choices in Codex stay as they were.
+            ok = (rest_after == rest_before and _codex_core(ours_after) == wanted
+                  and _codex_own(ours_after) == _codex_own(ours_before))
+        else:
+            ok = rest_after == rest_before and ours_after == wanted
     except FileLocked:
         raise                                          # the original is untouched
     except Exception:

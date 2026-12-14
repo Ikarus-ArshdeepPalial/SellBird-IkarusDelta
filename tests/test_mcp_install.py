@@ -793,3 +793,44 @@ def test_an_older_connect_without_the_wait_rule_needs_an_update(tmp_path):
 def test_wait_command_uses_forward_slashes_and_quotes_spaces():
     assert mi.wait_command("C:\\Program Files\\py\\python.exe") == "'C:/Program Files/py/python.exe' -P -m sellbird wait"
     assert mi.wait_command("/usr/bin/python3") == "/usr/bin/python3 -P -m sellbird wait"
+
+
+# Codex writes a table per tool under our entry when the user picks "always
+# allow". Reconnecting from another folder must keep those, and removing
+# Sellbird must take them too (left behind, they'd bring back a half entry).
+CODEX_WITH_TOOLS = (
+    'model = "gpt-5.5"\n\n'
+    f"{mi.CODEX_MARKER}\n"
+    "[mcp_servers.sellbird]\n"
+    "command = '/home/someone/old-sellbird/.venv/bin/python3'\n"
+    "args = ['-P', '-m', 'sellbird', 'mcp']\n"
+    "env = { SELLBIRD_HOME = '/home/someone/old-sellbird' }\n\n"
+    "[mcp_servers.sellbird.tools.daily_brief]\n"
+    'approval_mode = "approve"\n\n'
+    "[mcp_servers.other]\n"
+    'command = "node"\n'
+)
+
+
+def test_codex_reconnect_keeps_the_users_tool_choices(tmp_path):
+    path = write_codex(tmp_path, CODEX_WITH_TOOLS)
+    change = mi.plan_codex(env=codex_env(tmp_path), home=tmp_path)
+    assert change.action == "replace"
+    mi.apply_change(change, now=NOW)
+    doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    ours = doc["mcp_servers"]["sellbird"]
+    assert ours["tools"] == {"daily_brief": {"approval_mode": "approve"}}
+    assert {k: v for k, v in ours.items() if k != "tools"} == mi.codex_entry()
+    assert doc["mcp_servers"]["other"] == {"command": "node"}
+    assert doc["model"] == "gpt-5.5"
+    assert mi.plan_codex(env=codex_env(tmp_path), home=tmp_path).action == "none"
+
+
+def test_codex_uninstall_takes_the_tool_tables_too(tmp_path):
+    path = write_codex(tmp_path, CODEX_WITH_TOOLS)
+    change = mi.plan_uninstall_codex(env=codex_env(tmp_path), home=tmp_path)
+    assert "tools.daily_brief" in change.preview
+    mi.apply_change(change, now=NOW)
+    doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    assert "sellbird" not in doc["mcp_servers"]
+    assert doc["mcp_servers"]["other"] == {"command": "node"}
