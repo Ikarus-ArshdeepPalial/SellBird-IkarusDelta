@@ -10,6 +10,9 @@ upgrade cleanly in place.
 """
 
 import json
+import os
+import re
+import sqlite3
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -679,7 +682,64 @@ MIGRATIONS: list[str] = [
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, approved_at TIMESTAMP, posted_at TIMESTAMP);
     CREATE INDEX IF NOT EXISTS idx_social_posts_status ON social_posts(status, created_at);
     """,
+    # ── v24: run progress ──
+    # Where a long run is (done of total, what it is on now), which process is
+    # doing it, and what it needs to carry on if that process dies. Its own
+    # table, not new columns on runs: CREATE TABLE IF NOT EXISTS is safe to
+    # run twice, an ALTER that half-applied is not.
+    """
+    CREATE TABLE IF NOT EXISTS run_progress (run_id TEXT PRIMARY KEY, done INTEGER DEFAULT 0,
+      total INTEGER DEFAULT 0, note TEXT DEFAULT '', pid INTEGER DEFAULT 0,
+      resume_json TEXT DEFAULT '{}', updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+    """,
 ]
+
+_ADD_COLUMN = re.compile(r"^\s*ALTER\s+TABLE\s+(\w+)\s+ADD\s+(?:COLUMN\s+)?(\w+)", re.I)
+
+
+def _statements(script: str) -> list[str]:
+    """A migration script as single statements. sqlite3.complete_statement
+    keeps a trigger's BEGIN ... END (semicolons and all) in one piece."""
+    out, buf = [], ""
+    for piece in script.split(";"):
+        buf += piece + ";"
+        if sqlite3.complete_statement(buf):
+            stmt = buf.strip()
+            if stmt.strip(";").strip() and not all(
+                    line.strip().startswith("--") or not line.strip() for line in stmt.splitlines()):
+                out.append(stmt)
+            buf = ""
+    if buf.strip(" ;\n\t"):
+        out.append(buf.strip())
+    return out
+
+
+async def _apply_migration(db, script: str, target: int) -> None:
+    """One upgrade step, all or nothing.
+
+    executescript commits as it goes, so a step stopped part-way (the app
+    closed, a disk error) used to leave some of its changes and the old
+    version number; the next start ran it again and failed for good on
+    "duplicate column name". Here the step and its version number commit
+    together or not at all, and a column that already exists counts as
+    added, which also mends a database a half-done step left behind."""
+    await db.execute("BEGIN")
+    try:
+        for stmt in _statements(script):
+            # Comment lines above a statement don't hide what it is.
+            code = " ".join(l for l in stmt.splitlines() if not l.strip().startswith("--"))
+            m = _ADD_COLUMN.match(code)
+            if m:
+                async with db.execute(f"PRAGMA table_info({m.group(1)})") as cursor:
+                    if m.group(2).lower() in {row[1].lower() for row in await cursor.fetchall()}:
+                        continue
+            await db.execute(stmt)
+        await db.execute(f"PRAGMA user_version = {int(target)}")
+        await db.commit()
+    except BaseException:
+        await db.rollback()
+        raise
+
 
 # The deal on a person (set_deal) and the agent's request log.
 DEAL_VALUE_MAX = 1_000_000_000
@@ -753,9 +813,7 @@ class StateManager:
 
             for target, script in enumerate(MIGRATIONS, start=1):
                 if version < target:
-                    await db.executescript(script)
-                    await db.execute(f"PRAGMA user_version = {target}")
-                    await db.commit()
+                    await _apply_migration(db, script, target)
 
     # ── Companies ──
 
@@ -1224,6 +1282,46 @@ class StateManager:
                                       (int(active), watch_id))
             await db.commit()
             return cursor.rowcount == 1
+
+    # ── Clear business and people data (for testing) ──
+    # What "Clear data" empties: everything found about businesses and people
+    # and everything written or sent to them. Kept: settings, signal choices,
+    # the never-email list, phone blocks and consents, inboxes, usage, the
+    # activity log, mention watches and playbook choices. Sent email from the
+    # last 24 hours is kept too, so the daily send limit still counts it.
+    CLEARABLE_TABLES = (
+        "companies", "prospects", "campaigns", "campaign_mailboxes", "conversations",
+        "outbox", "observations", "email_patterns", "runs", "run_progress",
+        "stage_events", "meetings", "leads", "texts", "mentions", "feedback",
+        "events", "event_deliveries", "social_posts",
+    )
+    _OUTBOX_KEEP = "status = 'sent' AND sent_at >= datetime('now', '-1 day')"
+
+    async def clearable_counts(self) -> dict[str, int]:
+        """Rows each table would lose to clear_business_data."""
+        counts: dict[str, int] = {}
+        async with self._connect() as db:
+            for table in self.CLEARABLE_TABLES:
+                where = f" WHERE NOT ({self._OUTBOX_KEEP})" if table == "outbox" else ""
+                cursor = await db.execute(f"SELECT COUNT(*) FROM {table}{where}")
+                counts[table] = int((await cursor.fetchone())[0])
+        return counts
+
+    async def clear_business_data(self) -> dict[str, int]:
+        """Delete every business and person, and what hangs off them, in one
+        transaction. Returns the rows deleted per table."""
+        deleted: dict[str, int] = {}
+        async with self._connect() as db:
+            try:
+                for table in self.CLEARABLE_TABLES:
+                    where = f" WHERE NOT ({self._OUTBOX_KEEP})" if table == "outbox" else ""
+                    cursor = await db.execute(f"DELETE FROM {table}{where}")
+                    deleted[table] = max(int(cursor.rowcount or 0), 0)
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+        return deleted
 
     async def remove_mention_watch(self, watch_id: str) -> bool:
         """Stop watching a term. What it already found stays."""
@@ -2228,6 +2326,22 @@ class StateManager:
             await db.commit()
             return cursor.rowcount
 
+    async def approve_outbox_exact(self, item_id: str, to_email: str, subject: str,
+                                   body: str) -> int:
+        """Approve one pending item only if it still says exactly what the
+        person read (approving from a link). The comparison is part of the
+        same UPDATE, so nothing can change it between the check and the
+        approval. Returns rows changed (0/1)."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE outbox SET status = 'approved', approved_by = 'you', error = '', "
+                "updated_at = ? WHERE id = ? AND status = 'pending_review' "
+                "AND to_email = ? AND subject = ? AND body = ?",
+                (_utcnow().isoformat(), item_id, to_email, subject, body),
+            )
+            await db.commit()
+            return cursor.rowcount
+
     async def note_sends_held(self, reason: str):
         """The heartbeat held sending this cycle. Keeps when it started."""
         now = _utcnow().isoformat()
@@ -3009,6 +3123,96 @@ class StateManager:
             )
             await db.commit()
 
+    async def set_run_progress(self, run_id: str, done: int, total: int, note: str = "",
+                               resume: dict | None = None) -> None:
+        """Where a run is now, from the process doing it. ``resume`` is what
+        it needs to carry on if that process dies (kept when None)."""
+        if not run_id:
+            return
+        now = _utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        async with self._connect() as db:
+            await db.execute(
+                "INSERT INTO run_progress (run_id, done, total, note, pid, resume_json, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET "
+                "done = excluded.done, total = excluded.total, note = excluded.note, "
+                "pid = excluded.pid, updated_at = excluded.updated_at"
+                + (", resume_json = excluded.resume_json" if resume is not None else ""),
+                (run_id, int(done), int(total), str(note)[:300], os.getpid(),
+                 json.dumps(resume or {}), now),
+            )
+            await db.commit()
+
+    STOP_KEY = "run_stop"   # when the person last pressed Stop
+
+    async def request_stop(self) -> None:
+        """Stop what is running now: every long run checks this between
+        searches and between websites, in whichever process runs it."""
+        await self.set_setting(self.STOP_KEY, _utcnow().strftime("%Y-%m-%d %H:%M:%S"))
+
+    async def stop_requested(self, since: str) -> bool:
+        """Stop was pressed after ``since`` (when the run started). A press
+        before a run began never stops it."""
+        pressed = await self.get_setting(self.STOP_KEY) or ""
+        return bool(pressed) and pressed >= str(since or "")[:19].replace("T", " ")
+
+    async def mark_resumed(self, run_id: str, new_run: str = "") -> bool:
+        """Record that an interrupted run was taken up again, once only.
+        False when it already was."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE runs SET status = 'resumed' WHERE id = ? AND status IN ('interrupted', 'stale')",
+                (run_id,))
+            await db.commit()
+            return cursor.rowcount == 1
+
+    async def runs_with_progress(self, limit: int = 10) -> list[dict]:
+        """Recent runs, newest first, each with its progress row if it has one."""
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT r.*, p.done AS progress_done, p.total AS progress_total, "
+                "p.note AS progress_note, p.pid AS progress_pid, p.resume_json, "
+                "p.updated_at AS progress_at, "
+                "(SELECT MAX(observed_at) FROM observations o WHERE o.run_id = r.id) AS last_observed "
+                "FROM runs r "
+                "LEFT JOIN run_progress p ON p.run_id = r.id "
+                "ORDER BY r.started_at DESC LIMIT ?", (int(limit),)
+            ) as cursor:
+                return [dict(r) for r in await cursor.fetchall()]
+
+    async def close_dead_runs(self, alive=None, quiet_seconds: int = 900) -> list[str]:
+        """Runs still marked 'running' whose process is gone (the window was
+        closed, the machine slept), or that have said nothing for
+        ``quiet_seconds``: closed as 'interrupted', so they can be resumed
+        instead of showing "running" forever. Returns their ids."""
+        from sellbird.pidfile import pid_alive
+        alive = alive or pid_alive
+        now = _utcnow().replace(tzinfo=None)
+        dead = []
+        for run in await self.runs_with_progress(limit=50):
+            if run.get("status") != "running":
+                continue
+            pid = int(run.get("progress_pid") or 0)
+            # The latest sign of life: its progress row, a fact it saved
+            # (a run from before progress rows has only those), or its start.
+            seen = []
+            for value in (run.get("progress_at"), run.get("last_observed"), run.get("started_at")):
+                try:
+                    seen.append(datetime.fromisoformat(str(value).replace("Z", "").split("+")[0]))
+                except (TypeError, ValueError):
+                    pass
+            quiet = (now - max(seen)).total_seconds() if seen else 0
+            if (pid and pid != os.getpid() and not alive(pid)) or quiet > quiet_seconds:
+                dead.append(run["id"])
+        if dead:
+            async with self._connect() as db:
+                await db.executemany(
+                    "UPDATE runs SET status = 'interrupted', ended_at = CURRENT_TIMESTAMP, "
+                    "error = CASE WHEN error = '' THEN 'stopped before finishing' ELSE error END "
+                    "WHERE id = ? AND status = 'running'", [(d,) for d in dead])
+                await db.commit()
+        return dead
+
     async def sweep_stale_runs(self, older_than_hours: int = 6) -> int:
         """A killed collector can't close its own run — never trust it to."""
         async with self._connect() as db:
@@ -3020,6 +3224,61 @@ class StateManager:
             )
             await db.commit()
             return cursor.rowcount
+
+    # ── Standing orders: what they may still spend and add ──
+
+    async def discovery_spend_since(self, days: int = 7,
+                                    started_by: tuple[str, ...] = ("engine", "agent")) -> float:
+        """Dollars spent by discovery runs that standing orders started in the
+        last ``days`` days. A search the person ran by hand isn't counted: the
+        weekly budget is what Sellbird may spend without asking."""
+        if not started_by:
+            return 0.0
+        marks = ",".join("?" * len(started_by))
+        async with self._connect() as db:
+            async with db.execute(
+                f"SELECT COALESCE(SUM(cost_usd), 0) FROM runs "
+                f"WHERE stage = 'discover' AND started_at >= datetime('now', ?) "
+                f"AND json_extract(params_json, '$.by') IN ({marks})",
+                (f"-{int(days)} days", *started_by),
+            ) as cursor:
+                (total,) = await cursor.fetchone()
+                return float(total or 0.0)
+
+    async def count_new_companies_today(self) -> int:
+        """Companies discovery added since midnight (UTC), whoever started it."""
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT COUNT(*) FROM companies WHERE source LIKE 'discover:%' "
+                "AND date(created_at) = date('now')"
+            ) as cursor:
+                (n,) = await cursor.fetchone()
+                return int(n or 0)
+
+    async def count_untouched_companies(self) -> int:
+        """Companies with a website that nobody has looked for people at yet:
+        the list the engine works through. When it runs low, standing orders
+        may search for more."""
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT COUNT(*) FROM companies c WHERE c.domain != '' "
+                "AND c.prospects_checked_at IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM prospects p WHERE p.company_id = c.id)"
+            ) as cursor:
+                (n,) = await cursor.fetchone()
+                return int(n or 0)
+
+    async def discovery_running(self, within_hours: int = 2) -> bool:
+        """A discovery run is open and was started recently. A run whose
+        process is gone is closed first, so it doesn't block a new one."""
+        await self.close_dead_runs()
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT 1 FROM runs WHERE stage = 'discover' AND status = 'running' "
+                "AND started_at >= datetime('now', ?) LIMIT 1",
+                (f"-{int(within_hours)} hours",),
+            ) as cursor:
+                return await cursor.fetchone() is not None
 
     async def get_runs(self, limit: int = 25) -> list[dict]:
         async with self._connect() as db:

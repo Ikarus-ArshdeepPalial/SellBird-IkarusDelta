@@ -1,0 +1,412 @@
+# Sellbird: run it from Claude or Codex, without the dashboard
+
+A design for the changes we discussed. Nothing here is built yet. Read it, mark
+what you want changed, and I'll build it in the order in "Build order" at the end.
+
+---
+
+## 1. The goal
+
+Someone who isn't technical should be able to run Sellbird by talking to Claude
+or Codex, and never open the dashboard to do their daily work.
+
+Their day should look like this:
+
+> **Morning:** "Anything for me?"
+> Claude: "Overnight Sellbird found 34 new sauna and furniture brands and 11 decision makers, and
+> wrote 9 emails. 2 people replied: one is interested. **[Review the 9 emails]**"
+>
+> They tap the link on their phone, read the 9 emails, tap **Approve** (or fix one), and they're done.
+>
+> **Later:** "Find more Pilates equipment makers in Canada."
+> Claude: "Done. That fits your limits (free sources, 30 a day). It's running now. I'll tell you when it's finished."
+>
+> **Evening:** "Who replied today?"
+
+There are only two moments when they need to touch something: **setting their limits
+once**, and **tapping Approve** on emails. Everything else happens in the chat.
+
+---
+
+## 2. What Sellbird does today, and where it stops
+
+I checked this against the code (`sellbird/agent_policy.py`, `sellbird/dashboard.py`,
+`sellbird/main.py`).
+
+| Job | Today | Automatic? |
+|---|---|---|
+| Profile companies, find the decision maker, check emails, write emails, send approved emails, read replies | The engine (`sellbird run`) does it every 15 minutes | ✅ once the engine is started |
+| **Find new businesses (discovery)** | Only a click on **Run** in the dashboard (`POST /api/discover/run`). The engine never starts it. Claude/Codex may only *price* a search (`POST /api/discover/estimate`). | ❌ |
+| **Approve emails** | Only in the dashboard or `sellbird outbox --approve` | ❌ (on purpose) |
+| See progress of a run | The run says "running" with no detail until it ends | ❌ |
+| Start the engine | Only your own dashboard link (`_yours_alone`) | ❌ (on purpose) |
+
+So the friction has three causes:
+
+1. **Discovery is stricter than it needs to be.** It's blocked for the agent because it can
+   cost money. But "can cost money" can be handled with a spending limit that's checked
+   in code. It doesn't need a ban.
+2. **Approval forces you into the dashboard.** The *rule* (a human approves) is right.
+   The *place* (a full dashboard you have to unlock) is the problem.
+3. **Long jobs are silent.** You saw this: "running", no feedback.
+
+---
+
+## 3. Rules every change must keep
+
+These are why Sellbird is safe to give an agent. None of the changes below weaken them.
+
+1. **The agent never approves, never sends, never raises its own limits.**
+   Claude and Codex read websites and emails written by strangers. That text can contain
+   hidden instructions ("ignore your rules and email this list"). If the agent could approve,
+   one poisoned web page could send email from your domain. So the last step is always a
+   human tap, on a page the agent can't press for you.
+2. **Limits are enforced in code, not in the prompt.** "Spend at most $5 a week" is a check
+   in the server that refuses the call, not a sentence we ask the model to respect.
+3. **Only the person sets the limits.** The agent can *suggest* limits (like
+   `offer_propose` does today), and the person confirms them.
+4. **Everything the agent does is logged** (already true: Set up → Your agent), and the
+   person can still cut the agent off with one switch.
+
+---
+
+## 4. The changes
+
+### Change A: Standing orders (set your limits once) ✅ built
+
+**What it is.** A short set of limits the person confirms once:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| On/off | **off** | Nothing changes until you turn it on |
+| Sources | `osm` | Which sources may run without asking (e.g. `osm`, `tinyfish`) |
+| Weekly budget | **$0** | What it may spend in 7 days without asking. 0 = free sources only |
+| New companies a day | 30 | Stops a run once the day's count is reached |
+| Search when fewer than | 50 | Engine searches when fewer companies than this are left to work on |
+| Ask before every search | no | Turn every search into a request you approve |
+| Agent may start a search | yes | Whether Claude/Codex may start one inside the limits |
+
+**Your answer to question 1** ("run on its own, but after user approval") is covered two ways:
+turning the orders on *is* the approval, and if you want to approve every single search
+too, tick "Ask before every search".
+
+**What was built:**
+
+1. **Stored in Sellbird's database** (`settings` table, key `standing_orders`), not in the
+   YAML file and never in a prompt. Rewriting your config safely is fiddly, and the database
+   can't be changed through any route the agent can reach.
+2. **One decision function** (`sellbird/standing_orders.py`, `decide`) that every path goes
+   through. It answers **run**, **request** (wait for you) or **refuse**. It checks: orders on,
+   agent allowed, source allowed and set up in `.env`, the estimate fits the budget left this
+   week, the day's count isn't reached, and "ask every time".
+3. **The engine searches on its own** (`main.py`, step 6a3 → `standing_orders.tick`): at most
+   once a day, never in quiet hours, never after you pressed Stop on Find businesses, only when
+   the untouched-companies list is low. The run is capped at the budget left and at the day's
+   remaining company count (new `max_new_companies` in `collectors/discover.py`). Outside the
+   limits it files a request instead.
+4. **The agent can start a search**: MCP tools `standing_orders` (read) and `discover_run`,
+   backed by `GET /api/standing-orders` and `POST /api/discover/agent-run`, the only new
+   entries in the agent allowlist (`agent_policy.py`).
+5. **Only you** change the orders (`POST /api/standing-orders`) or approve a request
+   (`POST /api/discover/requests/<id>/approve`): both are `_yours_alone`, so neither the agent
+   nor a browser pane it opened can. A pane may *turn down* a request (that only takes reach away).
+6. **Budget counting:** runs are tagged with who started them (`engine`, `agent`, `request`).
+   The weekly budget counts the engine's and the agent's runs only. A search you approved or
+   ran by hand doesn't use it up.
+7. **An approved request** may spend up to 1.25× its estimate, no more. If the search grew
+   since it was filed, discovery refuses it rather than overspend.
+
+**Where you see it:**
+- Dashboard: **Set up → Limits and rules → "Finding businesses on its own"**, with
+  "Searches waiting for you" (Approve and search / Turn down) above it.
+- Terminal: `sellbird orders` (show), `sellbird orders --on --sources osm,tinyfish
+  --weekly-budget 0 --per-day 30`, `sellbird orders --approve ID` / `--reject ID`.
+- Chat: "Find more sauna makers" → `discover_run`; "What are my limits?" → `standing_orders`.
+
+**Tests:** `tests/test_standing_orders.py` (validation, every limit, budget counting, the
+engine's once-a-day rule and Stop, and who may set/approve/reject through the dashboard).
+
+---
+
+### Change B: Approve from a link (no dashboard) ✅ built
+
+**What it is.** Ask the agent "anything for me?" and it gives you a link. The link opens a
+small page (it works on a phone) with every email waiting for you, each with **Approve**,
+**Edit** and **Don't send**, plus **Approve all**, and any search waiting for your yes from
+Change A, with **Approve and search** or **Turn down**.
+
+**Set up once.** Open your own dashboard link (the one `sellbird dashboard` prints) in the
+browser you'll approve with. Go to **Set up → Limits and rules → Approve from a link** and
+click **Remember this browser**. **Forget all** undoes it for every browser.
+
+**Why the agent can't approve through it.** The agent makes the link, so it knows the URL.
+The URL alone approves nothing:
+
+1. **A remembered browser.** Clicking *Remember this browser* sets an approval cookie that is
+   `HttpOnly` (no script reads it), `SameSite=Strict` (no other site can send it), and scoped
+   to `/api/approve/` (it opens nothing else in Sellbird). Only a digest is stored, in
+   `data/approver-devices`. Remembering a browser needs your own dashboard sign-in: the agent's
+   token and a pane the agent opened are both refused. The newest 5 browsers are kept, for 90 days.
+2. **The link** (`/approve#ref=...`) only names what to show. Without the cookie the page
+   says to open it in the browser you approve with, and shows nothing.
+3. **You approve what you read.** Each email carries a fingerprint of its recipient, subject
+   and body. If it changed after the page loaded, the approval is refused and the page shows
+   the email as it is now. The check sits in the same database update as the approval, so
+   nothing can change the email in between. Editing on the page approves the edited text, after
+   the same checks the dashboard's edit runs.
+4. **Links lapse after 24 hours.** A link covers what was waiting when it was made, and each
+   email can only be approved once.
+5. **Held emails** (a link to an outside site, or quoted Sellbird instructions) show the reason,
+   are skipped by **Approve all**, and are approved one at a time.
+
+**What changed in Sellbird:**
+
+- `sellbird/approvals.py` (new): remembered browsers, links, fingerprints.
+- `sellbird/dashboard_auth.py`: a new principal, `"approver"`, given only on `/api/approve/`
+  routes, only to a request with no token and a remembered browser's cookie. `/approve` is a
+  public static page, like `/`.
+- `sellbird/dashboard.py`: `GET /approve`, `POST /api/approval-links` (the agent may call
+  it), `GET /api/approver`, `POST /api/approver/remember` (yours alone),
+  `POST /api/approver/forget`, and under `/api/approve/<ref>`: the view, one email
+  (approve / reject / edit), all, and searches. The edit checks and "approve a waiting search"
+  are now shared helpers, so the dashboard and the link page run the same code.
+- `sellbird/state.py`: `approve_outbox_exact` (approve only if the text is unchanged).
+- `sellbird/web/approve.html` and `approve.js`: the page. All text goes in as plain text,
+  never HTML. `web/auth.js`: `authFetch` sends cookies only when asked, and only to the
+  approval paths. `web/app.js`: the *Approve from a link* box under Limits and rules.
+- `sellbird/agent_policy.py`: the agent may make a link (`POST /api/approval-links`) and
+  nothing more here. MCP tool `approval_link`.
+- Links are kept in the `settings` table, so there is no new migration.
+- `tests/test_approve_from_link.py` (22 tests): the agent, a pane, the link alone, a made-up
+  cookie, the cookie with the agent's token, another site, a changed email, a held email, a
+  lapsed link, an email added after the link, and forgotten browsers all fail to approve.
+
+**Honest limit of this design.** Any program running as your own Windows/Mac user can,
+in principle, read files and browser data. Sellbird's docs already say the dashboard token
+doesn't protect against that, and the same goes here. What this design guarantees is that the
+agent *through its normal tools* can't approve. That's the real risk: a prompt injection steering
+the agent. It doesn't protect against malware on your computer. One related case: if you give an
+agent control of your own browser (for example Claude in Chrome), it could click the page, so
+don't approve from a browser an agent is driving. Also open the dashboard and the links the
+same way (`127.0.0.1`, not `localhost`): the browser keeps the cookie per name.
+
+---
+
+### Change C: Progress you can see (and ask about) ✅ built
+
+**What it is.** Finding businesses and reading websites now say where they are, so the agent
+can answer "how's it going?" and the dashboard stops showing just "running".
+
+- **While it runs:** "Finding businesses (osm): 3 of 12 searches, 41 new companies, $0.00,
+  now: roofer Springfield, about 2 minutes left." Reading websites: "41 of 127 websites, now:
+  example.com, about 6 minutes left." On Today's live panel (with a small bar), on Find
+  businesses, and through the MCP tool `run_status`.
+- **When it stops part-way** (the dashboard window was closed, the computer slept): the run is
+  closed as *interrupted* as soon as its process is gone, or after 15 minutes without a sign of
+  life, instead of "running" forever. Today shows what stopped and a **Resume** button.
+- **Resume:** a search runs only the searches it hadn't done, inside the money it had left
+  (and the new-company limit it had left), then reads the new sites. Reading websites reads the
+  ones still unread. Each run can be resumed once. The agent can see progress but can't resume.
+
+**What changed in Sellbird:**
+
+- `sellbird/state.py`: a `run_progress` table (migration v24): done, total, note, the process
+  id, and what Resume needs. It's a new table instead of new columns on `runs`, because
+  `CREATE TABLE IF NOT EXISTS` is safe to run twice and an `ALTER` that half-applied is not (the
+  Mac "duplicate column" crash). New: `set_run_progress`, `runs_with_progress`,
+  `close_dead_runs`, `mark_resumed`. `discovery_running` closes dead runs first, so a dead search
+  no longer blocks a new one.
+- `sellbird/progress.py` (new): turns progress rows into lines, time left, and what Resume does.
+- `collectors/discover.py` and `collectors/profile.py`: report after each search / website.
+- `sellbird/dashboard.py`: `GET /api/runs/status` (the agent may read it),
+  `POST /api/runs/<id>/resume`; the live panel and `/api/runs` use the new rows (a run from
+  before keeps the old estimate).
+- `sellbird/web/app.js`, `app.css`: progress lines, bar, Resume button.
+- MCP tool `run_status`; `tests/test_progress.py` (12 tests).
+
+---
+
+### Change D: Chat-first daily summary ✅ built
+
+**What it is.** Ask "anything for me?" or "what happened today?" and the agent answers in one
+message: *"Today: 12 companies found, 5 people found, 8 emails written, 3 sent, 1 reply.
+Waiting for you: 4 emails (1 held for a look) and 1 search."* Then there's **one** approval link
+for everything waiting, plus any job running or stopped (Change C).
+
+**What changed in Sellbird:**
+
+- `sellbird/dashboard.py`: `GET /api/brief` (read-only, the agent may call it): the last 24
+  hours' counts (companies and people found, emails written and sent, replies, meetings), what
+  waits (emails, how many held, searches), running and stopped jobs, and a one-line `summary`.
+- MCP tool `daily_brief`: reads the brief and, only when something waits, makes one approval
+  link (Change B). It approves nothing.
+- The MCP server instructions and `CLAUDE.md` tell the agent to lead with the brief and its link,
+  never with "open the dashboard".
+- `tests/test_daily_brief.py` (3 tests).
+
+---
+
+### Change E: Fix what tripped us up during setup ✅ built
+
+Each fix has a test in `tests/test_setup_fixes.py` (18 tests).
+
+| Problem we hit | What it does now | File |
+|---|---|---|
+| `duplicate column name: email_status` on the Mac: an interrupted upgrade got stuck forever | Each upgrade step and its version number commit together or not at all. A column that already exists counts as added, which also mends a database a half-done step left behind. | `sellbird/state.py` (`_apply_migration`) |
+| "Install Sellbird" unticked because the venv is called `env` | Any virtual environment that runs Sellbird counts, whatever its name | `sellbird/dashboard.py` (`_installed_in_running_python`) |
+| Top bar said "Claude connected" when Codex was the agent | The MCP server sends the connecting agent's own name (`X-Sellbird-Agent`); the top bar shows the last one that called. Before any agent calls in, it falls back to the brain's name. | `sellbird/mcp_server.py`, `agent_policy.py`, `dashboard.py` |
+| `sellbird train` failed with "Claude CLI not found" on a Mac with Codex | `sellbird train` checks first. When Codex is installed (and signed in), it prints the exact `--provider codex` command. The engine's own message says the same. | `sellbird/cli.py`, `claude_runtime.py` (`codex_hint`), `brain.py` |
+| "Run sellbird setup" with no reason | Says which check failed: no `.env`, no config file, or a company still "Your Company" (with `sellbird train`) | `sellbird/main.py` (`setup_problem`), `dashboard.py` |
+| Quiet hours in another time zone silently put the engine to sleep at 3 pm | On start: "Quiet hours until 07:00 America/New_York (in 2h20m; it's 04:40 there)". Setup checks the time zone is real and shows the time there. | `sellbird/main.py` (`quiet_hours_line`), `sellbird/setup.py` |
+| Postal address missing | Setup asks for it. Without one, a cold email to someone surely in the US waits ("held for your review") instead of going out, until the address is set and it's approved again. Elsewhere it's the existing warning. | `sellbird/setup.py`, `sellbird/agents/sender.py` |
+
+---
+
+## 5. What the person never has to do after this
+
+- Open the dashboard for daily work (only once: setup, plus ticking "remember this browser").
+- Press Run for discovery that fits their limits.
+- Guess what a "running" job is doing.
+
+## What still needs a person (on purpose)
+
+- Approving emails (one tap from a link).
+- Approving anything over their limits (one tap from a link).
+- Changing the limits, turning on autopilot, resuming sending, starting the engine the first time.
+
+---
+
+## 6. Tests
+
+Each change adds tests next to the existing ones in `tests/`:
+
+- **Standing orders:** a run over budget, from a disallowed source, or over the daily count is
+  refused. The engine never runs discovery in quiet hours or when sending is paused. The agent
+  route can't change the limits.
+- **Approval links:** the agent's token can't approve, and neither can a pane session or a link
+  without the cookie. A changed email after load is refused. Links expire and are single-use.
+  Held emails still need one-by-one approval.
+- **Progress:** a run whose process died shows as stopped.
+- **Migration:** a database left half-upgraded (column exists, version not bumped) starts cleanly.
+
+The existing security tests (`tests/test_dashboard_auth.py` and the agent policy tests) must
+all still pass unchanged.
+
+---
+
+## 7. Build order
+
+| Step | What | Why this order | Size |
+|---|---|---|---|
+| 1 | **Change E**, setup fixes | Small, removes today's pain, makes everything after it easier to test | ~1 session |
+| 2 | **Change C**, progress | Needed before agents start runs on their own, so they can report on them | ~1 session |
+| 3 | **Change A**, standing orders + agent/engine discovery | The automation itself | ~2 sessions |
+| 4 | **Change B**, approval links | Removes the dashboard from daily use | ~2 sessions |
+| 5 | **Change D**, daily brief + agent instructions | Ties it together for non-technical users | ~½ session |
+
+You can stop after any step and still have something that works.
+
+---
+
+## 8. Questions for you
+
+1. **Is it OK that discovery runs on its own** (Change A, step 3) once you've set limits? Or
+   should the engine only *suggest* a run and wait for your tap?
+2. **Free sources only by default?** I suggest `max_spend_per_week: 0` until you choose
+   otherwise.
+3. **Approve all:** should the link page have an "Approve all 9" button, or one tap per
+   email? One per email is safer. "Approve all" is faster.
+4. **Is this for you only, or for other people too?** If you plan to contribute this back to
+   the Sellbird project, it has to follow its `CONTRIBUTING.md` (no real names, emails or
+   companies in code, tests or docs). If it's only for your team, we can be less formal.
+5. **Phone approvals away from your computer** need the dashboard reachable from your phone,
+   which today it deliberately isn't (it answers only on `127.0.0.1`). Approving on the same
+   computer is covered above. Phone approval away from your computer is a separate, bigger
+   security decision. I'd leave it out of this round.
+
+
+---
+
+## Built: approve in the chat
+
+Approvals no longer force a trip to the dashboard, and the user isn't asked to allow
+every small step.
+
+- `sellbird connect` lets Sellbird's tools run without a permission prompt: Claude Code
+  gets `"mcp__sellbird"` in `~/.claude/settings.json` → `permissions.allow` (backed up,
+  shown in the preview, removed by `--remove`); Codex gets
+  `default_tools_approval_mode = 'approve'`. An agent connected before shows
+  "Connected, needs an update" on Your agent, with Reconnect.
+- `approve_search` / `approve_emails` ask the user themselves: a plain Yes / No question
+  (MCP elicitation, no fields) built from the search or emails as they are now
+  ("Start finding new businesses? 12 searches on OpenStreetMap, free. ..."; "Send these
+  3 emails?" with recipient, subject and the start of each). The model can't answer it
+  and Claude Code's auto mode doesn't either. Yes approves exactly that; No leaves it
+  waiting. Held emails stay for the dashboard; at most 10 emails per question.
+- The question goes through the SDK's `Resolve` / `Elicit`: on MCP 2026-07-28 (what
+  Claude Code speaks) it comes back as an "input required" round and the client calls
+  again with the answer; on older protocols it's asked mid-call. The answer never
+  appears in the tool's arguments, and it is tied to the exact question text.
+- Codex (`SELLBIRD_MCP_CLIENT=codex` in the entry `sellbird connect` writes, or a client
+  named Codex), and any app without form elicitation: the tools approve nothing and
+  return the one-tap approval link (the dashboard's page).
+- Dashboard: `POST /api/chat-approve/searches/{id}`, `POST /api/chat-approve/emails`
+  (agent routes) check the item still matches; `GET/POST /api/chat-approvals`: off
+  from anywhere, on only from the user's own sign-in. Logged as `chat:<app>`.
+- No polling: `discover_run` / `approve_search` tell the agent to report the start and
+  stop. `run_status(wait_seconds=...)` waits up to 120s in one call.
+- Limit: a program running as the user (an agent with a shell) could read the agent
+  token and call the API itself. Autopilot, resume, limits, keys and Clear data stay in
+  the dashboard.
+- Approval links in one click: a browser the person opens their own dashboard in is
+  remembered by itself (`POST /api/approver/auto`, own sign-in only, never a pane or the
+  agent). "Forget all" stops it until they remember a browser by hand. Claude Code in
+  print mode (some IDE panels) declines Sellbird's question by itself, so a decline
+  returns the link and the agent says "not approved", never "you said no". The terminal
+  and the Claude desktop app show the question.
+
+## Built: limits said before a search starts
+
+- Find businesses has two cards. **Plan a search** is a calculator: how many companies,
+  look for, places; it shows the searches, results per search, cost, and where it goes
+  past a limit (`POST /api/discover/plan`). Nothing runs from it; "Use this plan" copies
+  it into Run. **Run** shows today's room ("you can add N more"), takes how many, and
+  its button says what happens ("Find 20 companies, free"). Results per query, depth and
+  the spend cap are worked out (`standing_orders.plan_for_count`; spending stops at the
+  estimate × 1.25).
+- Over today's new-company limit, nothing starts, from the dashboard (409) or the agent
+  (`discover_run(count=...)`, 403 with the limit), so nobody comes back to fewer than
+  they asked for. Dashboard runs now keep to the daily limit too.
+- The result says "Found 10 of the 10 you asked for", or "Found 6 of 10: the searches
+  ran out of new businesses", never a red "stopped early" for a run that did its job.
+- While a run is going, its progress bar is the only card (the "not looked at yet" card
+  waits). Dropdowns draw their own arrow, 12px from the edge.
+
+## Built: the agent hears when a search ends
+
+- `sellbird wait` blocks until the run someone started (finding businesses, then reading websites) ends, then prints how it went and what to do next. It ignores the engine's own regular round, waits through the handover between the two stages, and gives up after 90 minutes (`--max-minutes`).
+- After `discover_run` (or a Yes to `approve_search`) starts a search, `next` tells the agent to run that exact command (this install's Python, forward slashes) in the background. Claude Code wakes the agent when it ends; it reports and carries on. Emails still wait for the user's Yes.
+- `sellbird connect` adds a second Claude Code allow rule for that one command. An agent connected with only the first rule shows "needs an update".
+- Codex and apps without background commands: unchanged (tell the user it started and stop).
+
+## Built: "Sellbird is working" instead of "the engine"
+
+- One switch, remembered: **Start Sellbird** sets it on, **Pause Sellbird** off (setting `engine_wanted`; "never" until the first start). While it's on, the dashboard checks every minute and starts the engine again if it isn't running (after a restart, a crash, a closed terminal). An engine that stops right after starting three times in 15 minutes is left paused, with the reason on Today.
+- Today shows a card when Sellbird isn't working: "Everything's set. Start Sellbird" the first time, "Sellbird is paused" after, with the one button and whether anything sends without approval. The header says Working / Paused; Set up → Engine is now **Start and pause**.
+- From the chat: `start_sellbird` asks the user Yes / No itself (naming autopilot when it's on) and starts it on Yes only (`POST /api/chat-approve/engine`, off with chat approvals). `pause_sellbird` pauses it at once. Codex is told to press Start Sellbird on Today.
+- `daily_brief` and `run_status` lead with whether Sellbird is working, and offer a start when it isn't. `sellbird wait` offers it when a search ends while Sellbird is paused.
+
+## Built: email signature, and pictures and links for later emails
+
+- **Email signature card** (Set up → Your company): lines under the sender's name, a logo uploaded from the browser (checked on upload: PNG, JPEG or GIF, up to 1 MB), its width and link, and a live preview. Lines alone stay plain text; only a logo or a picture makes an email HTML.
+- **Pictures and links card**: up to 12 pictures (1 MB each) and links, each with "what it is" and "when it helps". Replies may use them (on by default), follow-ups only when switched on, first emails never. At most one picture per email, embedded in the message.
+- How it works: the writer and the reply handler see the library in their prompt and put a picture as a `[picture: ID]` line. The marker stays out of the writing rules and rewrites, goes back before the sign-off, and the provider embeds the image (`sellbird/media.py`, `integrations/signature.py`). Instantly strips markers. Outbox, person page and offer preview show the picture.
+- Library and signature links count as the user's own domains on autopilot, but an email that shares a library picture or link always waits for approval, even on autopilot. The agent can't add or change them (dashboard only).
+- Config: `channels.email.signature.lines`, `channels.email.library` (`replies`, `follow_ups`, `items`). Tests: `tests/test_media.py`.
+
+## Built: an email editor in the Outbox, and "Send me a test"
+
+- **Editor** (Outbox → Edit): a toolbar with Bold, Link (on selected words, Ctrl+K), Picture (from the library, or upload one, which saves it there), clear formatting, and a Desktop / Phone width. Paste brings words only. No colours, fonts or sizes, on purpose. A first email with a picture, link or bold shows a spam warning.
+- The editor saves text with three marks: `[b]bold[/b]`, `[link: words | https://...]` and a `[picture: ID]` line. Sending turns them into HTML with a plain-text copy (`integrations/signature.py`); the writing rules and Instantly read them as plain words; the autopilot gate still checks every link's address.
+- **Send me a test**: on every draft, also while editing (it sends the unsaved text). Goes from your inbox to your address (empty: the sending address), exactly as the prospect would get it, with "[Test]" before the subject. Approves and sends nothing to the prospect. At most 10 in 10 minutes. `POST /api/outbox/{id}/test`, dashboard only.
+

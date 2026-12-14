@@ -676,7 +676,11 @@ async def test_sender_passes_the_company_country_to_precleared(state):
     calls, provider = [], FakeProvider()
     ok_us = {**OK_GB, "facts": {"recipient_country": "US"}}
     # Even with a default configured, a country Sellbird is sure of goes instead.
-    await checked_sender(state, provider, calls, ok_us, prospect_country="GB")._drain_due()
+    sender = checked_sender(state, provider, calls, ok_us, prospect_country="GB")
+    # A US recipient needs a postal address to be sent cold email (tests/test_setup_fixes.py).
+    from sellbird.config import ComplianceConfig
+    sender.config.compliance = ComplianceConfig(postal_address="Example Co, 1 Main St, Springfield")
+    await sender._drain_due()
     assert [m["to"] for m in provider.sent] == ["jane@tx-acme.com"]
     assert calls[0]["recipient_country"] == "US"
     assert "default_recipient_country" not in calls[0]

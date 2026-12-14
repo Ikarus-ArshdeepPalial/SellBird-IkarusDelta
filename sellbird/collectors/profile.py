@@ -1335,11 +1335,24 @@ class ProfileCollector:
         Flush-per-item is deliberate: the observations are the asset, and a
         long run that dies must not take them with it.
         """
+        from datetime import datetime as _dt, timezone as _tz
+        began = _dt.now(_tz.utc).strftime("%Y-%m-%d %H:%M:%S")
+        self.stopped = False
         total = 0
-        for company in companies:
+        for done, company in enumerate(companies):
             domain = (company.get("domain") or "").strip()
             if not domain:
                 continue
+            # Stop is read before every site, so it takes a few seconds at most.
+            stop = getattr(self.state, "stop_requested", None)
+            if stop is not None and await stop(began):
+                self.stopped = True
+                logger.info(f"profile: stopped by you after {done} of {len(companies)}")
+                break
+            # Where it is, for anyone asking (sellbird/progress.py). Resume
+            # needs nothing: the next run reads whatever is still unread.
+            if run_id:
+                await self.state.set_run_progress(run_id, done, len(companies), f"now: {domain}")
             try:
                 obs = await self.profile_company(company["id"], domain)
             except Exception as e:
@@ -1355,6 +1368,8 @@ class ProfileCollector:
                 total += await self.state.add_observations(obs, run_id=run_id)
                 logger.info(f"profile: {domain} → {len(obs)} observation(s)")
             await asyncio.sleep(random.uniform(0.4, 1.2))
+        if run_id and not self.stopped:
+            await self.state.set_run_progress(run_id, len(companies), len(companies), "")
         return total
 
 
@@ -1379,7 +1394,8 @@ async def profile_companies(state, companies: list[dict], config=None) -> tuple[
         keywords = role_keywords(getattr(config, "icp", None))
         async with ProfileCollector(state, confirmed, role_keywords=keywords) as collector:
             n = await collector.run(companies, run_id=run_id)
-        await state.finish_run(run_id, records=n, cost_usd=0.0)
+        await state.finish_run(run_id, status="stopped" if collector.stopped else "completed",
+                               records=n, cost_usd=0.0)
         return n, run_id
     except Exception as e:
         await state.finish_run(run_id, status="failed", error=str(e))

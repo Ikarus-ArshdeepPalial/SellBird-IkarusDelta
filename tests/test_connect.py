@@ -224,7 +224,7 @@ def test_connect_adds_all_on_one_yes(tmp_path):
     assert json.loads(desktop.read_text(encoding="utf-8"))["mcpServers"]["sellbird"] == \
         mi.server_entry()
     codex = tomllib.loads((tmp_path / ".codex" / "config.toml").read_text(encoding="utf-8"))
-    assert codex["model"] == "m" and codex["mcp_servers"]["sellbird"] == mi.server_entry()
+    assert codex["model"] == "m" and codex["mcp_servers"]["sellbird"] == mi.codex_entry()
     assert "Claude desktop, quit it completely" in text
     assert "Use Codex" in text and "sellbird connect --remove" in text
 
@@ -452,7 +452,7 @@ def test_windows_paths_survive_json_and_toml(tmp_path, windows_entry):
     assert code == 0
     assert json.loads(desktop.read_text(encoding="utf-8"))["mcpServers"]["sellbird"] == windows_entry
     codex = tomllib.loads((tmp_path / ".codex" / "config.toml").read_text(encoding="utf-8"))
-    assert codex["mcp_servers"]["sellbird"] == windows_entry
+    assert codex["mcp_servers"]["sellbird"] == {**windows_entry, "env": {**windows_entry["env"], "SELLBIRD_MCP_CLIENT": "codex"}, "default_tools_approval_mode": "approve"}
     assert states(tmp_path)[0]["state"] == "connected"
 
 

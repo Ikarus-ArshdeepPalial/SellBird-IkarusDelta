@@ -8,6 +8,7 @@
 <!-- First, so the token leaves the address bar before anything else runs. -->
 <script src="/static/auth.js"></script>
 <link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/ikarus.css">
 <link rel="icon" href="/static/sellbird-mark.svg" type="image/svg+xml">
 </head>
 <body>
@@ -34,6 +35,7 @@
     <symbol id="i-controls" viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/></symbol>
     <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 0 1 4.9.7c0 1.7-2.4 2.2-2.4 3.8"/><path d="M12 17h.01"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M17.75 3h3.07l-6.71 7.67L22 21h-6.18l-4.84-6.33L5.44 21H2.37l7.18-8.2L2 3h6.33l4.38 5.79L17.75 3Zm-1.08 16.18h1.7L7.4 4.72H5.57l11.1 14.46Z"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 7.5h.01"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 2.4 17.5A2 2 0 0 0 4.1 20.5h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></symbol>
     <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
@@ -73,10 +75,12 @@
 
 <header class="brandrow">
   <a class="brandbtn" href="#today" onclick="goTab('today');return false" aria-label="Sellbird, Today"><span class="logo" role="img" aria-label="Sellbird"></span></a>
+  <span class="idbadge" title="Custom build by Ikarus Delta"><img src="/static/ikarus-delta-mark.png" alt="" width="13" height="15"><span class="lbl">Custom build by <b>Ikarus Delta</b></span></span>
   <button type="button" class="engine" id="header-status" onclick="goTab('controls')" title="Open the engine controls">
     <span class="status-dot stopped" id="header-dot"></span>
     <span id="header-status-text">Checking…</span>
   </button>
+  <button type="button" class="jobchip" id="job-chip" hidden onclick="goTab('discover')" title="A job is running. Open Find businesses"></button>
   <button type="button" class="agentchip not-connected" id="agent-chip" onclick="goTab('agent')" aria-label="Your agent. Open its settings"><span class="dot-live" aria-hidden="true"></span><span class="lbl">Your agent</span></button>
   <div class="brand-tools">
     <button type="button" class="tool-btn" onclick="loadCurrentTab()" title="Refresh this page" aria-label="Refresh this page"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
@@ -98,6 +102,7 @@
   </div>
 
   <div id="today-renamed"></div>
+  <div id="today-working"></div>
 
   <div id="today-kpis"><div class="stats"><div class="stat ph"><span>&nbsp;</span><div class="stat-main"><b class="v">&nbsp;</b></div><span>&nbsp;</span></div><div class="stat ph"><span>&nbsp;</span><div class="stat-main"><b class="v">&nbsp;</b></div><span>&nbsp;</span></div><div class="stat ph"><span>&nbsp;</span><div class="stat-main"><b class="v">&nbsp;</b></div><span>&nbsp;</span></div><div class="stat ph"><span>&nbsp;</span><div class="stat-main"><b class="v">&nbsp;</b></div><span>&nbsp;</span></div></div></div>
 
@@ -111,7 +116,7 @@
       <div id="today-queue"><div class="w"><span class="skel"></span><span class="skel"></span><span class="skel"></span></div></div>
     </section>
     <section class="sec" id="today-log-sec">
-      <h2><span id="today-log-title">What your agent did</span> <a href="#log" onclick="goTab('log');return false">Show all</a></h2>
+      <h2><span id="today-log-title">Activity</span> <a href="#log" onclick="goTab('log');return false">Show all</a></h2>
       <div id="today-activity"><span class="skel"></span><span class="skel"></span><span class="skel"></span><span class="skel"></span><span class="skel"></span></div>
     </section>
   </div>
@@ -132,7 +137,7 @@
 <div id="log" class="section">
   <div class="section-head">
     <div>
-      <h1 tabindex="-1">What your agent did</h1>
+      <h1 tabindex="-1">Activity</h1>
       <p>Every line comes from a record: what your agent did through Sellbird, and what you decided.</p>
     </div>
   </div>
@@ -265,6 +270,17 @@
 </div>
 
 <!-- Limits and rules: what may go out, and what sends on its own -->
+<!-- Approvals: everything waiting for your yes, in one place -->
+<div id="approvals" class="section">
+  <div class="section-head">
+    <div>
+      <h1 tabindex="-1">Approvals</h1>
+      <p>Everything waiting for your yes, in one place: emails, searches, posts, texts and what your AI proposed. Nothing goes out until you approve it here.</p>
+    </div>
+  </div>
+  <div id="approvals-list"><div class="w"><span class="skel"></span><span class="skel"></span><span class="skel"></span></div></div>
+</div>
+
 <div id="limits" class="section">
   <div class="section-head">
     <div>
@@ -359,52 +375,52 @@
          then run it. Nothing is called until you press the button.</p>
     </div>
   </div>
+  <div id="discover-progress" aria-live="polite"></div>
   <div id="discover-profile"></div>
 
-  <div class="subhead">Source</div>
-  <div class="card rec-card"><p class="rec-line"><b>Start free.</b> OpenStreetMap needs no account. When it runs thin, these are the ones we recommend:</p><div id="discover-recommended"></div></div>
-  <div id="discover-providers"></div>
-
-  <div class="subhead">Run</div>
-  <div class="card">
-    <div class="form-row" style="margin-bottom:4px">
+  <div class="subhead">Plan</div>
+  <div class="card disc-card">
+    <div class="form-row disc-fields">
       <div class="form-group">
         <label class="form-label" for="disc-preset">Look for</label>
-        <select class="form-input" id="disc-preset" title="Startup and hiring searches, run by web search (TinyFish, Serper or DataForSEO SERP). YC startups and Accelerator startups: companies whose own site says Y Combinator or another accelerator (Techstars, Antler, Entrepreneur First and others) backed them; turn on YC_BACKED or ACCELERATOR to tag them. Recently funded: companies announcing their own raise in the last 18 months; turn on FUNDING_ROUND to record the round, amount and date. Hiring for your roles: companies whose own careers pages list one of your hiring_signals roles (or ICP titles); turn on HIRING_ROLE and profiling reads the job board their site links to.">
-          <option value="">Your ICP's industries</option>
+        <select class="form-input" id="disc-preset" onchange="planChanged()">
+          <option value="">Your industries</option>
           <option value="yc">YC startups</option>
           <option value="accelerator">Accelerator startups</option>
           <option value="funding">Recently funded</option>
           <option value="hiring">Companies hiring for your roles</option>
         </select>
       </div>
-      <div class="form-group" style="flex:2">
-        <label class="form-label" for="disc-cities">Cities</label>
-        <input class="form-input" id="disc-cities" placeholder="From your ICP, or override: Denver, CO; Boulder, CO">
+      <div class="form-group disc-places">
+        <label class="form-label" for="disc-cities">Places</label>
+        <input class="form-input" id="disc-cities" placeholder="Yours, or: Denver, CO; Boulder, CO" oninput="planChanged()">
       </div>
-      <div class="form-group">
-        <label class="form-label" for="disc-limit">Results per query</label>
-        <input class="form-input" id="disc-limit" type="number" value="100" min="1" max="1000">
-      </div>
-      <div class="form-group">
-        <label class="form-label" for="disc-depth">Search depth</label>
-        <input class="form-input" id="disc-depth" type="number" value="30" min="10" max="100" step="10">
-      </div>
-      <div class="form-group">
-        <label class="form-label" for="disc-cap">Spend cap ($)</label>
-        <input class="form-input" id="disc-cap" type="number" value="1.00" min="0" step="0.25">
+      <div class="form-group disc-count">
+        <label class="form-label" for="disc-count">How many companies</label>
+        <input class="form-input" id="disc-count" type="number" value="100" min="1" max="100000" oninput="planChanged()">
       </div>
     </div>
-    <div id="discover-estimate"></div>
+    <div class="form-group">
+      <span class="form-label">Source</span>
+      <div id="discover-providers"></div>
+    </div>
+    <div id="discover-estimate" aria-live="polite"></div>
     <div class="btn-group">
-      <button class="btn btn-secondary" onclick="estimateDiscovery()">Estimate cost</button>
-      <button class="btn btn-primary" id="disc-run" onclick="runDiscovery()" disabled>
-        Estimate first</button>
-      <button class="btn btn-danger" id="disc-stop" onclick="stopDiscovery()" style="display:none">
-        Stop</button>
+      <button class="btn btn-secondary" id="disc-estimate" onclick="estimatePlan()">Estimate</button>
+    </div>
+  </div>
+
+  <div class="subhead">Run the plan</div>
+  <div class="card disc-card">
+    <p class="disc-room" id="disc-room"></p>
+    <div id="disc-run-note" aria-live="polite"></div>
+    <div class="btn-group">
+      <button class="btn btn-primary" id="disc-run" onclick="runDiscovery()" disabled>Estimate first</button>
+      <button class="btn btn-danger" id="disc-stop" onclick="stopDiscovery()" style="display:none">Stop</button>
     </div>
   </div>
   <div id="discover-result"></div>
+
 </div>
 
 <!-- Companies -->
@@ -437,7 +453,7 @@
 <div id="outbox" class="section">
   <div class="section-head">
     <div>
-      <h1 tabindex="-1">Outbound</h1>
+      <div class="headrow"><h1 tabindex="-1">Waiting for you</h1><span class="head-badge"></span></div>
       <p>Emails waiting for you. Read one, decide, move on.</p>
     </div>
     <div class="page-actions" id="outbox-actions"></div>
@@ -467,6 +483,7 @@
 </div>
 
 <dialog id="inbox-dialog" class="modal" aria-labelledby="inbox-dialog-title"></dialog>
+<dialog id="prov-dialog" class="modal prov-modal" aria-labelledby="prov-dialog-title"></dialog>
 
 <!-- Activity -->
 <div id="activity" class="section">
@@ -488,7 +505,7 @@
   <div class="section-head"><div><h1 tabindex="-1">Sending and keys</h1><p>Credentials are stored locally in <code>.env</code> and never sent anywhere except the services themselves.</p></div></div>
 
   <div class="subhead">Sending</div>
-  <div id="sending-mode-card"></div>
+  <div id="sending-mode-card" class="card-slot"></div>
 
   <div class="subhead">Email provider <span class="hint">Active: <b id="active-provider">…</b>. Set <code>channels.email.provider</code> in <code>sellbird.yaml</code> to gmail, microsoft, smtp or instantly</span></div>
   <div class="card">
@@ -635,7 +652,7 @@
 
 <!-- Controls -->
 <div id="controls" class="section">
-  <div class="section-head"><div><h1 tabindex="-1">Engine</h1><p>Start and stop Sellbird's heartbeat loop, and watch what it is doing.</p></div></div>
+  <div class="section-head"><div><h1 tabindex="-1">Start and pause</h1><p>Start Sellbird working, pause it, and watch what it is doing. Once started it keeps working, also after a restart, until you pause it.</p></div></div>
   <div class="control-panel">
     <div class="card">
       <h2>Agent</h2>
@@ -646,13 +663,14 @@
       <div class="status-meta" id="control-meta"></div>
       <div class="btn-group">
         <button class="btn btn-primary" id="btn-start" onclick="startSellbird()">Start Sellbird</button>
-        <button class="btn btn-danger" id="btn-stop" onclick="stopSellbird()" style="display:none">Stop Sellbird</button>
+        <button class="btn btn-danger" id="btn-stop" onclick="stopSellbird()" style="display:none">Pause Sellbird</button>
       </div>
     </div>
     <div class="card">
       <h2>Recent logs <button class="btn btn-ghost btn-sm" onclick="loadLogs()" style="margin-left:auto"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button></h2>
       <div class="log-viewer" id="log-viewer">No logs yet. Start Sellbird to see activity.</div>
     </div>
+    <div class="card clear-card" id="clear-data-card"></div>
   </div>
 </div>
 
@@ -676,7 +694,7 @@
     <p>There are three things to do:</p>
     <pre>1. Open Set up, then Sending and keys, and connect an email provider (Gmail recommended)
 2. Train Sellbird on your product (through Claude or the command line)
-3. Open Set up, then Engine, and click Start</pre>
+3. Open Set up, then Start and pause, and click Start Sellbird</pre>
     <p>Today shows exactly what's done and what still needs to happen.</p>
   </div>
 
@@ -777,6 +795,7 @@
 </div>
 </div>
 
+<script src="/static/editor.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

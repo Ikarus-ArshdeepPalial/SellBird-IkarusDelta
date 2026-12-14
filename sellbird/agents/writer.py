@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 
 from sellbird.brain import Brain
 from sellbird.config import EmailRulesError, SellbirdConfig, compliance_of, load_email_rules
+from sellbird import media
 from sellbird.email_style import (
     BREAKUP_MAX_WORDS, FIRST_EMAIL_MAX_WORDS, FOLLOW_UP_MAX_WORDS,
     style_problems, tidy, with_sign_off,
@@ -719,6 +720,8 @@ Pricing: {self.config.product.pricing}"""
         prompt += await self._feedback_block([])
         rules = getattr(self, "email_rules", "")
         prompt += offer_block(self.config)
+        if length > 1:
+            prompt += media.prompt_block(self.config, "follow_ups")
         prompt += operator_rules_block(rules)
         if rules:
             shape = (
@@ -771,6 +774,13 @@ Return ONLY a JSON array of {length} item{"" if length == 1 else "s"} (no markdo
             # would render as "Hi there" at best and "as General inbox" at worst.
             logger.warning("Writer: inbox sequence used a person merge variable; discarding it.")
             return []
+        # A picture's marker stays out of the rewrites and goes back at the
+        # end, in a follow-up only, and only one the library still has.
+        usable = {i.id for i in media.allowed_in(self.config, "follow_ups") if i.kind == "picture"}
+        pictures = {}
+        for s in steps:
+            s.body, ids = media.take_pictures(s.body)
+            pictures[s.step] = [i for i in ids if i in usable] if s.step > 1 else []
         polished = await humanize(
             self.brain, [{"subject": s.subject, "body": s.body} for s in steps],
             agent="writer", enabled=humanizer_enabled(self.config),
@@ -784,7 +794,8 @@ Return ONLY a JSON array of {length} item{"" if length == 1 else "s"} (no markdo
                 # brought within the rules fails the sequence, and the batch
                 # is tried again next cycle (counted, see MAX_WRITE_ATTEMPTS).
                 return []
-            step.subject, step.body = kept["subject"], kept["body"]
+            step.subject, step.body = kept["subject"], media.put_pictures(
+                kept["body"], pictures.get(step.step), self.config.persona.name)
         return steps
 
     async def _keep_to_rules(self, draft: dict, *, step: int, names=(),
@@ -799,7 +810,7 @@ Return ONLY a JSON array of {length} item{"" if length == 1 else "s"} (no markdo
         shape = not getattr(self, "email_rules", "")
 
         def finish(d: dict) -> dict:
-            body = tidy(str(d.get("body") or ""))
+            body = tidy(media.take_pictures(str(d.get("body") or ""))[0])
             if shape:
                 body = with_sign_off(body, self.config.persona.name)
             return {**d, "subject": tidy(str(d.get("subject") or "")), "body": body}

@@ -249,6 +249,29 @@ let _report = null;     // /api/agent/report: name, chip, the day, the log
 function agentName() { return (_report && _report.name) || 'Your agent'; }
 function agentWho() { return '<span class="agent-name">' + escHtml(agentName()) + '</span>'; }
 
+// A view among sibling tabs (Outbound): its own title at the usual size, a
+// badge beside it, and where things stand as the usual description line, so
+// the page head is the same shape as its siblings' and the tabs don't jump.
+function setStatus(screen, badgeHtml, sentenceHtml) {
+  const head = document.querySelector('#' + screen + ' .section-head');
+  if (!head) return;
+  let badge = head.querySelector('.head-badge');
+  if (!badge) {
+    // A plain head (title + description) gets the badge slot beside its title.
+    const h1 = head.firstElementChild.querySelector('h1');
+    if (!h1) return;
+    const row = document.createElement('div');
+    row.className = 'headrow';
+    h1.replaceWith(row);
+    row.appendChild(h1);
+    row.insertAdjacentHTML('beforeend', '<span class="head-badge"></span>');
+    badge = row.querySelector('.head-badge');
+  }
+  badge.innerHTML = badgeHtml || '';
+  const p = head.firstElementChild.querySelector('p');
+  if (p) p.innerHTML = sentenceHtml;
+}
+
 // The page opens with an eyebrow, one badge and a sentence that says where things stand.
 function setAnswer(screen, badgeHtml, sentenceHtml, eyebrow) {
   const head = document.querySelector('#' + screen + ' .section-head');
@@ -385,6 +408,20 @@ function actionText(a) {
     case 'manual_send': return 'You marked a contact as emailed by hand';
     case 'manual_send_undone': return 'You undid a hand-sent mark';
     case 'outbox_edited': return 'You edited a draft';
+    case 'outbox_approved': return 'You approved an email' + (d.via === 'link' ? ' from your approval link' : '');
+    case 'outbox_rejected': return 'You chose not to send an email' + (d.via === 'link' ? ' (from your approval link)' : '');
+    case 'standing_orders': return 'You ' + (d.enabled ? 'saved Auto-search: on' : 'turned Auto-search off');
+    case 'discovery_started': return (a.agent === 'agent' ? 'Your AI started a search' : 'A search started') +
+      (d.provider ? ' · ' + escHtml(d.provider) : '');
+    case 'discovery_auto': return 'Auto-search looked for businesses · ' + n(d.new_companies || 0, 'new company', 'new companies');
+    case 'discovery_resumed': return 'You resumed a search that had stopped';
+    case 'discovery_requested': return 'A search waits for your approval';
+    case 'discovery_request_approved': return 'You approved a search';
+    case 'discovery_request_rejected': return 'You turned down a search';
+    case 'approval_link': return (a.agent === 'agent' ? 'Your AI made' : 'You made') + ' an approval link · ' +
+      n(d.emails || 0, 'email', 'emails') + (d.searches ? ', ' + n(d.searches, 'search', 'searches') : '');
+    case 'approver_browser_added': return 'You marked a browser for approvals';
+    case 'approver_browsers_forgotten': return 'You forgot every approval browser';
     case 'stage_change': return (d.by === 'sellbird' ? 'Moved ' : (d.by === 'agent' ? 'Your agent moved ' : 'You moved ')) +
       (who || 'someone') + ' to ' + escHtml(String(d.to || '').replace(/_/g, ' ')) + (d.reason ? ' · ' + escHtml(d.reason) : '');
     case 'lead_added': return (d.via === 'agent' ? 'Your agent added a lead' : d.via === 'form_email' ? 'A form email became a lead'
@@ -550,6 +587,7 @@ function toggleVisibility(inputId) {
 const SCREENS = {
   today:         {place: 'today'},
   stat:          {place: 'today', parent: 'today'},
+  approvals:     {place: 'today', parent: 'today'},
   log:           {place: 'today', parent: 'today'},
   outbox:        {place: 'outbound', pill: 'Waiting for you', count: 'nav-outbox'},
   conversations: {place: 'outbound', pill: 'Replies', count: 'nav-conversations'},
@@ -586,7 +624,7 @@ const SCREENS = {
 const SCREEN_ALIASES = {outbound: 'outbox', inbound: 'leads', inbox: 'conversations', people: 'prospects',
                         contacts: 'prospects', replies: 'conversations'};
 // Screens that are one decision or one form stay chat width.
-const CARD_SCREENS = ['company', 'settings', 'controls', 'help'];
+const CARD_SCREENS = ['help'];   // reading text keeps a narrow column; every other Set up screen uses the full width
 const PARENT_NAMES = {setup: 'Set up', prospects: 'People', mentions: 'Mentions', today: 'Today'};
 let _personId = '';     // whose page the person screen shows
 let _statKey = 'found';  // which number the stat screen shows
@@ -616,8 +654,8 @@ function screenId(id) {
 }
 
 function renderScreenNav(id) {
-  const el = document.getElementById('screen-nav');
-  if (!el) return;
+  let el = document.getElementById('screen-nav');
+  if (!el) { el = document.createElement('div'); el.id = 'screen-nav'; }
   const s = SCREENS[id];
   let html = '';
   if (s.parent) {
@@ -636,9 +674,12 @@ function renderScreenNav(id) {
   }
   el.innerHTML = html;
   // A way back goes above the page head; a place's views go under its answer.
-  const head = document.querySelector('#' + id + ' .section-head, #' + id + ' .person-head');
+  // The way back sits at the top of the screen itself, never inside a part the
+  // screen redraws (a person's page redraws its whole body).
+  const section = document.getElementById(id);
+  const head = section && section.querySelector(':scope > .section-head');
   if (head && !s.parent && s.pill) head.after(el);
-  else if (head) head.before(el);
+  else if (section) section.prepend(el);
 }
 
 const _scrollAt = {};   // where each screen was scrolled to, for Back
@@ -649,7 +690,8 @@ function showTab(id, opts) {
   if (changed) _scrollAt[currentTab] = window.scrollY;
   currentTab = id;
   const s = SCREENS[id];
-  _lastScreen[s.place] = id;
+  // The dock returns to a place's list, never to one item opened from it.
+  _lastScreen[s.place] = s.parent && SCREENS[s.parent].place === s.place ? s.parent : id;
   if (id === 'companies') companyDrill = false;
   document.querySelectorAll('.section').forEach(x => x.classList.remove('active'));
   document.getElementById(id).classList.add('active');
@@ -742,13 +784,14 @@ function loadCurrentTab() {
     case 'records': loadRecords(); break;
     case 'neveremail': loadNeverEmail(); break;
     case 'limits': loadLimits(); break;
+    case 'approvals': loadApprovals(); break;
     case 'agent': loadAgent(); break;
     case 'person': loadPerson(); break;
     case 'today': loadTodayPage(); break;
     case 'stat': loadStat(); break;
     case 'log': loadLog(); break;
     case 'signals': loadSignals(); break;
-    case 'discover': loadDiscoverProviders(); break;
+    case 'discover': loadDiscoverProviders().then(() => { if (!_estimated) renderRunCard(null); }); break;
     case 'companies': if (!companyDrill) loadCompanies(); break;
     case 'prospects': loadProspects(); break;
     case 'campaigns': loadCampaigns(); break;
@@ -759,8 +802,166 @@ function loadCurrentTab() {
     case 'usage': loadUsage(); break;
     case 'settings': loadSettings(); loadSendingModeCard(); break;
     case 'company': loadCompany(); break;
-    case 'controls': loadSellbirdStatus(); loadLogs(); break;
+    case 'controls': loadSellbirdStatus(); loadLogs(); loadClearDataCard(); break;
   }
+}
+
+// ── Approvals: everything waiting for your yes, in one place ──
+// Read from /api/approvals; each button uses the route that kind always had,
+// so every check (the pre-send gate, held emails, budgets) stays in force.
+
+let _approvals = null;
+
+async function loadApprovals() {
+  const el = document.getElementById('approvals-list');
+  if (!el) return;
+  const d = await api('/api/approvals');
+  if (!d) { el.innerHTML = offlineState(); return; }
+  _approvals = d;
+  if (!d.total) {
+    el.innerHTML = emptyState(icon('check'), 'Nothing is waiting for you', 'New drafts, searches and proposals show up here as they arrive.');
+    return;
+  }
+  const group = (title, count, body, extra) => count
+    ? '<section class="sec span apv-group"><h2>' + title + ' <span class="apv-count">' + count + '</span>' + (extra || '') + '</h2>' + body + '</section>' : '';
+  const freeEmails = d.emails.filter(e => !e.held).length;
+  el.innerHTML = '<div class="secs one">' +
+    group('Emails', d.emails.length, d.emails.map(apvEmail).join(''),
+      freeEmails ? '<span class="h-right"><button class="btn btn-primary btn-sm" onclick="apvApproveAllEmails()">Approve all ' + freeEmails + '</button></span>' : '') +
+    group('Searches', d.searches.length, d.searches.map(apvSearch).join('')) +
+    group('Social posts', d.posts.length, d.posts.map(apvPost).join('')) +
+    group('Texts', d.texts.length, d.texts.map(apvText).join('')) +
+    group('Proposed by your AI', (d.offer ? 1 : 0) + d.watches.length,
+      (d.offer ? apvOffer(d.offer) : '') + d.watches.map(apvWatch).join('')) +
+  '</div>';
+}
+
+function apvCard(id, head, body, buttons, held) {
+  return '<div class="apv-card" id="apv-' + escHtml(id) + '">' +
+    '<p class="apv-head">' + head + '</p>' +
+    (held ? '<div class="apv-held">' + icon('alert') + '<span>Held for a look: ' + escHtml(held) + '</span></div>' : '') +
+    body + '<div class="apv-actions">' + buttons + '</div></div>';
+}
+
+function apvBtn(label, cls, call) {
+  return '<button type="button" class="btn btn-sm ' + cls + '" onclick="' + call + '">' + label + '</button>';
+}
+
+function apvEmail(e) {
+  const who = (e.name ? escHtml(e.name) + ' &lt;' + escHtml(e.to) + '&gt;' : escHtml(e.to)) +
+    (e.company ? ', ' + escHtml(e.company) : '') +
+    (e.kind === 'reply' ? ' <span class="muted">(reply)</span>' : e.step > 1 ? ' <span class="muted">(follow-up ' + Number(e.step) + ')</span>' : '');
+  return apvCard(e.id, 'To ' + who,
+    '<p class="apv-subject">' + escHtml(e.subject) + '</p><p class="apv-body">' + mailBody(e.body) + '</p>',
+    apvBtn('Approve', 'btn-primary', 'apvEmail_(' + jsq(e.id) + ',\'approve\')') +
+    apvBtn('Edit', 'btn-secondary', 'apvEditEmail(' + jsq(e.id) + ')') +
+    apvBtn('Don’t send', 'btn-secondary', 'apvEmail_(' + jsq(e.id) + ',\'reject\')'), e.held);
+}
+
+function apvSearch(r) {
+  return apvCard(r.id, escHtml(r.provider_label) + ': ' + Number(r.queries) + ' searches, about $' + Number(r.estimate || 0).toFixed(2),
+    '<p class="apv-body muted">' + escHtml(r.reason || '') + '</p>',
+    apvBtn('Approve and search', 'btn-primary', 'apvDo(' + jsq(r.id) + ',\'/api/discover/requests/' + encodeURIComponent(r.id) + '/approve\')') +
+    apvBtn('Turn down', 'btn-secondary', 'apvDo(' + jsq(r.id) + ',\'/api/discover/requests/' + encodeURIComponent(r.id) + '/reject\')'));
+}
+
+function apvPost(p) {
+  return apvCard(p.id, escHtml(p.platform) + (p.playbook ? ' <span class="muted">(' + escHtml(p.playbook) + ')</span>' : ''),
+    '<p class="apv-body">' + escHtml(p.body) + '</p>' + (p.media_note ? '<p class="apv-body muted">Picture: ' + escHtml(p.media_note) + '</p>' : ''),
+    apvBtn('Approve', 'btn-primary', 'apvDo(' + jsq(p.id) + ',\'/api/social/posts/' + encodeURIComponent(p.id) + '/approve\')') +
+    apvBtn('Skip', 'btn-secondary', 'apvDo(' + jsq(p.id) + ',\'/api/social/posts/' + encodeURIComponent(p.id) + '/skip\')'));
+}
+
+function apvText(x) {
+  return apvCard(x.id, 'Text to ' + escHtml(x.name || x.phone) + (x.company ? ', ' + escHtml(x.company) : ''),
+    '<p class="apv-body">' + escHtml(x.body) + '</p>',
+    apvBtn('Approve', 'btn-primary', 'apvDo(' + jsq(x.id) + ',\'/api/texts/' + encodeURIComponent(x.id) + '/approve\')') +
+    apvBtn('Don’t send', 'btn-secondary', 'apvDo(' + jsq(x.id) + ',\'/api/texts/' + encodeURIComponent(x.id) + '/reject\')'));
+}
+
+function apvOffer(o) {
+  return apvCard('offer', 'The offer every first email ends with',
+    '<p class="apv-body">' + escHtml(o.entry) + '</p>' + (o.why ? '<p class="apv-body muted">Why: ' + escHtml(o.why) + '</p>' : ''),
+    apvBtn('Use this offer', 'btn-primary', 'apvUseOffer()') +
+    apvBtn('Dismiss', 'btn-secondary', 'apvDismissOffer()'));
+}
+
+function apvWatch(w) {
+  return apvCard(w.id, 'Watch mentions of “' + escHtml(w.term) + '” <span class="muted">(' + escHtml(w.kind) + ')</span>',
+    '<p class="apv-body muted">Sellbird would search for this a few times a day and list what it finds under Inbound, Mentions.</p>',
+    apvBtn('Turn on', 'btn-primary', 'apvWatch_(' + jsq(w.id) + ',true)') +
+    apvBtn('Dismiss', 'btn-secondary', 'apvWatch_(' + jsq(w.id) + ',false)'));
+}
+
+async function apvPost_(path, body, method) {
+  const opts = {method: method || 'POST'};
+  if (body !== undefined) { opts.headers = {'Content-Type': 'application/json'}; opts.body = JSON.stringify(body); }
+  return await api(path, opts);
+}
+
+async function apvDone(res, ok) {
+  if (res && (res.success || res.ok)) showToast(ok, 'success');
+  else showToast(failMsg(res, 'That didn’t work.'), 'error');
+  await loadApprovals();
+  if (typeof loadToday === 'function') loadToday();
+}
+
+async function apvDo(id, path) {
+  await apvDone(await apvPost_(path), 'Done.');
+}
+
+async function apvEmail_(id, action) {
+  const res = await apvPost_('/api/outbox/' + encodeURIComponent(id) + '/' + action);
+  await apvDone(res, action === 'approve' ? 'Approved. It goes out at its scheduled time.' : 'It won’t be sent.');
+}
+
+async function apvApproveAllEmails() {
+  const res = await apvPost_('/api/outbox/approve-all');
+  const held = res && res.held ? ' ' + res.held + ' held for a look stay below: approve those one by one.' : '';
+  await apvDone(res, 'Approved ' + ((res && res.approved) || 0) + '.' + held);
+}
+
+function apvEditEmail(id) {
+  const e = (_approvals && _approvals.emails || []).find(x => x.id === id);
+  const card = document.getElementById('apv-' + id);
+  if (!e || !card) return;
+  card.innerHTML = '<p class="apv-head">To ' + escHtml(e.name || e.to) + '</p>' +
+    '<input class="form-input" id="apv-subj-' + escHtml(id) + '" aria-label="Subject"' + (e.editable_subject ? '' : ' disabled') + '>' +
+    '<div class="ed-frame' + (_edPhone ? ' phone' : '') + '">' + edToolbar(e) +
+      '<div id="apv-body-' + escHtml(id) + '" class="desk-edit-body ed apv-ed" contenteditable="true" role="textbox" aria-multiline="true" ' +
+      'aria-label="Email" spellcheck="true" oninput="edChanged()" onpaste="edPaste(event)" onkeydown="edKey(event)">' + markupToHtml(e.body) + '</div></div>' +
+    '<p class="ed-warn"' + (edNeedsWarn(e, e.body) ? '' : ' hidden') + '>' + icon('alert') +
+      'A first email with a picture, a link or bold lands in spam more often. Plain text does best for a first email.</p>' +
+    '<div class="apv-actions">' + apvBtn('Save and approve', 'btn-primary', 'apvSaveEmail(' + jsq(id) + ')') +
+    apvBtn('Cancel', 'btn-secondary', 'loadApprovals()') + '</div>';
+  document.getElementById('apv-subj-' + id).value = e.subject;
+  const ed = document.getElementById('apv-body-' + id);
+  _edActive = ed;
+  ed.focus();
+}
+
+async function apvSaveEmail(id) {
+  const subject = document.getElementById('apv-subj-' + id).value;
+  const body = editorMarkup(document.getElementById('apv-body-' + id));
+  if (!subject.trim() || !body) { showToast('Subject and body are both required.', 'error'); return; }
+  const saved = await apvPost_('/api/outbox/' + encodeURIComponent(id) + '/edit', {subject: subject, body: body});
+  if (!saved || !saved.success) { showToast(failMsg(saved, 'Couldn’t save the edit.'), 'error'); return; }
+  await apvEmail_(id, 'approve');
+}
+
+async function apvUseOffer() {
+  const o = _approvals && _approvals.offer;
+  if (!o) return;
+  await apvDone(await apvPost_('/api/offer', {entry: o.entry}), 'Saved. Every new first email ends with this offer.');
+}
+
+async function apvDismissOffer() {
+  await apvDone(await apvPost_('/api/offer/propose', undefined, 'DELETE'), 'Dismissed.');
+}
+
+async function apvWatch_(id, on) {
+  await apvDone(await apvPost_('/api/mentions/watches/' + encodeURIComponent(id), on ? {active: true} : {remove: true}),
+    on ? 'Watching it now.' : 'Dismissed.');
 }
 
 // ── Today: what needs a human ──
@@ -777,6 +978,7 @@ async function loadToday() {
   }
 
   applyCounts(data);
+  renderWorkingCard();
   _todayStats = data.stats || {};
   renderFigures(_todayStats);
 
@@ -787,6 +989,13 @@ async function loadToday() {
   if (panel) {
     panel.classList.toggle('attn', needs > 0);
     panel.querySelector('h2').innerHTML = 'Needs you' + (needs ? '<span class="h-right">' + onlyYou() + '</span>' : '');
+    // Everything waiting for a yes, approvable in one place.
+    api('/api/approvals').then(a => {
+      if (!a || !a.total) return;
+      const h = panel.querySelector('h2');
+      if (h && !h.querySelector('.apv-open')) h.insertAdjacentHTML('beforeend',
+        '<button type="button" class="btn btn-primary btn-sm apv-open" onclick="goTab(\'approvals\')">Review all ' + a.total + ' here</button>');
+    });
   }
   if (!items.length) {
     el.innerHTML = '<div class="w"><div class="row">' +
@@ -873,18 +1082,19 @@ async function loadLiveStatus() {
       '<span class="step-detail">' + escHtml(s.detail) + '</span>' + bar +
     '</div>';
   }).join('');
-  const jobName = r => r.stage === 'profile' ? 'Reading websites'
-    : r.stage === 'discover' ? 'Searching for businesses (' + (r.provider || '') + ')'
-    : String(r.stage || 'Job');
+  // Each job says where it is (sellbird/progress.py).
   const running = d.running || [];
   const runningHtml = running.length
-    ? running.map(r => '<span class="live-now"><span class="pulse"></span>' + escHtml(jobName(r)) +
-        ' · ' + r.elapsed_min + ' min' + (r.eta_text ? ' · ' + escHtml(r.eta_text) : '') + '</span>').join('')
+    ? running.map(r => '<span class="live-now"><span class="pulse"></span>' + escHtml(r.line || r.name || 'A job') +
+        (r.percent !== null && r.percent !== undefined
+          ? '<span class="bar live-bar"><span style="width:' + r.percent + '%;background:var(--accent)"></span></span>' : '') +
+        '</span>').join('')
     : '<span class="live-now">Nothing running right now</span>';
-  const stoppedHtml = (d.stopped || []).length
-    ? '<div class="banner bad" style="margin:8px 0 0">' + icon('alert') + '<p style="color:inherit">' +
-      (d.stopped || []).map(r => escHtml(jobName(r))).join(', ') + ' stopped before finishing.</p></div>'
-    : '';
+  const stoppedHtml = (d.stopped || []).map(r =>
+    '<div class="banner bad live-stopped">' + icon('alert') + '<p style="color:inherit">' + escHtml(r.line) +
+      (r.resume_note ? ' ' + escHtml(r.resume_note) : '') + '</p>' +
+      (r.can_resume ? '<button class="btn btn-secondary btn-sm" onclick="resumeRun(' + jsq(r.id) + ')">Resume</button>' : '') +
+    '</div>').join('');
   el.innerHTML =
     '<div class="live-head">' + runningHtml +
       '<span class="setup-pct">Cost so far $' + Number(d.cost_usd || 0).toFixed(2) + '</span></div>' +
@@ -894,6 +1104,19 @@ async function loadLiveStatus() {
       (d.next_tab ? '<button class="btn btn-secondary btn-sm" onclick="goTab(' + jsq(d.next_tab) + ')">Go</button>' : '') +
       '</div>' : '') +
     '<div class="live-flag">Updated ' + new Date().toLocaleTimeString() + '. Refreshes every 10 seconds.</div>';
+}
+
+async function resumeRun(id) {
+  const res = await api('/api/runs/' + encodeURIComponent(id) + '/resume', {method: 'POST'});
+  if (res && res.success) {
+    showToast(res.stage === 'discover'
+      ? 'Resumed: ' + res.searches + ' search' + (res.searches === 1 ? '' : 'es') + ' left.'
+      : 'Resumed: reading the websites it had not reached yet.', 'success');
+  } else {
+    showToast(failMsg(res, 'Could not resume.'), 'error');
+  }
+  loadLiveStatus();
+  if (document.getElementById('discover-result')) loadDiscoverProviders();
 }
 
 // KPI cards. Totals come from /api/today; the 14-day bars from /api/trend.
@@ -1005,10 +1228,12 @@ async function loadTodayActivity() {
   if (!el) return;
   const r = await loadAgentReport();
   const title = document.getElementById('today-log-title');
-  if (title) title.textContent = 'What ' + agentName() + ' did';
+  // Activity: Sellbird's engine, your AI and you, together. Not "What Claude
+  // did": the engine writes with Claude even when your AI is cut off.
+  if (title) title.textContent = 'Activity';
   if (!r) return;  // offline: Today's queue says so
-  el.innerHTML = logHtml(r.log.slice(0, 5), 'Nothing yet. Everything ' + agentName() +
-    ' does through Sellbird, and everything you decide, shows up here.');
+  el.innerHTML = logHtml(r.log.slice(0, 5), 'Nothing yet. What Sellbird and your AI do, ' +
+    'and everything you decide, shows up here.');
 }
 
 function navCount(id, n) {
@@ -1269,128 +1494,282 @@ let _provider = null;
 let _discoverPoll = null;
 
 async function loadDiscoverProviders() {
-  fillRecommended('discover-recommended', ['businesses', 'people']);
-  const el = document.getElementById('discover-providers');
   const data = await api('/api/discover/providers');
-  if (!data || !data.providers) { el.innerHTML = offlineState(); return; }
+  const out = document.getElementById('discover-estimate');
+  if (!data || !data.providers) { if (out) out.innerHTML = offlineState(); return; }
 
-  _provider = _provider || data.selected || data.default;
-  el.innerHTML = '<div class="prov-grid">' + data.providers.map(p => {
-    const ready = p.configured
-      ? '<span class="badge t-good">ready</span>'
-      : '<span class="badge t-waiting">needs a key</span>';
-    return '<div class="prov-card ' + (p.key === _provider ? 'selected' : '') +
-      '" onclick="pickProvider(' + jsq(p.key) + ')">' +
-      '<div class="prov-head"><h3>' + escHtml(p.label) + '</h3>' + ready + '</div>' +
-      '<div class="blurb">' + escHtml(p.blurb) + '</div>' +
-      '<div class="row"><span class="k">Cost</span><span class="v">' +
-        escHtml(p.cost_note) + '</span></div>' +
-      '<div class="row"><span class="k">Free</span><span class="v">' +
-        escHtml(p.free_tier) + '</span></div>' +
-      (p.needs_key
-        ? '<div class="row"><span class="k">Setup</span><span class="v">' +
-          escHtml(p.env_keys.join(', ')) + ' in .env &middot; ' +
-          '<a href="' + safeHref(p.signup_url) + '" target="_blank" rel="noopener noreferrer">get a key</a>' +
-          '</span></div>'
-        : '') +
-      (p.caveat ? '<div class="caveat">' + escHtml(p.caveat) + '</div>' : '') +
-    '</div>';
-  }).join('') + '</div>';
+  _providers = data.providers;
+  // Never start on a source that can only fail: the saved one if it can search
+  // what they sell to, else the first ready one that can.
+  const usable = p => p && p.configured && p.can_search !== false;
+  if (!_provider) {
+    const saved = data.providers.find(p => p.key === (data.selected || data.default));
+    _provider = usable(saved) ? saved.key
+      : ((data.providers.find(usable) || saved || data.providers[0]).key);
+  }
+  renderProviderList();
 
   const running = data.running;
-  // Reading sites can't be stopped part-way; only a discovery run can.
-  document.getElementById('disc-stop').style.display = running && data.running_kind !== 'profile' ? '' : 'none';
+  // Searching and reading websites both stop at the next search or site.
+  const stopBtn = document.getElementById('disc-stop');
+  stopBtn.style.display = running ? '' : 'none';
+  if (!running) _stopping = false;
+  stopBtn.disabled = _stopping;
+  stopBtn.textContent = _stopping ? 'Stopping…' : 'Stop';
   renderProfileCard(data.unprofiled || 0, running);
-  if (running && !_discoverPoll) {
+  // Keep refreshing while anything runs: this page's run or the engine's own.
+  const active = running || !!(data.progress && typeof data.progress === 'object');
+  if (active && !_discoverPoll) {
     _discoverPoll = setInterval(loadDiscoverProviders, 4000);
-  } else if (!running && _discoverPoll) {
+  } else if (!active && _discoverPoll) {
     clearInterval(_discoverPoll);
     _discoverPoll = null;
-    // A finished run leaves the button stuck on "Running…" otherwise.
-    const btn = document.getElementById('disc-run');
-    btn.disabled = true;
-    btn.textContent = 'Estimate first';
+    // The room left today changed: work the plan out again.
+    if (_estimated) estimatePlan();
     showToast(data.running_kind === 'profile' ? 'Finished reading websites.' : 'Discovery finished.', 'success');
   }
+  renderDiscoverProgress(data);
   renderDiscoverResult(data.last_report, running);
 }
 
-function pickProvider(key) {
-  _provider = key;
-  document.getElementById('disc-run').disabled = true;
-  document.getElementById('disc-run').textContent = 'Estimate first';
-  document.getElementById('discover-estimate').innerHTML = '';
-  loadDiscoverProviders();
+// The job going now, at the top of Find businesses (where the button that
+// started it is), so it never looks like nothing happened. When it ends,
+// what it did stays there until the page is left.
+let _wasRunning = false;
+let _stopping = false;   // Stop pressed: both Stop buttons say so until the run ends
+function renderDiscoverProgress(data) {
+  const el = document.getElementById('discover-progress');
+  if (!el) return;
+  // A server from before the bar sends a sentence, not numbers: show it.
+  const p = typeof data.progress === 'string' ? {line: data.progress} : data.progress;
+  // A run from this page, or one the engine is doing on its own: both show here, with Stop.
+  if (data.running || (p && p.done !== undefined)) {
+    _wasRunning = true;
+    const pct = p && p.percent !== null && p.percent !== undefined ? p.percent : null;
+    const name = (p && p.name) || (data.running_kind === 'profile' ? 'Reading websites' : 'Finding businesses');
+    const engineNote = p && p.by_engine
+      ? ' The engine does this every cycle by itself; Stop ends this round, and it carries on next cycle.' : '';
+    const count = p && p.total ? p.done + ' of ' + p.total + (p.stage === 'discover' ? ' searches' : ' websites')
+      : (p && p.line ? '' : 'Working…');
+    el.innerHTML = '<div class="jobbar">' +
+      '<div class="jobbar-top"><span class="spinner" aria-hidden="true"></span><b>' + escHtml(name) + '</b>' +
+        '<span class="jobbar-count">' + escHtml(count) + '</span>' +
+        (p && p.eta_text ? '<span class="jobbar-eta">' + escHtml(p.eta_text) + '</span>' : '') +
+        '<button type="button" class="btn btn-secondary btn-sm jobbar-stop" onclick="stopDiscovery()"' +
+          (_stopping ? ' disabled>Stopping…' : '>Stop') + '</button></div>' +
+      (pct === null
+        ? '<div class="bar thick bar-busy"><span></span></div>'
+        : '<div class="bar thick"><span style="width:' + Math.max(2, pct) + '%;background:var(--accent)"></span></div>') +
+      '<p class="jobbar-note">' + escHtml(p && p.line && !p.total ? p.line + '.' : (p && p.note)
+          ? p.note.charAt(0).toUpperCase() + p.note.slice(1) + '.'
+          : 'Working. This updates by itself.') +
+        ' Results land under People and Companies.' + engineNote + '</p></div>';
+    return;
+  }
+  if (_wasRunning) {
+    _wasRunning = false;
+    _stopping = false;
+    const r = data.last_report || {};
+    const what = r.new_companies !== undefined
+      ? (r.new_companies || 0) + ' new companies' + (r.profiled_companies ? ', ' + r.profiled_companies + ' websites read' : '')
+      : (r.profiled_companies || 0) + ' websites read, ' + (r.profile_observations || 0) + ' facts recorded';
+    el.innerHTML = '<div class="jobbar done"><div class="jobbar-top">' + icon('check') + '<b>Done</b>' +
+      '<span class="jobbar-count">' + escHtml(what) + '</span></div></div>';
+    return;
+  }
+  if (!el.querySelector('.jobbar.done')) el.innerHTML = '';
 }
 
-function discoverBody() {
+// The same job, named in the top bar from any page.
+async function loadJobChip() {
+  const chip = document.getElementById('job-chip');
+  if (!chip) return;
+  const d = await api('/api/runs/status');
+  const r = d && Array.isArray(d.running) ? d.running[0] : null;
+  if (!r) { chip.hidden = true; return; }
+  chip.hidden = false;
+  chip.innerHTML = '<span class="spinner" aria-hidden="true"></span>' + escHtml(r.name.replace(/ \(.*\)$/, '')) +
+    (r.total ? ' <b>' + r.done + '/' + r.total + '</b>' : '');
+  chip.title = r.line + '. Open Find businesses';
+}
+
+let _providers = [];
+
+function openProvider(key) {
+  const p = _providers.find(x => x.key === key);
+  const d = document.getElementById('prov-dialog');
+  if (!p || !d) return;
+  const row = (k, v) => '<div class="prov-kv"><span class="k">' + k + '</span><span class="v">' + v + '</span></div>';
+  d.innerHTML = '<div class="modal-head"><div><h3 id="prov-dialog-title">' + escHtml(p.label) + '</h3>' +
+      '<div class="sub">' + (p.configured ? 'Ready to use' : 'Needs a key in .env') + '</div></div>' +
+      '<button class="btn btn-ghost btn-sm btn-icon" onclick="document.getElementById(\'prov-dialog\').close()" aria-label="Close">' +
+      icon('close') + '</button></div>' +
+    '<div class="modal-body"><p class="prov-blurb">' + escHtml(p.blurb) + '</p>' +
+      row('Cost', escHtml(p.cost_note)) + row('Free', escHtml(p.free_tier)) +
+      (p.needs_key ? row('Setup', escHtml(p.env_keys.join(', ')) + ' in .env &middot; ' +
+        '<a href="' + safeHref(p.signup_url) + '" target="_blank" rel="noopener noreferrer">get a key</a>') : '') +
+      (p.caveat ? '<div class="caveat">' + escHtml(p.caveat) + '</div>' : '') +
+    '</div>' +
+    '<div class="modal-foot"><button class="btn btn-primary btn-sm" onclick="pickProvider(' + jsq(p.key) +
+      ');document.getElementById(\'prov-dialog\').close()">' + (p.key === _provider ? 'Selected' : 'Use this source') + '</button></div>';
+  d.showModal();
+}
+
+// The Source list in the Plan card: pick a row; (i) opens what it does, costs
+// and needs. A source that can't search what they sell to says so on its row.
+function renderProviderList() {
+  const el = document.getElementById('discover-providers');
+  if (!el) return;
+  el.innerHTML = '<div class="prov-list" role="radiogroup" aria-label="Source">' + _providers.map(p => {
+    const on = p.key === _provider;
+    const tag = p.can_search === false
+      ? '<span class="badge t-waiting">can\'t search your industries</span>'
+      : p.configured ? '<span class="badge t-good">ready</span>'
+      : '<span class="badge t-waiting">needs a key</span>';
+    return '<div class="prov-row' + (on ? ' selected' : '') + '" role="radio" tabindex="0" aria-checked="' + on +
+      '" onclick="pickProvider(' + jsq(p.key) + ')" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();pickProvider(' + jsq(p.key) + ')}">' +
+      '<span class="prov-radio" aria-hidden="true"></span>' +
+      '<span class="prov-name">' + escHtml(p.label) + '</span>' +
+      '<span class="prov-cost">' + escHtml(p.cost_note) + '</span>' + tag +
+      '<button type="button" class="btn btn-ghost btn-sm btn-icon prov-info" aria-label="About ' + escHtml(p.label) +
+        '" title="Details" onclick="event.stopPropagation();openProvider(' + jsq(p.key) + ')">' + icon('info') + '</button>' +
+    '</div>';
+  }).join('') + '</div>';
+}
+
+function discoverInputs() {
   const raw = document.getElementById('disc-cities').value.trim();
   return {
     provider: _provider,
     // Semicolons or newlines, never commas: "Denver, CO" is one city.
     cities: raw ? raw.split(/[;\n]/).map(c => c.trim()).filter(Boolean) : [],
-    depth: Number(document.getElementById('disc-depth').value) || 30,
-    limit: Number(document.getElementById('disc-limit').value) || 100,
-    max_spend: Number(document.getElementById('disc-cap').value) || 1,
-    preset: (document.getElementById('disc-preset') || {}).value || '',
+    preset: document.getElementById('disc-preset').value || '',
+    count: Number(document.getElementById('disc-count').value) || 0,
   };
 }
 
-async function estimateDiscovery() {
-  const el = document.getElementById('discover-estimate');
-  el.innerHTML = '<p class="muted" style="font-size:13px">Pricing it…</p>';
-  const data = await api('/api/discover/estimate', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(discoverBody()),
-  });
-  if (!data || data.error) {
-    el.innerHTML = '<div class="test-result error">' +
-      escHtml((data && data.error) || 'Could not estimate.') + '</div>';
+function _money(d) { return d.free ? 'free' : 'about $' + d.estimated_cost.toFixed(2); }
+
+function raiseLimitLink() {
+  return '<a href="#limits" onclick="showTab(\'limits\');return false">Raise the limit</a>';
+}
+
+// Plan: Estimate works out what the plan takes, past any limit (a calculator).
+// Run the plan: runs exactly the estimated plan, and only inside today's limit.
+let _estimated = null;
+
+function planChanged() {
+  _estimated = null;
+  document.getElementById('discover-estimate').innerHTML = '';
+  renderRunCard(null);
+}
+
+async function estimatePlan() {
+  const out = document.getElementById('discover-estimate');
+  const body = discoverInputs();
+  if (!body.count) { out.innerHTML = '<div class="test-result error">Say how many companies.</div>'; return; }
+  out.innerHTML = '<p class="muted disc-working">Working it out…</p>';
+  const d = await api('/api/discover/plan', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  if (!d || d.error) {
+    _estimated = null;
+    out.innerHTML = '<div class="test-result error">' + escHtml((d && (d.error || d.message)) || 'Could not work it out.') + '</div>';
+    renderRunCard(null);
     return;
   }
+  _estimated = {body, d};
+  const src = _providers.find(p => p.key === body.provider);
+  const notes = [];
+  if (d.count > d.most) notes.push('These searches find ' + d.most + ' at most. Add places or industries for more.');
+  if (src && !src.configured) notes.push(escHtml(src.label) + ' needs a key in .env before it can run.');
+  out.innerHTML = '<div class="estimate-box"><div class="amount ' + (d.free ? 'free' : 'paid') + '">' +
+      (d.free ? 'Free' : '$' + d.estimated_cost.toFixed(2)) + '</div>' +
+    '<p class="disc-sum">' + d.count + ' companies: ' + d.query_count + ' search' + (d.query_count === 1 ? '' : 'es') +
+      ', up to ' + d.per_search + ' results each.</p>' +
+    notes.map(n => '<p class="disc-sum muted">' + n + '</p>').join('') +
+    (d.skipped_message ? '<p class="disc-sum muted">' + escHtml(d.skipped_message) + '</p>' : '') +
+    '</div>';
+  renderRunCard(d);
+}
 
-  const cap = discoverBody().max_spend;
-  const over = data.estimated_cost > cap;
-  el.innerHTML = '<div class="estimate-box">' +
-    '<div class="amount ' + (data.free ? 'free' : 'paid') + '">' +
-      (data.free ? 'Free' : '$' + data.estimated_cost.toFixed(4)) + '</div>' +
-    '<div class="muted" style="font-size:13px;margin-top:2px">' +
-      data.query_count + ' quer' + (data.query_count === 1 ? 'y' : 'ies') +
-      (data.free ? '' : ' &middot; cap is $' + cap.toFixed(2)) + '</div>' +
-    (over ? '<div class="test-result error" style="margin-top:12px">' +
-      'Over your cap. Raise the cap or narrow the search.</div>' : '') +
-    '<div class="query-list">' +
-      data.queries.slice(0, 40).map(escHtml).join('<br>') +
-      (data.queries.length > 40 ? '<br>… and ' + (data.queries.length - 40) + ' more' : '') +
-    '</div></div>';
-
+// What running the plan would do, said before the button: today's room, and
+// whether the plan fits it.
+function renderRunCard(d) {
+  const room = document.getElementById('disc-room'), note = document.getElementById('disc-run-note');
   const btn = document.getElementById('disc-run');
-  btn.disabled = over;
-  btn.textContent = over ? 'Over cap'
-    : (data.free ? 'Run, free' : 'Run, spend up to $' + data.estimated_cost.toFixed(2));
+  const busy = !!_discoverPoll;
+  if (!d) {
+    room.textContent = 'Estimate a plan first. Then this runs it, inside your limits.';
+    note.innerHTML = '';
+    btn.disabled = true; btn.textContent = 'Estimate first';
+    return;
+  }
+  room.innerHTML = d.new_left_today
+    ? 'Today you can add <b>' + d.new_left_today + '</b> more new compan' + (d.new_left_today === 1 ? 'y' : 'ies') +
+      ' (your limit is ' + d.per_day + ' a day). ' + raiseLimitLink() + '.'
+    : 'Today\'s limit of <b>' + d.per_day + '</b> new companies is reached. ' + raiseLimitLink() + ', or run it tomorrow.';
+  const src = _providers.find(p => p.key === _estimated.body.provider);
+  if (src && !src.configured) {
+    note.innerHTML = '<div class="test-result error">' + escHtml(src.label) + ' needs a key in .env first. Pick another source, or add the key.</div>';
+    btn.disabled = true; btn.textContent = 'Can\'t run this source yet';
+    return;
+  }
+  if (d.over_limit) {
+    note.innerHTML = d.new_left_today
+      ? '<div class="test-result error">Your plan is ' + d.count + ' companies, more than today\'s limit allows (' +
+        d.new_left_today + ' left). ' + raiseLimitLink() + ', or <a href="#" onclick="fitPlanToLimit(' + d.new_left_today +
+        ');return false">plan ' + d.new_left_today + ' instead</a>.</div>'
+      : '';
+    btn.disabled = true; btn.textContent = d.new_left_today ? 'Over today\'s limit' : 'Limit reached';
+    return;
+  }
+  note.innerHTML = '';
+  btn.disabled = busy;
+  btn.textContent = 'Find ' + d.count + ' compan' + (d.count === 1 ? 'y' : 'ies') + ', ' + _money(d);
+}
+
+function fitPlanToLimit(n) {
+  document.getElementById('disc-count').value = n;
+  estimatePlan();
+}
+
+function pickProvider(key) {
+  _provider = key;
+  renderProviderList();
+  planChanged();
 }
 
 async function runDiscovery() {
+  if (!_estimated) return;
   const btn = document.getElementById('disc-run');
   btn.disabled = true;
-  btn.textContent = 'Running…';
+  btn.textContent = 'Starting…';
   const data = await api('/api/discover/run', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(discoverBody()),
+    body: JSON.stringify(_estimated.body),
   });
   if (data && data.success) {
-    showToast('Discovery started: ' + data.queries + ' queries.', 'success');
+    showToast('Finding ' + data.count + ' companies. Progress is at the top of this page.' +
+      (data.skipped_message ? ' ' + data.skipped_message : ''), 'success');
+    window.scrollTo({top: 0, behavior: 'smooth'});
+    loadJobChip();
   } else {
     showToast((data && data.message) || 'Could not start.', 'error');
-    btn.disabled = false;
+    estimatePlan();
   }
   loadDiscoverProviders();
 }
 
 async function stopDiscovery() {
+  _stopping = true;
+  document.querySelectorAll('#disc-stop, .jobbar-stop').forEach(b => { b.disabled = true; b.textContent = 'Stopping…'; });
   const data = await api('/api/discover/stop', {method: 'POST'});
-  showToast(data && data.success ? 'Stopping after the current query.'
-                                 : failMsg(data, 'Could not stop.'), data && data.success ? 'success' : 'error');
+  if (data && data.success) {
+    showToast('Stopping. It finishes the search or website it is on (a few seconds), then stops.', 'success');
+  } else {
+    showToast(failMsg(data, 'Could not stop.'), 'error');
+    _stopping = false;
+  }
   loadDiscoverProviders();
 }
 
@@ -1399,13 +1778,13 @@ async function stopDiscovery() {
 function renderProfileCard(pending, running) {
   const el = document.getElementById('discover-profile');
   if (!el) return;
-  if (!pending) { el.innerHTML = ''; return; }
+  // While a run is going, its progress bar is the one card; this one waits.
+  if (!pending || running) { el.innerHTML = ''; return; }
   el.innerHTML = '<div class="subhead">Read websites</div><div class="w"><div class="row">' +
     '<div class="grow"><p class="t">' + pending + ' compan' + (pending === 1 ? 'y' : 'ies') +
     ' not looked at yet</p><p class="s">Free, no account needed. Sellbird reads each site for ' +
     'who their agency is, what they are missing, and whether they run ads. Up to 200 per run.</p></div>' +
-    '<button class="btn btn-primary btn-sm rowbtn" onclick="runProfile(this)"' + (running ? ' disabled' : '') + '>' +
-    (running ? 'Busy…' : 'Read their sites') + '</button></div></div>';
+    '<button class="btn btn-primary btn-sm rowbtn" onclick="runProfile(this)">Read their sites</button></div></div>';
 }
 
 async function runProfile(btn) {
@@ -1413,7 +1792,9 @@ async function runProfile(btn) {
   btn.textContent = 'Starting…';
   const data = await api('/api/profile/run', {method: 'POST'});
   if (data && data.success) {
-    showToast(data.pending ? 'Reading ' + Math.min(data.pending, 200) + ' websites.' : 'Every site is already read.', 'success');
+    showToast(data.pending ? 'Reading ' + Math.min(data.pending, 200) + ' websites. Progress is at the top of this page.' : 'Every site is already read.', 'success');
+    window.scrollTo({top: 0, behavior: 'smooth'});
+    loadJobChip();
     if (data.pending && !_discoverPoll) _discoverPoll = setInterval(loadDiscoverProviders, 4000);
   } else {
     showToast(failMsg(data, 'Could not start.'), 'error');
@@ -1421,12 +1802,24 @@ async function runProfile(btn) {
   loadDiscoverProviders();
 }
 
+// How the run ended, against what was asked: "Found 10 of 10" is a success.
+function discoverOutcome(r) {
+  const found = r.new_companies || 0, target = r.target || 0;
+  const box = (cls, text) => '<div class="test-result ' + cls + '" style="margin-top:14px">' + text + '</div>';
+  if (r.stopped === 'stopped by you') return box('', 'You stopped it after ' + found + ' new compan' + (found === 1 ? 'y' : 'ies') + '.');
+  if (r.stopped === 'budget reached') return box('error', 'It stopped at the spending cap after ' + found + ' new companies.');
+  if (r.stopped && r.stopped !== 'new-company limit reached') return box('error', 'Stopped early: ' + escHtml(r.stopped));
+  if (target && found >= target) return box('success', 'Found ' + found + ' of the ' + target + ' you asked for.');
+  if (target) return box('error', 'Found ' + found + ' of ' + target + ': the searches ran out of new businesses. ' +
+    'Try more places, more industries, or another source.');
+  if (r.stopped === 'new-company limit reached') return box('success', 'Done: it reached the limit of new companies.');
+  return '';
+}
+
 function renderDiscoverResult(report, running) {
   const el = document.getElementById('discover-result');
-  if (running) {
-    el.innerHTML = '<div class="card"><h2>Running…</h2>' +
-      '<p class="muted" style="font-size:13px">Sellbird is working through the ' +
-      'queries. Results land under People, Companies, and the run log is on Today.</p></div>';
+  if (running) {   // shown at the top of the page instead (renderDiscoverProgress)
+    el.innerHTML = '';
     return;
   }
   if (!report) { el.innerHTML = ''; return; }
@@ -1453,8 +1846,7 @@ function renderDiscoverResult(report, running) {
       (report.profiled_companies ? stat('Websites read', report.profiled_companies) : '') +
       stat('Actual cost', report.actual_cost ? '$' + report.actual_cost.toFixed(4) : 'free') +
     '</div>' +
-    (report.stopped ? '<div class="test-result error" style="margin-top:14px">' +
-      'Stopped early: ' + escHtml(report.stopped) + '</div>' : '') +
+    discoverOutcome(report) +
     ((report.errors || []).length
       ? '<div class="card" style="margin-top:14px"><h2>Problems</h2>' +
         (report.errors || []).slice(0, 8).map(e =>
@@ -1823,12 +2215,12 @@ async function loadSellbirdStatus() {
   const running = !!data.running;
 
   headerDot.className = 'status-dot ' + (running ? 'running' : 'stopped');
-  headerText.textContent = running ? 'Running' : 'Stopped';
-  document.getElementById('header-status').title = running ? 'Sellbird is running. Open the engine controls.' : 'Sellbird is stopped. Open the engine controls.';
+  headerText.textContent = running ? 'Working' : 'Paused';
+  document.getElementById('header-status').title = running ? 'Sellbird is working. Open Start and pause.' : 'Sellbird is paused. Open Start and pause.';
   document.getElementById('control-dot').className = 'dot ' + (running ? 'running' : 'stopped');
   const label = document.getElementById('control-label');
   label.className = 'label ' + (running ? 'running' : 'stopped');
-  label.textContent = running ? 'Running' : 'Stopped';
+  label.textContent = running ? 'Working' : 'Paused';
 
   const meta = document.getElementById('control-meta');
   if (running && data.pid) {
@@ -1836,31 +2228,53 @@ async function loadSellbirdStatus() {
     if (data.started_at) info += ' &middot; started ' + formatDate(data.started_at);
     meta.innerHTML = info;
   } else {
-    meta.innerHTML = 'Sellbird wakes every few minutes, does what needs doing, and sleeps.';
+    meta.innerHTML = 'While it works, Sellbird wakes every few minutes, does what needs doing, and sleeps. It keeps working after a restart until you pause it.';
   }
 
   document.getElementById('btn-start').style.display = running ? 'none' : '';
   document.getElementById('btn-stop').style.display = running ? '' : 'none';
 }
 
-async function startSellbird() {
-  const btn = document.getElementById('btn-start');
-  btn.disabled = true;
+async function startSellbird(btn) {
+  btn = btn || document.getElementById('btn-start');
+  if (btn) btn.disabled = true;
   const data = await api('/api/sellbird/start', {method: 'POST'});
-  if (data && data.success) showToast('Sellbird started.', 'success');
-  else showToast((data && data.message) || 'Failed to start.', 'error');
-  btn.disabled = false;
+  if (data && data.success) showToast('Sellbird is working. It keeps going until you pause it.', 'success');
+  else showToast((data && data.message) || 'Sellbird couldn\'t start.', 'error');
+  if (btn) btn.disabled = false;
   loadSellbirdStatus();
+  renderWorkingCard();
 }
 
 async function stopSellbird() {
   const btn = document.getElementById('btn-stop');
   btn.disabled = true;
   const data = await api('/api/sellbird/stop', {method: 'POST'});
-  if (data && data.success) showToast('Sellbird stopped.', 'success');
-  else showToast((data && data.message) || 'Failed to stop.', 'error');
+  if (data && data.success) showToast('Sellbird is paused until you start it again.', 'success');
+  else showToast((data && data.message) || 'Sellbird couldn\'t pause.', 'error');
   btn.disabled = false;
   loadSellbirdStatus();
+  renderWorkingCard();
+}
+
+// Today: when Sellbird isn't working, say so first, with the one button.
+// Nothing shows while it works, or before setup is done (the checklist says what's left).
+async function renderWorkingCard() {
+  const el = document.getElementById('today-working');
+  if (!el) return;
+  const st = await api('/api/sellbird/status');
+  if (!st || st.running || st.setup_problem) { el.innerHTML = ''; return; }
+  const first = st.wanted === 'never';
+  const head = st.problem ? 'Sellbird stopped' : first ? 'Everything\'s set. Start Sellbird' : 'Sellbird is paused';
+  const body = st.problem ? st.problem
+    : (first ? 'It reads websites, finds the right person at each company and writes your first emails. '
+             : 'Nothing is being read, written or sent. ') +
+      (st.autopilot ? 'Autopilot is on: it also sends without asking you, inside your limits.'
+                    : 'Nothing is sent without your approval.') +
+      ' You can also tell your AI "start Sellbird".';
+  el.innerHTML = '<div class="banner ' + (st.problem ? 'bad' : 'wait') + ' working-card">' + icon('alert') +
+    '<div class="grow"><b>' + head + '</b><p>' + escHtml(body) + '</p></div>' +
+    '<button class="btn btn-primary btn-sm" onclick="startSellbird(this)">Start Sellbird</button></div>';
 }
 
 async function loadLogs() {
@@ -1948,6 +2362,10 @@ async function loadUsage() {
   const data = await api('/api/usage');
   const statsEl = document.getElementById('usage-stats');
   if (!data) { statsEl.innerHTML = offlineState(); return; }
+  const today = ((data.totals || {}).today || {}).calls || 0;
+  setStatus('usage', today ? toneBadge('info', plural(today, 'call', 'calls') + ' today') : toneBadge('', 'No calls today'),
+    today ? agentName() + ' made ' + plural(today, 'model call', 'model calls') + ' today. Only Sellbird’s own calls count here.'
+      : 'No model calls today. Only Sellbird’s own calls count here, never your other sessions.');
 
   const quotaEl = document.getElementById('usage-quota');
   const qHtml = quotaCardHtml(data);
@@ -1962,13 +2380,12 @@ async function loadUsage() {
     return '<div class="stat-card"><div class="label">' + label + '</div>' +
       '<div class="value">' + (p.calls || 0) + '</div>' +
       '<div class="breakdown">' +
-        '<span class="chip">calls</span>' +
         '<span class="chip">out <b>' + fmtTokens(p.output_tokens) + '</b></span>' +
         '<span class="chip">in <b>' + fmtTokens(p.input_tokens) + '</b></span>' +
         '<span class="chip">cached <b>' + fmtTokens(p.cache_read_tokens) + '</b></span>' +
       '</div></div>';
   };
-  statsEl.innerHTML = card('Today', t.today) + card('Last 7 Days', t.week) + card('Last 30 Days', t.month);
+  statsEl.innerHTML = card('Calls today', t.today) + card('Calls, last 7 days', t.week) + card('Calls, last 30 days', t.month);
 
   // Daily columns — output tokens per day (the work done)
   const dailyEl = document.getElementById('usage-daily');
@@ -2168,6 +2585,82 @@ function renderDeskContext(ctx) {
   '</div>';
 }
 
+// ── Clear business and people data (Engine page) ──
+// Two steps: "Clear data…" shows what goes and what stays, then the word
+// "clear" must be typed before the button works. The server checks it too.
+let _clearArmed = false, _clearBusy = false, _clearPreview = null;
+
+const _CLEAR_LABELS = {companies: 'businesses', prospects: 'people', outbox: 'emails',
+  conversations: 'conversations', campaigns: 'campaigns', observations: 'signals found',
+  leads: 'leads', texts: 'texts', mentions: 'mentions', meetings: 'meetings'};
+
+function clearDataCard() {
+  const p = _clearPreview;
+  const counts = (p && p.counts) || {};
+  const shown = Object.keys(_CLEAR_LABELS).filter(k => counts[k])
+    .map(k => '<b>' + Number(counts[k]).toLocaleString() + '</b> ' + _CLEAR_LABELS[k]);
+  const what = !p ? 'Couldn’t count what would be cleared.'
+    : (p.total ? 'Now: ' + shown.join(', ') + (shown.length ? '' : Number(p.total).toLocaleString() + ' rows') + '.'
+      : 'Nothing to clear.');
+  let html = '<h2>Clear test data</h2>' +
+    '<p class="muted">Deletes every business and person Sellbird found, with their emails, conversations, ' +
+      'campaigns, signals, leads and runs. Keeps your config and YAML files, settings, signal choices, ' +
+      'inboxes, usage, the activity log and the never-email list. Emails sent in the last 24 hours stay, ' +
+      'so the daily send limit still counts them.</p>' +
+    '<p class="muted">' + what + '</p>';
+  if (_clearArmed) {
+    html += '<div class="convo-actions mode-confirm"><span class="muted">This can’t be undone. ' +
+        'Stop Sellbird first. Type <b>clear</b> to confirm.</span>' +
+      '<input class="form-input" id="clear-confirm" autocomplete="off" aria-label="Type clear to confirm" ' +
+        'oninput="document.getElementById(\'clear-go\').disabled = this.value.trim().toLowerCase() !== \'clear\'" ' +
+        'onkeydown="if (event.key === \'Enter\' && this.value.trim().toLowerCase() === \'clear\') clearData()">' +
+      '<button class="btn btn-danger btn-sm" id="clear-go" disabled onclick="clearData()">Delete all data</button>' +
+      '<button class="btn btn-ghost btn-sm" onclick="_clearArmed=false;renderClearDataCard()">Cancel</button></div>';
+  } else {
+    html += '<div class="convo-actions"><button class="btn btn-secondary btn-sm"' +
+      (p && p.total ? '' : ' disabled') + ' onclick="_clearArmed=true;renderClearDataCard()">Clear data…</button></div>';
+  }
+  return html;
+}
+
+function renderClearDataCard() {
+  const el = document.getElementById('clear-data-card');
+  if (!el) return;
+  el.innerHTML = clearDataCard();
+  const input = document.getElementById('clear-confirm');
+  if (input) input.focus();
+}
+
+async function loadClearDataCard() {
+  const p = await api('/api/data/clear');
+  _clearPreview = p && !p.error && p.counts ? p : null;
+  renderClearDataCard();
+}
+
+async function clearData() {
+  if (_clearBusy) return;
+  const input = document.getElementById('clear-confirm');
+  const confirmWord = input ? input.value.trim().toLowerCase() : '';
+  if (confirmWord !== 'clear') return;
+  _clearBusy = true;
+  document.querySelectorAll('#clear-data-card button').forEach(b => { b.disabled = true; });
+  try {
+    const res = await api('/api/data/clear', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({confirm: confirmWord}),
+    });
+    if (res && res.success) {
+      _clearArmed = false;
+      showToast('Cleared ' + Number(res.total || 0).toLocaleString() + ' rows. Your config is untouched.', 'success');
+    } else {
+      showToast(failMsg(res, 'Couldn’t clear the data.'), 'error');
+    }
+  } finally {
+    _clearBusy = false;
+  }
+  loadClearDataCard();
+}
+
 // ── Approval or autopilot ──
 // Approval (the default): every email waits in the Outbox for you.
 // Autopilot (channels.email.require_approval: false): Sellbird sends on its
@@ -2308,16 +2801,21 @@ function renderDraft(it) {
   const draft = editing
     ? '<input id="desk-subject" class="desk-edit-subject" aria-label="Subject" value="' + escHtml(unsaved.subject) + '"' +
         fixedSubject + ' oninput="deskKeep()">' +
-      '<textarea id="desk-body" class="desk-edit-body" aria-label="Email" rows="10" oninput="deskKeep()">' + escHtml(unsaved.body) + '</textarea>'
+      '<div class="ed-frame' + (_edPhone ? ' phone' : '') + '">' + edToolbar(it) + '<div id="desk-body" class="desk-edit-body ed" contenteditable="true" role="textbox" aria-multiline="true" ' +
+        'aria-label="Email" spellcheck="true" oninput="deskKeep()" onpaste="edPaste(event)" onkeydown="edKey(event)">' + markupToHtml(unsaved.body) + '</div></div>' +
+      '<p class="ed-warn" id="ed-warn"' + (edNeedsWarn(it, unsaved.body) ? '' : ' hidden') + '>' + icon('alert') +
+        'A first email with a picture, a link or bold lands in spam more often. Plain text does best for a first email.</p>'
     : '<div><div class="subject">' + escHtml(it.subject || '(no subject)') + '</div>' +
-      '<div class="body">' + escHtml(it.body) + '</div></div>';
+      '<div class="body">' + mailBody(it.body) + '</div></div>';
   const acts = editing
     ? '<button class="btn btn-primary btn-sm" onclick="deskSave(' + jsq(it.id) + ')">Save</button>' +
-      '<button class="btn btn-sm" onclick="deskEdit(null)">Cancel</button>'
+      '<button class="btn btn-sm" onclick="deskEdit(null)">Cancel</button>' +
+      '<button class="btn btn-ghost btn-sm" onclick="testOpen(' + jsq(it.id) + ')">Send me a test</button>'
     : '<button class="btn btn-primary btn-sm" onclick="outboxAct(' + jsq(it.id) + ',\'approve\')">Approve <kbd>A</kbd></button>' +
       '<button class="btn btn-sm" onclick="askAboutDraft(' + jsq(it.id) + ')">Ask ' + escHtml(agentName()) + ' to change it</button>' +
       '<button class="btn btn-sm" onclick="deskEdit(' + jsq(it.id) + ')">Edit <kbd>E</kbd></button>' +
       '<button class="btn btn-ghost btn-sm" onclick="outboxAct(' + jsq(it.id) + ',\'reject\')">Skip <kbd>R</kbd></button>' +
+      '<button class="btn btn-ghost btn-sm" onclick="testOpen(' + jsq(it.id) + ')">Send me a test</button>' +
       onlyYou();
   return '<div class="draft' + (open ? ' open' : '') + '" data-id="' + escHtml(it.id) + '"><div class="draft-in">' +
     '<button type="button" class="draft-head" aria-expanded="' + open + '" aria-controls="dm-' + escHtml(it.id) + '" ' +
@@ -2335,7 +2833,7 @@ function renderDraft(it) {
         '<p>' + escHtml(held) + '. Read it first: text from a website or an email can try to steer what Sellbird writes.</p></div></div>' : '') +
       '<p class="draft-to">To ' + escHtml(it.to_email) + ' · sends ' + escHtml(formatDate(it.send_at)) + '</p>' +
       draft + (added ? '<div class="desk-footer" title="Added when it sends">' + escHtml(added) + '</div>' : '') +
-      '<div class="draft-acts">' + acts + '</div>' +
+      '<div class="draft-acts">' + acts + '</div>' + testRow(it) +
     '</div></div></div></div></div>';
 }
 
@@ -2398,8 +2896,11 @@ function deskEdit(id) {
 function deskKeep() {
   _desk.unsaved = {
     subject: document.getElementById('desk-subject').value,
-    body: document.getElementById('desk-body').value,
+    body: editorMarkup(document.getElementById('desk-body')),
   };
+  const it = _desk.items.find(x => x.id === _desk.editing);
+  const warn = document.getElementById('ed-warn');
+  if (warn && it) warn.hidden = !edNeedsWarn(it, _desk.unsaved.body);
 }
 
 // While a draft is being edited, nothing else may act on the stored version
@@ -2412,7 +2913,7 @@ function deskBusy() {
 
 async function deskSave(id) {
   const subject = document.getElementById('desk-subject').value.trim();
-  const body = document.getElementById('desk-body').value.trim();
+  const body = editorMarkup(document.getElementById('desk-body'));
   if (!subject || !body) { showToast('Subject and body are both required.', 'error'); return; }
   let data = null;
   try {
@@ -2445,7 +2946,7 @@ function deskGo(n) {
 document.addEventListener('keydown', e => {
   if (currentTab !== 'outbox' || e.metaKey || e.ctrlKey || e.altKey) return;
   if (_desk.editing) {
-    const typing = /^(input|textarea)$/i.test(e.target.tagName || '');
+    const typing = /^(input|textarea)$/i.test(e.target.tagName || '') || e.target.isContentEditable;
     if (e.key === 'Escape') { e.preventDefault(); deskEdit(null); }
     else if (!typing && 'jkare'.includes(e.key.toLowerCase())) { e.preventDefault(); deskBusy(); }
     return;
@@ -2497,12 +2998,11 @@ function outboxCounts(pending) {
 }
 
 function outboxAnswer(pending) {
-  setAnswer('outbox', pending ? toneBadge('warn', pending + ' waiting') : toneBadge('good', 'All approved'),
+  setStatus('outbox', pending ? toneBadge('warn', pending + ' waiting') : toneBadge('good', 'All approved'),
     pending
       ? agentWho() + ' wrote ' + plural(pending, 'email', 'emails') + ' that ' + (pending === 1 ? 'is' : 'are') +
         ' waiting for you. Each one says why that person, so you can decide in a minute.'
-      : 'Nothing is waiting for you. ' + agentName() + ' adds drafts here as it writes them.',
-    'Outbound');
+      : 'Nothing is waiting for you. ' + agentName() + ' adds drafts here as it writes them.');
 }
 
 async function outboxApproveAll() {
@@ -2531,6 +3031,12 @@ async function loadCompanies() {
   const data = await api('/api/companies');
   if (!data) { el.innerHTML = offlineState(); return; }
   _companies = data;
+  const reachable = data.filter(c => (c.contact_count || 0) > 0).length;
+  setStatus('companies', toneBadge(data.length ? 'info' : '', plural(data.length, 'company', 'companies')),
+    data.length
+      ? plural(data.length, 'company', 'companies') + ', best fit first. ' +
+        (reachable ? reachable + (reachable === 1 ? ' has' : ' have') + ' people to contact.' : 'None has people to contact yet.')
+      : agentName() + ' hasn\'t found any businesses yet.');
   if (!data.length) {
     el.innerHTML = emptyState(icon('companies'), 'No companies yet',
       'Confirm your <b>Signals</b>, then <b>Find businesses</b>, both under Set up. ' +
@@ -2707,12 +3213,11 @@ async function loadProspects() {
   if (Array.isArray(data)) {
     const companies = new Set(data.map(x => x.company_id || x.company).filter(Boolean)).size;
     const talking = data.filter(x => ['talking', 'meeting_booked', 'proposal'].includes(x.stage)).length;
-    setAnswer('prospects', toneBadge('info', plural(data.length, 'person', 'people')),
+    setStatus('prospects', toneBadge(data.length ? 'info' : '', plural(data.length, 'person', 'people')),
       data.length
         ? plural(data.length, 'person', 'people') + (companies ? ' at ' + plural(companies, 'company', 'companies') : '') + '. ' +
           (talking ? talking + (talking === 1 ? ' is' : ' are') + ' talking to you.' : 'Nobody is talking to you yet.')
-        : agentName() + ' hasn\'t found anyone yet.',
-      'People');
+        : agentName() + ' hasn\'t found anyone yet.');
   }
   lookingFor();
   if (!data.length) {
@@ -3098,7 +3603,7 @@ async function loadCampaigns() {
         '<div><div class="step-num">' + (s === 0 ? 'First email' : 'Follow-up') +
         (step.delay_days ? ' &middot; ' + escHtml(String(step.delay_days)) + ' days after the last' : '') + '</div>' +
         '<div class="subject">' + escHtml(step.subject) + '</div>' +
-        '<div class="body">' + escHtml(step.body) + '</div>' +
+        '<div class="body">' + mailBody(step.body) + '</div>' +
         (sendBtns ? '<div class="step-actions">' + sendBtns + '</div>' : '') +
         '</div></div>';
     });
@@ -3179,7 +3684,7 @@ function convoCard(c) {
       return '<div class="thread-email"><div class="te-head">' + icon('campaigns') +
         '<b>Email ' + escHtml(String(it.email.step)) + '</b><span>' + escHtml(it.email.subject) + '</span>' +
         '<span class="te-when">' + relTime(it.email.sent_at) + '</span></div>' +
-        '<div class="te-body">' + escHtml(it.email.body) + '</div></div>';
+        '<div class="te-body">' + mailBody(it.email.body) + '</div></div>';
     }
     const m = it.msg, sent = m.sender !== 'prospect';  // 'harvey' (the old name) is ours too
     return '<div class="thread-msg ' + (sent ? 'sent' : 'received') + '"><div class="sender">' +
@@ -3188,7 +3693,7 @@ function convoCard(c) {
   }).join('');
   const draft = c.draft
     ? '<div class="thread-draft"><div class="sender">' + icon('pen') + 'Sellbird drafted a reply · waiting for you</div>' +
-      '<div class="td-body">' + escHtml(c.draft.body) + '</div>' +
+      '<div class="td-body">' + mailBody(c.draft.body) + '</div>' +
       '<button class="btn btn-primary btn-sm" onclick="goTab(\'outbox\')">Review in Outbox' + icon('arrow') + '</button></div>'
     : '';
   const name = [c.first_name, c.last_name].filter(Boolean).join(' ') || c.company || 'Unknown';
@@ -3850,7 +4355,7 @@ function calWeekHtml(data) {
   // Above the hours: meetings with no time, and replies.
   const allday = days.map(d => calEntries(data, d.date).filter(e => e.h === null));
   const alldayRow = allday.some(x => x.length) ? '<div class="wk-all"><span class="wk-lbl">All day</span>' + allday.map(list =>
-    '<div class="wk-allcell">' + list.map(e => '<button type="button" class="chip ' + e.kind + '" onclick="' + calEntryClick(e) + '">' +
+    '<div class="wk-allcell">' + list.map(e => '<button type="button" class="cchip ' + e.kind + '" onclick="' + calEntryClick(e) + '">' +
       escHtml(e.label) + '</button>').join('') + '</div>').join('') + '</div>' : '';
   let hours = '';
   const hourName = h => { const d = new Date(); d.setHours(h, 0, 0, 0); return d.toLocaleTimeString(undefined, {hour: 'numeric'}); };
@@ -3891,7 +4396,7 @@ function calMonthHtml(data) {
       (list.length ? ', ' + list.map(e => e.label + ' ' + e.sub.toLowerCase()).join(', ') : ', nothing');
     return '<button type="button" class="mcell' + (out ? ' out' : '') + (d.date === today ? ' today' : '') + (d.date === _calDay ? ' sel' : '') +
       '" data-day="' + d.date + '" aria-label="' + escHtml(label) + '" onclick="calOpenDay(\'' + d.date + '\')"><span class="mnum">' + dt.getDate() + '</span>' +
-      show.map(e => '<span class="chip ' + e.kind + '">' + escHtml(e.label) + '</span>').join('') +
+      show.map(e => '<span class="cchip ' + e.kind + '">' + escHtml(e.label) + '</span>').join('') +
       (more > 0 ? '<span class="more">+' + more + ' more</span>' : '') + '</button>';
   }).join('');
   return '<div class="month"><div class="m-names" aria-hidden="true">' + names.map(n => '<span>' + escHtml(n) + '</span>').join('') + '</div>' +
@@ -3996,10 +4501,10 @@ async function loadNumbers() {
   const sent = d.series.sent.total, replies = d.series.replies.total;
   const rate = sent ? Math.round(1000 * replies / sent) / 10 : 0;
   const camp = _numCampaign ? ((d.campaigns || []).find(c => c.id === _numCampaign) || {}).name : '';
-  setAnswer('numbers', sent ? toneBadge('info', rate + '% reply rate') : toneBadge('', 'Nothing sent yet'),
+  setStatus('numbers', sent ? toneBadge('info', rate + '% reply rate') : toneBadge('', 'Nothing sent yet'),
     (sent ? plural(replies, 'reply', 'replies') + ' from ' + plural(sent, 'email', 'emails') + ' in ' + rangeWords(d.range) + '.'
           : 'Nothing went out in ' + rangeWords(d.range) + ', so there is nothing to measure yet.') +
-    (camp ? ' Only ' + escHtml(camp) + '.' : ''), 'Numbers');
+    (camp ? ' Only ' + escHtml(camp) + '.' : ''));
   const keep = window.scrollY;
   el.innerHTML = numbersHtml(d);
   mountCharts(el);
@@ -4234,12 +4739,12 @@ function setupHtml(st, engine, mode, setup) {
     sec('su-agent', 'Your agent', '<div class="w">' +
       row('agent', 'Connect and permissions', 'Connect ' + escHtml(agentName()) + ', what it may do, everything it did, and the switch that cuts it off', '', '') + '</div>' +
       '<div class="cant"><p class="cant-h">What ' + escHtml(agentName()) + ' can\'t do</p>' +
-      ['Approve or send an email, a reply or a text', 'Buy anything or start a paid search', 'Turn sending back on, or turn on autopilot',
+      ['Approve or send an email, a reply or a text', 'Search beyond your auto-search limits, or change them', 'Turn sending back on, or turn on autopilot',
        'Let itself back in after you cut it off'].map(x => '<div>' + LOCK_SVG + '<span>' + x + '</span></div>').join('') +
       '<p>Those stay your clicks, here.</p></div>') +
     sec('su-account', 'Account', '<div class="w">' +
-      row('controls', 'Engine', 'Start and stop the loop that finds, writes and sends, and read its log',
-          engine ? (running ? 'Running' : 'Stopped') : '', running ? 'good' : '') +
+      row('controls', 'Start and pause', 'Start or pause Sellbird finding, writing and sending, and read what it did',
+          engine ? (running ? 'Working' : 'Paused') : '', running ? 'good' : '') +
       row('events', 'Events and webhooks', 'Send every reply, new lead, booking and stage change to the tools you already use', '', '') +
       row('activity', 'Activity', 'Every action Sellbird took, newest first', '', '') +
       row('help', 'Help', 'How it works, where files live, and fixes for the usual problems', '', '') +
@@ -4254,8 +4759,9 @@ function setupHtml(st, engine, mode, setup) {
       row('suite', suite ? suite.on + ' of ' + suite.total + ' parts of the suite on' : 'Every part of the suite',
           'See every feature, what it does and what is left to switch on',
           suite && suite.total > suite.on ? (suite.total - suite.on) + ' to go' : '', 'wait') + '</div>') +
-    '</div></div>' +
-    '<p class="ask">Your coding agent can do most of this for you. Ask it: <b>"Check my Sellbird setup and tell me what is left."</b></p>';
+    // Inside the cards' column, so it lines up with them, not with the index.
+    '<p class="ask">Your coding agent can do most of this for you. Ask it: <b>"Check my Sellbird setup and tell me what is left."</b></p>' +
+    '</div></div>';
 }
 
 const SETUP_ICONS = {company: 'company', campaigns: 'campaigns', signals: 'signals', discover: 'discover', leads: 'inboxes', mentionsetup: 'message',
@@ -4320,12 +4826,11 @@ async function loadLeads() {
     l.answer_status !== 'sent' && l.answer_status !== 'rejected' && l.answer_status !== 'cancelled';
   const open = leads.filter(waiting), rest = leads.filter(l => !waiting(l));
   const drafted = open.filter(l => l.answer_status === 'pending_review').length;
-  setAnswer('leads', open.length ? toneBadge('warn', open.length + ' waiting') : toneBadge('good', 'All answered'),
+  setStatus('leads', open.length ? toneBadge('warn', open.length + ' waiting') : toneBadge('good', 'All answered'),
     open.length
       ? plural(open.length, 'person is', 'people are') + ' waiting for an answer.' +
         (drafted ? ' ' + agentWho() + ' drafted ' + plural(drafted, 'answer', 'answers') + '; each waits for your OK.' : '')
-      : 'Nobody is waiting for an answer. A form fill or a lead your agent adds shows up here.',
-    'Inbound');
+      : 'Nobody is waiting for an answer. A form fill or a lead your agent adds shows up here.');
   const file = escHtml(d.config_file || 'sellbird.yaml');
   const setup = inboundStepsHtml(d, file);
   const ready = d.reads_inbox && !!d.last_form_lead;
@@ -4495,6 +5000,11 @@ async function loadMentions() {
   if (d.error) { el.innerHTML = emptyState(icon('alert'), 'Couldn\'t read your mentions', escHtml(d.error)); return; }
   _mentions = d;
   navCount('nav-mentions', d.new || 0);
+  const watching = (d.watches || []).filter(w => w.active).length;
+  setStatus('mentions', d.new ? toneBadge('warn', d.new + ' new') : toneBadge('', 'Nothing new'),
+    !watching ? 'Nothing is being watched yet.'
+      : d.new ? plural(d.new, 'new mention', 'new mentions') + ' to look at.'
+      : 'Watching ' + plural(watching, 'term', 'terms') + '. Nothing new since you last looked.');
   renderMentions();
 }
 
@@ -4726,7 +5236,11 @@ async function loadTexts() {
   if (!d) { el.innerHTML = offlineState(); return; }
   if (d.error) { el.innerHTML = emptyState(icon('alert'), 'Couldn\'t read your texts', escHtml(d.error)); return; }
   _texting = d;
-  navCount('nav-texts', (d.pending || []).length);
+  const waitingTexts = (d.pending || []).length;
+  navCount('nav-texts', waitingTexts);
+  setStatus('texts', waitingTexts ? toneBadge('warn', waitingTexts + ' waiting') : toneBadge('good', 'Nothing waiting'),
+    waitingTexts ? plural(waitingTexts, 'text waits', 'texts wait') + ' for your OK.'
+      : 'No text waits for you. Only people who said yes get texts, and only ones you approve.');
   const pending = (d.pending || []).map(t =>
     '<div class="row"><span class="who" aria-hidden="true">' + icon('message') + '</span>' +
     '<div class="grow"><p class="t">To ' + textWho(t) + '</p><p class="s">' + escHtml(t.phone) +
@@ -4960,10 +5474,150 @@ async function removeNeverEmail(id) {
 async function loadLimits() {
   const el = document.getElementById('limits-body');
   if (!el) return;
-  const d = await api('/api/limits');
+  const [d, so, ap, mine, chat] = await Promise.all([api('/api/limits'), api('/api/standing-orders'),
+    api('/api/approver'), approverThisBrowser(), api('/api/chat-approvals')]);
   if (!d) { el.innerHTML = offlineState(); return; }
   if (d.error) { el.innerHTML = emptyState(icon('alert'), 'Couldn\'t read the limits', escHtml(d.error)); return; }
-  el.innerHTML = limitsHtml(d);
+  // The same grid (and gap) as the cards limitsHtml lays out below.
+  el.innerHTML = '<div class="secs one secs-stack">' + chatApprovalHtml(chat) + approverHtml(ap, mine) +
+    (so && !so.error ? ordersHtml(so) : '') + '</div>' + limitsHtml(d);
+}
+
+// ── Approve in the chat (sellbird/chat_approvals.py) ──
+// Sellbird asks you in Claude Code, in a form only you can answer. Turning it
+// off works at once; turning it back on is yours alone, from this dashboard.
+
+function chatApprovalHtml(c) {
+  if (!c || c.error) return '';
+  const on = !!c.enabled;
+  return '<section class="sec span"><h2>Approve in the chat</h2><div class="w">' +
+    '<div class="row"><div class="grow"><p class="t">' + (on ? 'Sellbird asks you in Claude Code' : 'Approving from the chat is off') +
+    '</p><p class="s">When a search or emails wait, Sellbird asks you a plain Yes or No in Claude Code, showing the search ' +
+    'or each email. Only you can answer it; your AI can\'t. In Codex you get a link to approve instead. ' +
+    'Emails held for a closer look are still approved here. Turn this off to approve only here and from a link.</p></div>' +
+    (on ? '<span class="tag good">On</span> <button class="btn btn-secondary btn-sm" onclick="setChatApprovals(false)">Turn off</button>'
+        : '<button class="btn btn-primary btn-sm" onclick="setChatApprovals(true)">Turn on</button>') +
+    '</div></div></section>';
+}
+
+async function setChatApprovals(on) {
+  const res = await api('/api/chat-approvals', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({enabled: on})});
+  if (res && res.success) showToast(on ? 'Your AI can approve what you allow in the chat.' : 'Off. Approve here or from a link.', 'success');
+  else showToast(failMsg(res, 'Couldn’t change that.'), 'error');
+  loadLimits();
+}
+
+// ── Approve from a link (sellbird/approvals.py) ──
+// These calls ask authFetch for cookies (approverCookie): a browser ignores
+// a cookie set on a request made without them, and the approver cookie is
+// only ever sent to /api/approve/.
+
+async function approverFetch(path, method) {
+  try {
+    const r = await authFetch(path, {method: method || 'GET', approverCookie: true});
+    return await r.json().catch(() => ({}));
+  } catch { return {}; }
+}
+
+async function approverThisBrowser() {
+  return !!(await approverFetch('/api/approve/this-browser')).remembered;
+}
+
+function approverHtml(ap, mine) {
+  const n = ((ap && ap.browsers) || []).length;
+  return '<section class="sec span"><h2>Approve from a link</h2><div class="w">' +
+    '<div class="row"><div class="grow"><p class="t">' + (mine ? 'This browser can approve from a link' : 'This browser can\'t approve from a link yet') +
+    '</p><p class="s">Ask your AI "anything for me?" and it gives you a link to what waits for you. ' +
+    'It works in any browser you open your own dashboard in (Sellbird remembers it), never in a window your AI opened, ' +
+    'so the AI can never approve through it itself. ' +
+    (n ? n + ' browser' + (n === 1 ? '' : 's') + ' marked.' : 'No browser is marked yet.') + '</p></div>' +
+    (mine ? '<span class="tag good">Remembered</span>'
+          : '<button class="btn btn-primary btn-sm" onclick="approverRemember()">Remember this browser</button>') +
+    (n ? ' <button class="btn btn-secondary btn-sm" onclick="approverForget()">Forget all</button>' : '') +
+    '</div></div></section>';
+}
+
+async function approverRemember() {
+  const res = await approverFetch('/api/approver/remember', 'POST');
+  if (res && res.success) showToast('This browser can now approve from a link.', 'success');
+  else showToast(failMsg(res, 'Could not remember this browser.'), 'error');
+  loadLimits();
+}
+
+async function approverForget() {
+  const res = await approverFetch('/api/approver/forget', 'POST');
+  if (res && res.success) showToast('Every browser is forgotten. Links won\'t approve anywhere until you mark one again.', 'success');
+  else showToast(failMsg(res, 'Could not forget the browsers.'), 'error');
+  loadLimits();
+}
+
+// ── Auto-search (standing orders): what Sellbird may find on its own (sellbird/standing_orders.py) ──
+
+function ordersHtml(s) {
+  const o = s.orders || {};
+  const money = v => '$' + Number(v || 0).toFixed(2);
+  const pending = (s.requests || []).filter(r => r.status === 'pending');
+  const reqs = pending.length ? '<section class="sec span"><h2>Searches waiting for you</h2><div class="w">' +
+    pending.map(r => '<div class="row"><div class="grow"><p class="t">' + escHtml(r.provider_label) + ', ' +
+      escHtml(String(r.queries)) + ' searches, about ' + money(r.estimate) + '</p><p class="s">Asked by ' +
+      escHtml(r.by === 'engine' ? 'Sellbird' : r.by === 'agent' ? 'your AI' : r.by) + '. ' + escHtml(r.reason) + '</p></div>' +
+      '<button class="btn btn-primary btn-sm" onclick="ordersAnswer(' + jsq(r.id) + ',\'approve\')">Approve and search</button> ' +
+      '<button class="btn btn-secondary btn-sm" onclick="ordersAnswer(' + jsq(r.id) + ',\'reject\')">Turn down</button></div>').join('') +
+    '</div></section>' : '';
+  const src = (s.sources || []).map(x => '<label class="cohort-pick"><input type="checkbox" name="so-src" value="' + escHtml(x.key) + '"' +
+    ((o.providers || []).includes(x.key) ? ' checked' : '') + '> ' + escHtml(x.label) +
+    ' <span class="s">' + escHtml(x.cost_note || '') + (x.configured ? '' : ' (needs its key in .env)') + '</span></label>').join('<br>');
+  const num = (id, label, value, step, hint) => '<div class="form-group"><label class="form-label" for="' + id + '">' + label +
+    '</label><input class="form-input" id="' + id + '" type="number" min="0" step="' + step + '" value="' + escHtml(String(value)) + '">' +
+    (hint ? '<div class="form-hint">' + hint + '</div>' : '') + '</div>';
+  const yes = (id, label, on) => '<label class="cohort-pick"><input type="checkbox" id="' + id + '"' + (on ? ' checked' : '') + '> ' + label + '</label>';
+  const state = o.enabled
+    ? 'On. Sellbird searches by itself once a day when fewer than ' + escHtml(String(o.min_untouched_companies)) +
+      ' companies are left to work on (now ' + escHtml(String(s.untouched_companies)) + '). This week: ' + money(s.spent_this_week) +
+      ' of ' + money(o.max_spend_per_week) + ' spent. Today: ' + escHtml(String(s.new_companies_today)) + ' of ' +
+      escHtml(String(o.max_new_companies_per_day)) + ' new companies.'
+    : 'Off. Sellbird only searches when you press Run on Find businesses.';
+  return reqs + '<section class="sec span"><h2>Finding businesses on its own</h2><div class="w">' +
+    '<div class="row"><div class="grow"><p class="t">Auto-search</p><p class="s">' + state +
+    '</p></div>' +
+    '<span class="tag ' + (o.enabled ? 'good' : '') + '">' + (o.enabled ? 'On' : 'Off') + '</span></div>' +
+    '<div style="padding:var(--sp-3) var(--sp-4)">' +
+    '<p class="form-label">Sources it may use without asking</p><div class="form-group">' + src + '</div>' +
+    '<div class="form-row form-row-top">' +
+    num('so-budget', 'Weekly budget ($)', o.max_spend_per_week, '0.5', '0 means free sources only.') +
+    num('so-perday', 'New companies a day', o.max_new_companies_per_day, '1', 'The most it adds in one day.') +
+    num('so-below', 'Search when fewer than this are left', o.min_untouched_companies, '1', 'Companies nobody has looked for people at yet.') +
+    '</div><div class="form-group">' +
+    yes('so-agent', 'Let AI start a search inside these limits', o.agent_may_start) + '<br>' +
+    yes('so-ask', 'Ask me before every search anyway', o.ask_before_each_run) + '</div>' +
+    '<button class="btn btn-primary btn-sm" onclick="ordersSave(true)">' + (o.enabled ? 'Save' : 'Turn on') + '</button> ' +
+    (o.enabled ? '<button class="btn btn-secondary btn-sm" onclick="ordersSave(false)">Turn off</button>' : '') +
+    '</div><p class="w-f">A search outside these limits never runs on its own: it waits here for you. Only you can change them.</p>' +
+    '</div></section>';
+}
+
+async function ordersSave(enabled) {
+  const val = id => { const el = document.getElementById(id); return el ? Number(el.value) : 0; };
+  const on = id => { const el = document.getElementById(id); return !!(el && el.checked); };
+  const body = {
+    enabled: enabled,
+    providers: Array.from(document.querySelectorAll('input[name="so-src"]:checked')).map(x => x.value),
+    max_spend_per_week: val('so-budget'), max_new_companies_per_day: val('so-perday'),
+    min_untouched_companies: val('so-below'), agent_may_start: on('so-agent'), ask_before_each_run: on('so-ask'),
+  };
+  const res = await api('/api/standing-orders', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)});
+  if (res && res.success) showToast(enabled ? 'Auto-search saved.' : 'Auto-search is off.', 'success');
+  else showToast(failMsg(res, 'Could not save auto-search.'), 'error');
+  loadLimits();
+}
+
+async function ordersAnswer(id, answer) {
+  const res = await api('/api/discover/requests/' + encodeURIComponent(id) + '/' + answer, {method: 'POST'});
+  if (res && res.success) showToast(answer === 'approve' ? 'Approved. The search is running.' : 'Turned down.', 'success');
+  else showToast(failMsg(res, 'Could not answer that request.'), 'error');
+  loadLimits();
 }
 
 function limitsHtml(d) {
@@ -5053,8 +5707,8 @@ function agentHtml(d) {
       '<p class="s mono">' + escHtml(q.method) + ' ' + escHtml(q.path) + '</p></div>' +
       '<span class="tag ' + (ok ? 'good' : refused ? 'bad' : 'wait') + '">' + (ok ? 'Done' : refused ? 'Refused' : 'Failed') + '</span></div>';
   }).join('');
-  return '<div class="secs">' +
-    '<section class="sec span"><div class="w"><div class="row"><div class="grow"><p class="t">' +
+  return '<div class="secs agent-secs">' +
+    '<section class="sec span agent-top"><div class="w"><div class="row"><div class="grow"><p class="t">' +
       (on ? 'Your agent has access' : 'Your agent is cut off') + '</p><p class="s">' +
       (on ? (d.last_seen ? 'Last call ' + relTime(d.last_seen) + '. ' : 'It has not called yet. ') + 'Cutting it off works at once and needs nothing from the agent.'
           : 'Every call it makes is refused. Nothing else changes: Sellbird keeps running and your own access is the same.') + '</p></div>' +
@@ -5071,17 +5725,24 @@ function agentHtml(d) {
             'It never gets your key. Cutting it off signs every pane out.')) +
       '</div></section>' +
     '<section class="sec"><h2>Connect an agent</h2><div class="w" id="agent-connect">' +
-      '<div class="row"><div class="grow"><p class="s">Looking for agents on this computer...</p></div></div></div>' +
-      '<h2>What it may do</h2><div class="w">' +
+      '<div class="row"><div class="grow"><p class="s">Looking for agents on this computer...</p></div></div></div></section>' +
+    '<section class="sec"><h2>What it may do</h2><div class="w">' +
       r('Read', 'Today, people, companies, replies, the Outbox, campaigns, numbers, the calendar and the setup checklist.', d.reads + ' reads') +
       (d.may_do || []).map(x => r(escHtml(x), '')).join('') + '</div></section>' +
     '<section class="sec"><h2>What it can never do</h2><div class="w">' +
-      ['Approve or send an email or a text', 'Turn sending back on after a pause', 'Turn on autopilot',
-       'Confirm a signal or run a paid search', 'Record that someone agreed to texts or calls',
-       'Take anyone off the never-email or do-not-contact lists', 'Read or change a key, a password or a setting',
-       'Switch its own access back on'].map(x => r(x, '', 'Yours', 'good')).join('') +
+      // Each with the page where you do it yourself (none for the last: its
+      // button is at the top of this page).
+      [['Approve or send an email or a text', 'outbox'], ['Turn sending back on after a pause', 'limits'],
+       ['Turn on autopilot', 'settings'], ['Confirm a signal or run a paid search', 'signals'],
+       ['Record that someone agreed to texts or calls', 'texting'],
+       ['Take anyone off the never-email or do-not-contact lists', 'neveremail'],
+       ['Read or change a key, a password or a setting', 'settings'],
+       ['Switch its own access back on', '']].map(([x, page]) =>
+        '<div class="row"><div class="grow"><p class="t">' + x + '</p></div><span class="tag good">Yours</span>' +
+        (page ? '<button class="btn btn-secondary btn-sm" onclick="showTab(' + jsq(page) + ')">Open</button>' : '') +
+        '</div>').join('') +
       '<p class="w-f">This is a fixed list in the code, not a setting. A new feature is yours alone until it is added to the agent\'s list.</p></div></section>' +
-    '<section class="sec span"><h2>What it did</h2><div class="w">' +
+    '<section class="sec span agent-log"><h2>What it did</h2><div class="w">' +
       (log || '<div class="row"><div class="grow"><p class="t">Nothing yet</p><p class="s">Every call your agent makes shows up here, including the ones Sellbird refused.</p></div></div>') +
       '<p class="w-f">The newest 100. What it asked for and how it ended; never the contents.</p></div></section></div>';
 }
@@ -5099,10 +5760,11 @@ async function loadAgentConnect() {
     return;
   }
   const verb = {connect: 'Connect', reconnect: 'Reconnect', remove: 'Remove'};
-  const tone = {connected: 'good', not_connected: '', elsewhere: 'wait', moved: 'wait', blocked: 'bad'};
+  const tone = {connected: 'good', not_connected: '', elsewhere: 'wait', moved: 'wait', blocked: 'bad', update: 'wait'};
   const rows = d.agents.map(a => {
     const sub = a.state === 'elsewhere' ? 'Uses the Sellbird in ' + escHtml(a.detail) + '. Reconnect points it at this one.'
       : a.state === 'moved' ? 'Set up from another copy of Sellbird. Reconnect points it at this one.'
+      : a.state === 'update' ? 'Reconnect so Sellbird stops asking permission for every small step. Approving still asks you.'
       : a.state === 'blocked' ? escHtml(a.detail)
       : a.state === 'connected' ? 'Ask it: "Open Sellbird" or "What needs me?"'
       : 'Adds Sellbird to its settings. Nothing else in them changes.';
@@ -5110,7 +5772,7 @@ async function loadAgentConnect() {
     return '<div class="row"><div class="grow"><p class="t">' + escHtml(a.name) + '</p><p class="s">' + sub + '</p>' +
       '<span class="tag ' + (tone[a.state] || '') + '">' + escHtml(a.label) + '</span>' +
       (nxt ? '<p class="s"><b>Next:</b> ' + escHtml(nxt) + '</p>' : '') + '</div>' +
-      (a.action ? '<button class="btn ' + (a.action === 'connect' || a.state === 'moved' ? 'btn-primary' : 'btn-secondary') + ' btn-sm" ' +
+      (a.action ? '<button class="btn ' + (a.action === 'connect' || a.state === 'moved' || a.state === 'update' ? 'btn-primary' : 'btn-secondary') + ' btn-sm" ' +
         'onclick="connectAgent(\'' + escHtml(a.agent) + '\', \'' + a.action + '\', this, ' + (a.state === 'elsewhere' ? '1' : '0') + ')">' + verb[a.action] + '</button>' : '') + '</div>';
   }).join('');
   el.innerHTML = (rows || '<div class="row"><div class="grow"><p class="t">No agent found here</p><p class="s">Install Claude Code, Claude desktop or Codex, then come back.</p></div></div>') +
@@ -5193,7 +5855,7 @@ function personHtml(d) {
       return '<div class="thread-email"><div class="te-head">' + icon('campaigns') +
         '<b>' + (e.kind === 'reply' ? 'Reply' : 'Email ' + escHtml(String(e.step))) + '</b><span>' + escHtml(e.subject) + '</span>' +
         badge(e.status) + '<span class="te-when">' + relTime(it.ts) + '</span></div>' +
-        '<div class="te-body">' + escHtml(e.body) + '</div></div>';
+        '<div class="te-body">' + mailBody(e.body) + '</div></div>';
     }
     const m = it.msg, sent = m.sender !== 'prospect';
     return '<div class="thread-msg ' + (sent ? 'sent' : 'received') + '"><div class="sender">' +
@@ -5682,7 +6344,7 @@ async function loadLog() {
   const d = await api('/api/agent/report?limit=100');
   if (d && !d.error && d.day) { _report = d; renderAgentChip(); }
   const h1 = document.querySelector('#log .section-head h1');
-  if (h1) h1.textContent = 'What ' + agentName() + ' did';
+  if (h1) h1.textContent = 'Activity';
   if (!d) { el.innerHTML = offlineState(); return; }
   el.innerHTML = logHtml(d.log || [], 'Nothing yet. Everything ' + agentName() + ' does through Sellbird, and everything you decide, shows up here.') +
     ((d.log || []).length >= 100 ? '<p class="w-f">The newest 100. Set up, Activity has every action Sellbird took.</p>' : '');
@@ -5788,6 +6450,11 @@ async function listenForGoTo() {
 
 document.body.classList.add('first-load');
 showTab(fromHash(), {fromHash: true, focus: false, initial: true});
+// Remember this browser for approval links, once, if it's your own sign-in
+// (the server ignores a pane the agent opened, and stops after "Forget all").
+(async () => {
+  if (!(await approverThisBrowser())) await approverFetch('/api/approver/auto', 'POST');
+})();
 setTimeout(() => document.body.classList.remove('first-load'), 700);
 loadSellbirdStatus();
 loadAgentReport();
@@ -5797,6 +6464,9 @@ setInterval(() => { if (!document.hidden && !_locked) loadAgentReport(); }, 3000
 
 // Agent status: quick poll (not while locked: it would only be refused)
 setInterval(() => { if (!_locked) loadSellbirdStatus(); }, 8000);
+// A long job (finding businesses, reading websites) in the top bar, from any page.
+loadJobChip();
+setInterval(() => { if (!document.hidden && !_locked) loadJobChip(); }, 6000);
 
 
 // Nav counts stay live wherever you are, so "something needs me" is visible
@@ -5840,8 +6510,55 @@ function ce(t) {
   return d.innerHTML;
 }
 
-function lines(list) { return (list || []).join('\n'); }
 function splitLines(text) { return String(text || '').split('\n').map(x => x.trim()).filter(Boolean); }
+
+// A list you edit one item at a time: each item its own single-line row (a long
+// one scrolls in its row, never wraps into what looks like two), a × to remove
+// it, and "+ Add". Enter adds a row below; pasting several lines splits them.
+function listRowHtml(value, noun) {
+  return '<div class="list-row"><input class="form-input" type="text" value="' + escHtml(value || '') + '" ' +
+    'aria-label="' + escHtml(noun) + '" onkeydown="listKey(event)" onpaste="listPaste(event)">' +
+    '<button type="button" class="list-remove" aria-label="Remove" title="Remove" onclick="listRemove(this)">×</button></div>';
+}
+function listEditor(id, items, noun) {
+  const rows = (items && items.length ? items : ['']).map(x => listRowHtml(x, noun)).join('');
+  return '<div class="list-edit" id="' + id + '" data-noun="' + escHtml(noun) + '"><div class="list-rows">' + rows + '</div>' +
+    '<button type="button" class="list-add" onclick="listAdd(this.parentNode)">+ Add ' + escHtml(noun) + '</button></div>';
+}
+function listAdd(box, after, value) {
+  const tmp = document.createElement('div');
+  tmp.innerHTML = listRowHtml(value || '', box.dataset.noun || 'item');
+  const row = tmp.firstChild;
+  const rows = box.querySelector('.list-rows');
+  if (after && after.nextSibling) rows.insertBefore(row, after.nextSibling); else if (after) rows.appendChild(row);
+  else rows.appendChild(row);
+  row.querySelector('input').focus();
+  return row;
+}
+function listRemove(btn) {
+  const row = btn.closest('.list-row'), box = btn.closest('.list-edit');
+  if (box.querySelectorAll('.list-row').length > 1) row.remove();
+  else row.querySelector('input').value = '';
+}
+function listKey(e) {
+  if (e.key !== 'Enter') return;
+  e.preventDefault();
+  const row = e.target.closest('.list-row');
+  listAdd(row.closest('.list-edit'), row);
+}
+function listPaste(e) {
+  const text = (e.clipboardData || window.clipboardData).getData('text');
+  const parts = splitLines(text);
+  if (parts.length < 2) return;
+  e.preventDefault();
+  let row = e.target.closest('.list-row');
+  const box = row.closest('.list-edit');
+  if (e.target.value.trim()) row = listAdd(box, row, parts.shift()); else e.target.value = parts.shift();
+  parts.forEach(p => { row = listAdd(box, row, p); });
+}
+function listValues(id) {
+  return [...document.querySelectorAll('#' + id + ' .list-row input')].map(i => i.value.trim()).filter(Boolean);
+}
 
 async function loadCompany() {
   const body = document.getElementById('company-body');
@@ -5849,6 +6566,7 @@ async function loadCompany() {
   if (!data) { body.innerHTML = offlineState(); return; }
   if (data.error) { body.innerHTML = `<p class="desc">${ce(data.error)}</p>`; return; }
   _company = data;
+  setTimeout(loadEmailExtras, 0);
   const o = data.offer || {}, p = data.product || {}, icp = data.icp || {}, s = data.persona || {};
   const objections = Object.entries(p.objection_responses || {});
   body.innerHTML = `
@@ -5868,7 +6586,7 @@ async function loadCompany() {
     </div>` : ''}
     <p class="desc">Each first email names something Sellbird found about the prospect, says what it costs them, and offers this as the fix. Make it free, specific, and something you can deliver this week. ${o.entry ? '' : '<b>No offer yet</b>, so first emails end with a question instead. '}The easiest way to work it out is to ask your coding agent: <i>"Help me work out my Sellbird offer."</i></p>
     <div class="form-group"><label class="form-label" for="offer-entry">Offer</label>
-      <textarea class="form-input" id="offer-entry" rows="2" maxlength="300" placeholder="e.g. a written plan for getting you onto page one of Google">${ce(o.entry || '')}</textarea></div>
+      <textarea class="form-input" id="offer-entry" oninput="renderOfferIdeas()" rows="2" maxlength="300" placeholder="e.g. a written plan for getting you onto page one of Google">${ce(o.entry || '')}</textarea></div>
     <div class="offer-actions">
       <button class="btn btn-primary btn-sm" onclick="saveOffer()">Save offer</button>
       <button class="btn btn-secondary btn-sm" id="offer-preview-btn" onclick="previewOffer()">Preview an email</button>
@@ -5877,6 +6595,7 @@ async function loadCompany() {
     <div id="offer-preview" class="offer-preview" hidden></div>
     <div id="offer-ideas" class="offer-ideas"></div>
   </section>
+  <div id="co-extras"></div>
 
   <section class="card company-card" aria-labelledby="co-product-h">
     <div class="company-card-head"><h3 id="co-product-h">What you sell</h3></div>
@@ -5888,22 +6607,22 @@ async function loadCompany() {
     </div>
     <div class="form-group"><label class="form-label" for="co-p-desc">What it is and who it's for</label>
       <textarea class="form-input" id="co-p-desc" rows="3">${ce(p.description)}</textarea></div>
-    <div class="form-group"><label class="form-label" for="co-p-benefits">Key benefits <span class="hint">one per line</span></label>
-      <textarea class="form-input" id="co-p-benefits" rows="4">${ce(lines(p.key_benefits))}</textarea></div>
+    <div class="form-group"><span class="form-label">Key benefits</span>
+      ${listEditor('co-p-benefits', p.key_benefits, 'benefit')}</div>
     <div class="offer-actions"><button class="btn btn-primary btn-sm" onclick="saveCompanySection('product')">Save</button></div>
   </section>
 
   <section class="card company-card" aria-labelledby="co-icp-h">
     <div class="company-card-head"><h3 id="co-icp-h">Who you sell to</h3></div>
-    <div class="company-grid">
-      <div class="form-group"><label class="form-label" for="co-i-industries">Industries <span class="hint">one per line</span></label>
-        <textarea class="form-input" id="co-i-industries" rows="4">${ce(lines(icp.industries))}</textarea></div>
-      <div class="form-group"><label class="form-label" for="co-i-titles">Job titles <span class="hint">one per line</span></label>
-        <textarea class="form-input" id="co-i-titles" rows="4">${ce(lines(icp.titles))}</textarea></div>
-      <div class="form-group"><label class="form-label" for="co-i-size">Company size</label>
-        <input class="form-input" id="co-i-size" value="${ce(icp.company_size)}"></div>
-      <div class="form-group"><label class="form-label" for="co-i-geo">Where <span class="hint">one per line</span></label>
-        <textarea class="form-input" id="co-i-geo" rows="2">${ce(lines(icp.geography))}</textarea></div>
+    <div class="icp-cards">
+      <div class="icp-card"><span class="form-label">Industries <span class="icp-n">${(icp.industries || []).length}</span></span>
+        ${listEditor('co-i-industries', icp.industries, 'industry')}</div>
+      <div class="icp-card"><span class="form-label">Job titles <span class="icp-n">${(icp.titles || []).length}</span></span>
+        ${listEditor('co-i-titles', icp.titles, 'job title')}</div>
+      <div class="icp-card"><span class="form-label">Where <span class="icp-n">${(icp.geography || []).length}</span></span>
+        ${listEditor('co-i-geo', icp.geography, 'place')}</div>
+      <div class="icp-card"><label class="form-label" for="co-i-size">Company size</label>
+        <textarea class="form-input icp-size" id="co-i-size" rows="3">${ce(icp.company_size)}</textarea></div>
     </div>
     <div class="offer-actions"><button class="btn btn-primary btn-sm" onclick="saveCompanySection('icp')">Save</button></div>
   </section>
@@ -5986,10 +6705,10 @@ async function saveCompanySection(section, objectionsOnly) {
     fields = {objection_responses: out};
   } else if (section === 'product') {
     fields = {name: v('co-p-name'), pricing: v('co-p-pricing'), description: v('co-p-desc'),
-              key_benefits: splitLines(v('co-p-benefits'))};
+              key_benefits: listValues('co-p-benefits')};
   } else if (section === 'icp') {
-    fields = {industries: splitLines(v('co-i-industries')), titles: splitLines(v('co-i-titles')),
-              company_size: v('co-i-size'), geography: splitLines(v('co-i-geo'))};
+    fields = {industries: listValues('co-i-industries'), titles: listValues('co-i-titles'),
+              company_size: v('co-i-size'), geography: listValues('co-i-geo')};
   } else if (section === 'persona') {
     fields = {name: v('co-s-name'), role: v('co-s-role'), tone: v('co-s-tone')};
   } else if (section === 'compliance') {
@@ -6008,25 +6727,34 @@ function renderOfferIdeas() {
   const box = document.getElementById('offer-ideas');
   if (!box) return;
   if (!_offerIdeas.length) { box.innerHTML = ''; return; }
-  box.innerHTML = '<div class="form-label">Ideas to start from (click one to put it in the box, then make it yours)</div>' +
-    _offerIdeas.map((idea, i) => `<button type="button" class="offer-idea" onclick="useOfferIdea(${i})">
-      <span class="offer-idea-text">${ce(idea.offer)}</span>
-      ${idea.finding ? `<span class="offer-idea-meta">Pairs with: ${ce(idea.finding)}</span>` : ''}
-      ${idea.why ? `<span class="offer-idea-meta">${ce(idea.why)}</span>` : ''}
-    </button>`).join('');
+  const now = ((document.getElementById('offer-entry') || {}).value || '').trim();
+  box.innerHTML = `<div class="offer-panel-head"><span class="offer-panel-title">Ideas to start from</span>
+      <span class="hint">Pick one to put it in the box, then make it yours</span></div>` +
+    '<div class="offer-idea-list">' + _offerIdeas.map((idea, i) => {
+      const on = now && now === String(idea.offer || '').trim();
+      return `<button type="button" class="offer-idea${on ? ' on' : ''}" aria-pressed="${on}" onclick="useOfferIdea(${i})">
+      <span class="offer-idea-top"><span class="offer-idea-text">${ce(idea.offer)}</span>
+        <span class="offer-idea-use">${on ? 'In the box' : 'Use this'}</span></span>
+      ${idea.finding ? `<span class="offer-idea-meta"><b>Fits when</b> ${ce(idea.finding)}</span>` : ''}
+      ${idea.why ? `<span class="offer-idea-meta"><b>Why it works</b> ${ce(idea.why)}</span>` : ''}
+    </button>`;
+    }).join('') + '</div>';
 }
 
 function useOfferIdea(i) {
   const el = document.getElementById('offer-entry');
   el.value = _offerIdeas[i].offer;
   el.focus();
+  renderOfferIdeas();
+  showToast('Put in the box. Save offer keeps it.', 'success');
 }
 
 async function suggestOffers() {
   const btn = document.getElementById('offer-suggest-btn');
   btn.disabled = true; btn.textContent = 'Thinking...';
   document.getElementById('offer-ideas').innerHTML =
-    '<p class="desc">Sellbird is reading your product and coming up with offers that fit it...</p>';
+    '<div class="offer-panel-head"><span class="offer-panel-title">Ideas to start from</span></div>' +
+    '<div class="offer-wait"><span class="spinner" aria-hidden="true"></span>Reading your product and coming up with offers that fit it…</div>';
   const r = await api('/api/offer/suggest', {method: 'POST'});
   btn.disabled = false; btn.textContent = 'Suggest ideas';
   if (!r || r.error || !r.ideas) { renderOfferIdeas(); showToast((r && r.error) || 'Sellbird couldn\'t come up with offers just now. Try again.', 'error'); return; }
@@ -6041,15 +6769,26 @@ async function previewOffer() {
   const box = document.getElementById('offer-preview');
   btn.disabled = true; btn.textContent = 'Writing...';
   box.hidden = false;
-  box.innerHTML = '<p class="desc">Writing a sample first email for one of your prospects. Nothing is saved or sent.</p>';
+  const head = '<div class="offer-panel-head"><span class="offer-panel-title">Sample first email</span>' +
+    '<span class="tag">Not saved, not sent</span>' +
+    '<button type="button" class="btn btn-ghost btn-sm btn-icon" onclick="closeOfferPreview()" aria-label="Close the sample">' + icon('close') + '</button></div>';
+  box.innerHTML = head + '<div class="offer-wait" role="status"><span class="spinner" aria-hidden="true"></span>' +
+    'Writing a sample for one of your prospects with this offer…</div>';
   box.scrollIntoView({block: 'nearest', behavior: 'smooth'});
   const r = await api('/api/offer/preview', {method: 'POST', headers: {'Content-Type': 'application/json'},
                                             body: JSON.stringify({entry})});
   btn.disabled = false; btn.textContent = 'Preview an email';
-  if (!r || !r.ok) { box.innerHTML = `<p class="desc">${ce((r && r.message) || 'The preview failed. Try again.')}</p>`; return; }
-  box.innerHTML = `<div class="form-label">Sample for ${ce(r.to)} (not saved, not sent)</div>
-    <div class="offer-mail"><div class="offer-mail-subject">${ce(r.subject)}</div><pre>${ce(r.body)}</pre></div>`;
+  if (!r || !r.ok) { box.innerHTML = head + `<div class="offer-wait bad">${ce((r && r.message) || 'The preview failed. Try again.')}</div>`; return; }
+  box.innerHTML = head + `<dl class="offer-mail-meta">
+      <div><dt>To</dt><dd>${ce(r.to)}</dd></div>
+      <div><dt>Subject</dt><dd>${ce(r.subject)}</dd></div></dl>
+    <div class="offer-mail-body">${mailBody(r.body)}</div>`;
   box.scrollIntoView({block: 'nearest', behavior: 'smooth'});
+}
+
+function closeOfferPreview() {
+  const box = document.getElementById('offer-preview');
+  if (box) { box.hidden = true; box.innerHTML = ''; }
 }
 
 async function saveOffer(entryOverride) {
@@ -6075,3 +6814,304 @@ async function dismissProposedOffer() {
   d.addEventListener('close', () => { if (_inboxPoll) { clearInterval(_inboxPoll); _inboxPoll = null; } });
   d.addEventListener('click', e => { if (e.target === d) closeInboxDialog(); });
 })();
+
+
+// ── Email signature, and the pictures and links Sellbird may share ──
+
+let _extras = null;          // the last /api/email-extras answer
+let _libKind = 'picture';    // what the add form adds
+let _libFile = '';           // the picture chosen in the add form, as a data: URL
+
+// An email's text with each [picture: ID] line shown as that picture.
+function mailBody(text) {
+  return inlineMarks(escHtml(String(text || ''))).replace(/\n*^[ \t]*\[picture:\s*([A-Za-z0-9_-]{1,32})\s*\][ \t]*$\n*/gm,
+    (m, id) => '<span class="mail-pic" data-pic="' + escHtml(id) + '"><img alt="" hidden>' +
+      '<span class="mail-pic-label">Picture from your library</span></span>');
+}
+
+// Fill every picture placeholder on the page from the library (loaded once,
+// and again after the library changes).
+let _picsLoading = null;
+async function fillMailPictures() {
+  const spots = document.querySelectorAll('.mail-pic:not(.filled)');
+  if (!spots.length) return;
+  if (!_extras) {
+    _picsLoading = _picsLoading || api('/api/email-extras').then(d => { if (d && !d.error) _extras = d; });
+    await _picsLoading; _picsLoading = null;
+  }
+  const items = {};
+  ((_extras && _extras.library && _extras.library.items) || []).forEach(i => { items[i.id] = i; });
+  spots.forEach(el => {
+    const it = items[el.dataset.pic];
+    const img = el.querySelector('img'), label = el.querySelector('.mail-pic-label');
+    el.classList.add('filled');
+    if (it && it.preview) { img.src = it.preview; img.alt = it.title; img.hidden = false; label.textContent = it.title; }
+    else { el.classList.add('gone'); label.textContent = 'A picture that is no longer in your library. It is left out.'; }
+  });
+}
+new MutationObserver(() => { if (document.querySelector('.mail-pic:not(.filled)')) fillMailPictures(); })
+  .observe(document.body, {childList: true, subtree: true});
+
+async function loadEmailExtras() {
+  const box = document.getElementById('co-extras');
+  if (!box) return;
+  const d = await api('/api/email-extras');
+  if (!d || d.error) { box.innerHTML = ''; return; }
+  _extras = d;
+  renderEmailExtras();
+}
+
+function renderEmailExtras() {
+  const box = document.getElementById('co-extras');
+  if (!box || !_extras) return;
+  const d = _extras, sig = d.signature || {}, lib = d.library || {};
+  const notNative = d.native ? '' : '<div class="banner wait">' + icon('alert') + '<div><b>Your email provider can’t add these</b><p>' +
+    'Signatures and pictures go out with Gmail, Microsoft 365 or SMTP. You send through ' + escHtml(d.provider) +
+    ', which only gets the links.</p></div></div>';
+  const items = lib.items || [];
+  box.innerHTML = `
+  <section class="card company-card" aria-labelledby="co-sig-h">
+    <div class="company-card-head"><h3 id="co-sig-h">Email signature</h3><span class="hint">Under your name in every email</span></div>
+    ${notNative}
+    ${sig.problem ? `<div class="banner bad">${icon('alert')}<div><b>Emails are waiting: the logo can’t be used</b><p>${ce(sig.problem)}. Replace or remove it below.</p></div></div>` : ''}
+    <div class="sig-grid">
+      <div class="sig-form">
+        <div class="form-group"><label class="form-label" for="sig-lines">Lines under your name</label>
+          <textarea class="form-input" id="sig-lines" rows="3" maxlength="480" oninput="sigPreview()"
+            placeholder="Your company&#10;yourwebsite.com&#10;Book a call: https://cal.com/you">${ce((sig.lines || []).join('\n'))}</textarea>
+          <p class="form-hint">Up to 4 short lines. Web addresses become links. Leave it empty for just your name.</p></div>
+        <div class="form-group"><span class="form-label">Logo</span>
+          <div class="sig-logo-row">
+            ${sig.logo_preview ? `<img class="sig-logo-thumb" src="${sig.logo_preview}" alt="Your logo">` : '<span class="sig-logo-empty">No logo</span>'}
+            <label class="btn btn-secondary btn-sm">${sig.logo ? 'Replace' : 'Add a logo'}
+              <input type="file" accept="image/png,image/jpeg,image/gif" hidden onchange="uploadLogo(this)"></label>
+            ${sig.logo ? '<button type="button" class="btn btn-ghost btn-sm" onclick="removeLogo()">Remove</button>' : ''}
+          </div>
+          <p class="form-hint">PNG, JPEG or GIF, up to 1 MB. A logo makes every email HTML, which can push a new inbox toward spam: add it once your inbox has been sending for a few weeks.</p></div>
+        ${sig.logo ? `<div class="form-row">
+          <div class="form-group"><label class="form-label" for="sig-width">Logo width (pixels)</label>
+            <input class="form-input" id="sig-width" type="number" min="16" max="600" value="${Number(sig.width) || 120}" oninput="sigPreview()"></div>
+          <div class="form-group"><label class="form-label" for="sig-link">Logo opens</label>
+            <input class="form-input" id="sig-link" placeholder="https://yourwebsite.com" value="${ce(sig.link || '')}"></div></div>` : ''}
+        <div class="offer-actions"><button class="btn btn-primary btn-sm" onclick="saveSignature()">Save signature</button></div>
+      </div>
+      <div class="sig-preview-wrap"><span class="form-label">How the end of an email looks</span>
+        <div class="sig-preview" id="sig-preview"></div>
+        <p class="form-hint" id="sig-foot-note">The grey lines at the bottom, your postal address and the “not interested” line, go under every cold email (never replies). <button type="button" class="linklike" onclick="goToFooter()">Change them</button></p></div>
+    </div>
+  </section>
+
+  <section class="card company-card" aria-labelledby="co-lib-h">
+    <div class="company-card-head"><h3 id="co-lib-h">Pictures and links</h3><span class="hint">For replies and follow-ups, never first emails</span></div>
+    <p class="desc">Add a few things Sellbird may share when they help: a photo of your work, a demo video, a case study. It picks one only when it fits, for example when someone asks what the result looks like. Every email that uses one still waits for your approval.</p>
+    <div class="lib-switches">
+      <label class="lib-switch"><input type="checkbox" ${lib.replies ? 'checked' : ''} onchange="libSetting('replies', this.checked)">
+        <span><b>Replies may use them</b><span class="s">When someone writes back and a picture or link answers them.</span></span></label>
+      <label class="lib-switch"><input type="checkbox" ${lib.follow_ups ? 'checked' : ''} onchange="libSetting('follow_ups', this.checked)">
+        <span><b>Follow-ups may use them</b><span class="s">Email 2 and later, to people who haven’t replied. Off is safer for a new inbox.</span></span></label>
+    </div>
+    <div class="lib-list">${items.length ? items.map(libRow).join('') :
+      '<p class="lib-empty">Nothing yet. Add a picture or a link below.</p>'}</div>
+    ${items.length >= (lib.max || 12) ? `<p class="form-hint">That’s ${lib.max || 12}, the most it holds. Remove one to add another.</p>` : `
+    <div class="lib-add">
+      <div class="lib-add-head"><span class="offer-panel-title">Add</span>
+        <div class="seg" role="group" aria-label="What to add">
+          <button type="button" class="${_libKind === 'picture' ? 'on' : ''}" aria-pressed="${_libKind === 'picture'}" onclick="libKind('picture')">A picture</button>
+          <button type="button" class="${_libKind === 'link' ? 'on' : ''}" aria-pressed="${_libKind === 'link'}" onclick="libKind('link')">A link</button>
+        </div></div>
+      <div class="lib-add-body">
+        ${_libKind === 'picture' ? `<div class="form-group"><span class="form-label">Picture</span>
+            <div class="sig-logo-row">${_libFile ? `<img class="lib-thumb" src="${_libFile}" alt="">` : ''}
+              <label class="btn btn-secondary btn-sm">${_libFile ? 'Choose another' : 'Choose a picture'}
+                <input type="file" accept="image/png,image/jpeg,image/gif" hidden onchange="libPick(this)"></label></div>
+            <p class="form-hint">PNG, JPEG or GIF, up to 1 MB. Smaller loads faster and lands better: under 300 KB is best.</p></div>`
+          : `<div class="form-group"><label class="form-label" for="lib-url">Web address</label>
+            <input class="form-input" id="lib-url" placeholder="https://yourwebsite.com/work"></div>`}
+        <div class="form-row">
+          <div class="form-group"><label class="form-label" for="lib-title">What it is</label>
+            <input class="form-input" id="lib-title" maxlength="80" placeholder="${_libKind === 'picture' ? '3D model of a sofa we made' : 'Our portfolio'}"></div>
+          <div class="form-group"><label class="form-label" for="lib-when">When it helps</label>
+            <input class="form-input" id="lib-when" maxlength="200" placeholder="They ask what the result looks like"></div></div>
+        <div class="offer-actions"><button class="btn btn-primary btn-sm" onclick="libAdd()">Add ${_libKind === 'picture' ? 'picture' : 'link'}</button></div>
+      </div>
+    </div>`}
+  </section>`;
+  sigPreview();
+}
+
+function libRow(i) {
+  const lead = i.kind === 'picture'
+    ? (i.preview ? `<img class="lib-thumb" src="${i.preview}" alt="">` : `<span class="lib-icon">${icon('alert')}</span>`)
+    : `<span class="lib-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 16 16"><path d="M6.5 9.5l3-3M7 4.5l1-1a2.5 2.5 0 013.5 3.5l-1 1M9 11.5l-1 1a2.5 2.5 0 01-3.5-3.5l1-1"/></svg></span>`;
+  return `<div class="lib-row">${lead}
+    <div class="grow"><p class="t">${ce(i.title)} <span class="tag">${i.kind === 'picture' ? 'Picture' : 'Link'}</span></p>
+      ${i.url ? `<p class="s lib-url">${ce(i.url)}</p>` : ''}
+      ${i.when ? `<p class="s">Used when: ${ce(i.when)}</p>` : '<p class="s">No “when it helps” yet, so Sellbird uses it rarely.</p>'}
+      ${i.kind === 'picture' && !i.preview ? '<p class="s bad">The file is missing. Remove it and add it again.</p>' : ''}</div>
+    <button type="button" class="btn btn-ghost btn-sm" onclick="libRemove(${jsq(i.id)})">Remove</button></div>`;
+}
+
+function sigPreview() {
+  const el = document.getElementById('sig-preview');
+  if (!el || !_extras) return;
+  const sig = _extras.signature || {};
+  const lines = (document.getElementById('sig-lines') || {}).value || '';
+  const w = Number((document.getElementById('sig-width') || {}).value) || sig.width || 120;
+  const name = _extras.sender_name || 'Your name';
+  const law = (_company && _company.compliance) || {};
+  const foot = [law.postal_address, law.opt_out_line].filter(x => String(x || '').trim());
+  el.innerHTML = '<p class="sig-stand-in">The email Sellbird writes goes here.</p><p>' + escHtml(name) +
+    (lines.trim() ? '<br><span class="sig-lines">' + lines.split('\n').filter(l => l.trim()).slice(0, 4).map(l =>
+      escHtml(l.trim()).replace(/(https?:\/\/\S+|\b[\w-]+(?:\.[\w-]+)+\.[a-z]{2,}\b|\b[\w-]+\.(?:com|net|org|io|co|ai|dev|app|in|uk)\b)/gi, '<u>$1</u>')).join('<br>') + '</span>' : '') + '</p>' +
+    (sig.logo_preview ? '<img src="' + sig.logo_preview + '" alt="" style="width:' + Math.max(16, Math.min(600, w)) + 'px">' : '') +
+    (foot.length ? '<p class="sig-foot">' + foot.map(escHtml).join('<br>') + '</p>' : '');
+  const note = document.getElementById('sig-foot-note');
+  if (note) note.hidden = false;
+}
+
+// Go to the address and opt-out line, the last lines of every cold email.
+function goToFooter() {
+  const field = document.getElementById('co-c-optout');
+  if (!field) return;
+  field.scrollIntoView({block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'});
+  field.focus({preventScroll: true});
+}
+
+function readImage(input, limit) {
+  return new Promise(resolve => {
+    const f = input.files && input.files[0];
+    input.value = '';
+    if (!f) return resolve('');
+    if (!/^image\/(png|jpeg|gif)$/.test(f.type)) { showToast('Choose a PNG, JPEG or GIF picture.', 'error'); return resolve(''); }
+    if (f.size > limit) { showToast('That picture is ' + Math.round(f.size / 1000) + ' KB. Keep it under ' + Math.round(limit / 1000) + ' KB (save it smaller, or as a JPEG).', 'error'); return resolve(''); }
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result || ''));
+    r.onerror = () => { showToast('That file couldn’t be read.', 'error'); resolve(''); };
+    r.readAsDataURL(f);
+  });
+}
+
+async function extrasCall(path, method, body) {
+  const r = await api(path, {method, headers: {'Content-Type': 'application/json'}, body: body ? JSON.stringify(body) : undefined});
+  if (r && r.success) {
+    showToast(r.message, 'success');
+    _extras = r; document.querySelectorAll('.mail-pic.filled').forEach(x => x.classList.remove('filled'));
+    renderEmailExtras();
+    return true;
+  }
+  showToast((r && r.message) || 'Couldn’t save.', 'error');
+  return false;
+}
+
+async function uploadLogo(input) {
+  const data = await readImage(input, 1000000);
+  if (data) await extrasCall('/api/signature/logo', 'POST', {data});
+}
+
+function removeLogo() { extrasCall('/api/signature/logo', 'DELETE'); }
+
+function saveSignature() {
+  const v = id => (document.getElementById(id) || {}).value;
+  const sig = (_extras && _extras.signature) || {};
+  extrasCall('/api/signature', 'POST', {lines: v('sig-lines') || '', width: v('sig-width') || sig.width,
+                                        link: v('sig-link') != null ? v('sig-link') : sig.link, alt: sig.alt || ''});
+}
+
+function libSetting(key, on) { extrasCall('/api/library', 'POST', {[key]: on}); }
+
+function libKind(k) { _libKind = k; _libFile = ''; renderEmailExtras(); }
+
+async function libPick(input) {
+  const data = await readImage(input, 1000000);
+  if (data) { _libFile = data; renderEmailExtras(); }
+}
+
+async function libAdd() {
+  const v = id => ((document.getElementById(id) || {}).value || '').trim();
+  const body = {kind: _libKind, title: v('lib-title'), when: v('lib-when')};
+  if (_libKind === 'picture') {
+    if (!_libFile) { showToast('Choose a picture first.', 'error'); return; }
+    body.data = _libFile;
+  } else {
+    if (!v('lib-url')) { showToast('Add the web address first.', 'error'); return; }
+    body.url = v('lib-url');
+  }
+  if (!body.title) { showToast('Say what it is, so Sellbird knows when to use it.', 'error'); return; }
+  if (await extrasCall('/api/library/item', 'POST', body)) { _libFile = ''; renderEmailExtras(); }
+}
+
+function libRemove(id) { extrasCall('/api/library/item/' + encodeURIComponent(id), 'DELETE'); }
+
+
+// ── The email editor (editor.js), wired to the dashboard ──
+
+edHooks.toast = (msg, kind) => showToast(msg, kind || 'error');
+edHooks.pictures = async () => {
+  if (!_extras) { const d = await api('/api/email-extras'); if (d && !d.error) _extras = d; }
+  return ((_extras && _extras.library && _extras.library.items) || []).filter(i => i.kind === 'picture');
+};
+edHooks.upload = async (input, title) => {
+  const data = await readImage(input, 1000000);
+  if (!data) return null;
+  const r = await api('/api/library/item', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({kind: 'picture', title, when: '', data})});
+  if (!(r && r.success)) { showToast((r && r.message) || 'Couldn’t add the picture.', 'error'); return null; }
+  _extras = r;
+  showToast('Added, and saved to your pictures and links.', 'success');
+  const items = r.library.items;
+  return items[items.length - 1].id;
+};
+edHooks.changed = ed => {
+  if (ed.id === 'desk-body') { deskKeep(); return; }
+  const card = ed.closest('.apv-card');
+  const warn = card && card.querySelector('.ed-warn');
+  const e = card && (_approvals && _approvals.emails || []).find(x => 'apv-' + x.id === card.id);
+  if (warn && e) warn.hidden = !edNeedsWarn(e, editorMarkup(ed));
+};
+
+// ── Send me a test ──
+
+let _testOpen = null;
+function testRow(it) {
+  if (_testOpen !== it.id) return '';
+  const last = localStorage.getItem('sellbird-test-to') || '';
+  return '<div class="test-row" id="test-row"><label class="form-label" for="test-to">Send a test of this email to</label>' +
+    '<div class="with-btn"><input class="form-input" id="test-to" type="email" autocomplete="email" value="' + escHtml(last) + '" ' +
+      'placeholder="Your address (empty: the inbox you send from)" onkeydown="if(event.key===\'Enter\'){event.preventDefault();testSend(' + jsq(it.id) + ')}">' +
+    '<button type="button" class="btn btn-primary btn-sm" id="test-go" onclick="testSend(' + jsq(it.id) + ')">Send test</button>' +
+    '<button type="button" class="btn btn-ghost btn-sm" onclick="testOpen(null)">Close</button></div>' +
+    '<p class="form-hint">It goes out exactly as ' + (it.kind === 'reply' ? 'this reply' : 'they’d get it') + ', from your inbox, with “[Test]” in front of the subject' +
+      (_desk.editing === it.id ? ', including the changes you haven’t saved' : '') + '. Nothing is approved or sent to them.</p></div>';
+}
+
+function testOpen(id) {
+  _testOpen = id;
+  if (_desk.editing) {
+    // Keep the editor as it is: only add or remove the test row.
+    const old = document.getElementById('test-row');
+    if (old) old.remove();
+    const it = _desk.items.find(x => x.id === id);
+    const acts = document.querySelector('#outbox-desk .draft[data-id="' + CSS.escape(_desk.editing) + '"] .draft-acts');
+    if (it && acts) acts.insertAdjacentHTML('afterend', testRow(it));
+  } else paintDesk();
+  const input = document.getElementById('test-to');
+  if (input) input.focus();
+}
+
+async function testSend(id) {
+  const to = (document.getElementById('test-to').value || '').trim();
+  const body = {to};
+  if (_desk.editing === id) {
+    body.subject = document.getElementById('desk-subject').value;
+    body.body = editorMarkup(document.getElementById('desk-body'));
+  }
+  const go = document.getElementById('test-go');
+  go.disabled = true; go.textContent = 'Sending…';
+  const r = await api('/api/outbox/' + encodeURIComponent(id) + '/test', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  go.disabled = false; go.textContent = 'Send test';
+  if (r && r.success) {
+    if (to) localStorage.setItem('sellbird-test-to', to);
+    showToast(r.message, 'success');
+  } else showToast((r && r.message) || 'The test didn’t send.', 'error');
+}

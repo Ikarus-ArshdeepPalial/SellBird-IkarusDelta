@@ -151,7 +151,9 @@ def style_problems(subject: str, body: str, *, kind: str = "cold", step: int = 1
     act on.
     """
     subject = subject or ""
-    body = body or ""
+    # A picture's marker is Sellbird's, not words the reader reads.
+    from sellbird.media import plain_text
+    body = plain_text(body or "")
     text = _blank(f"{subject}\n{body}", names)
     lowered = tidy(text).lower()
     reasons: list[str] = []

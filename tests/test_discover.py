@@ -191,12 +191,12 @@ async def test_budget_stops_mid_run_when_actual_exceeds_estimate(state, config, 
 
 
 @pytest.mark.asyncio
-async def test_kill_switch_stops_between_batches(state, config, register):
-    await state.set_setting("discovery_paused", "stopped by hand")
+async def test_stop_stops_between_batches(state, config, register):
+    await state.set_setting(state.STOP_KEY, '9999-12-31 00:00:00')   # Stop pressed during the run
     fake = register(FakeProvider([[biz(domain="a.com")]], per_query_cost=0.0))
     q = [D.DiscoveryQuery(term="roofer", location="Denver")]
     report = await D.run_discovery(state, config, "fake", q)
-    assert report.stopped == "paused"
+    assert report.stopped == "stopped by you"
     assert fake.calls == 0
 
 
@@ -890,11 +890,11 @@ async def test_queries_ran_reports_what_actually_executed(state, config,
 @pytest.mark.asyncio
 async def test_queries_ran_is_zero_when_stopped_before_any_fetch(state, config,
                                                                  register):
-    await state.set_setting("discovery_paused", "stopped by hand")
+    await state.set_setting(state.STOP_KEY, '9999-12-31 00:00:00')   # Stop pressed during the run
     fake = register(FakeProvider([[biz(domain="a.com")]]))
     report = await D.run_discovery(state, config, "fake",
                                    [D.DiscoveryQuery(term="roofer")])
-    assert report.stopped == "paused"
+    assert report.stopped == "stopped by you"
     assert report.queries_ran == 0
     assert report.as_dict()["queries_ran"] == 0
     assert fake.calls == 0
@@ -1211,8 +1211,8 @@ async def test_an_unmappable_term_is_reported_not_silently_skipped(
     report = await D.run_discovery(state, config, "osm",
                                    [D.DiscoveryQuery(term="widgets",
                                                      coordinate="1,2,40")])
-    assert report.found == 0
-    assert report.errors and "no category" in report.errors[0]
+    assert report.found == 0 and report.stopped == "nothing this source can search"
+    assert report.errors and "'widgets'" in report.errors[0]
 
 
 # ── business names: SERP titles are page titles, not names ──

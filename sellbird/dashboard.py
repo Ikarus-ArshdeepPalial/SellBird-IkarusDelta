@@ -47,6 +47,7 @@ PID_FILE = PROJECT_ROOT / "data" / "sellbird.pid"
 LOG_FILE = PROJECT_ROOT / "data" / "sellbird.log"
 TOKEN_FILE = PROJECT_ROOT / "data" / "dashboard-token"
 AGENT_TOKEN_FILE = PROJECT_ROOT / "data" / "agent-token"
+APPROVER_DEVICES_FILE = PROJECT_ROOT / "data" / "approver-devices"
 
 
 def _resolve_config_file() -> Path:
@@ -67,6 +68,9 @@ token_store = auth.TokenStore(TOKEN_FILE)
 agent_token_store = auth.TokenStore(AGENT_TOKEN_FILE)
 # Sign-in codes for the agent's browser pane, and the sessions they open.
 pane_sessions = auth.PaneSessions()
+# Browsers the person marked as theirs, for approving from a link (sellbird/approvals.py).
+from sellbird.approvals import ApproverDevices  # noqa: E402
+approver_devices = ApproverDevices(APPROVER_DEVICES_FILE)
 AGENT_ACCESS_KEY = "agent_access"   # 'off' cuts the agent off; anything else is on
 
 
@@ -82,9 +86,27 @@ async def _record_agent_request(method: str, path: str, status: int) -> None:
     await state.log_agent_request(method, path, status)
 
 
+AGENT_CLIENT_KEY = "agent_client"   # the last agent that called in: "Claude", "Codex", ...
+_agent_client_seen = ""
+
+
+async def _note_agent_client(name: str) -> None:
+    """Remember which agent is calling, written only when it changes."""
+    global _agent_client_seen
+    name = "".join(ch for ch in name if ch.isalnum() or ch in " -_.").strip()[:40]
+    if not name or name == _agent_client_seen:
+        return
+    state = _state()
+    await state.init_db()
+    await state.set_setting(AGENT_CLIENT_KEY, name)
+    _agent_client_seen = name
+
+
 # Innermost first: the guard (added next) sets the principal before this runs.
-app.add_middleware(agent_policy.AgentPolicy, is_off=_agent_is_off, record=_record_agent_request)
-app.add_middleware(auth.DashboardGuard, store=token_store, agent_store=agent_token_store, panes=pane_sessions)
+app.add_middleware(agent_policy.AgentPolicy, is_off=_agent_is_off, record=_record_agent_request,
+                   client_seen=_note_agent_client)
+app.add_middleware(auth.DashboardGuard, store=token_store, agent_store=agent_token_store,
+                   panes=pane_sessions, approvers=approver_devices)
 
 
 class home_middleware:
@@ -262,6 +284,21 @@ _SETUP_FIX = {
 }
 
 
+def _installed_in_running_python() -> bool:
+    """Sellbird is installed in the virtual environment running it, whatever
+    that folder is called (env, venv, .venv). The dashboard answering is itself
+    proof Sellbird runs; this asks whether it runs from an install of its own."""
+    import sys
+    from importlib import metadata
+    if sys.prefix == getattr(sys, "base_prefix", sys.prefix):
+        return False
+    try:
+        metadata.distribution("sellbird")
+    except metadata.PackageNotFoundError:
+        return False
+    return True
+
+
 @app.get("/api/setup-status")
 async def get_setup_status():
     """Check what's configured and what still needs setup."""
@@ -271,7 +308,8 @@ async def get_setup_status():
     checks.append({
         "id": "venv", "label": "Install Sellbird",
         # An installed app (pipx) has no checkout venv to make.
-        "done": (not is_checkout(PACKAGE_ROOT)) or (PACKAGE_ROOT / ".venv").is_dir(),
+        "done": (not is_checkout(PACKAGE_ROOT)) or (PACKAGE_ROOT / ".venv").is_dir()
+                or _installed_in_running_python(),
         "required": True,
         "help": "Run: python3 -m venv .venv && source .venv/bin/activate && pip install -e .",
     })
@@ -910,6 +948,172 @@ async def save_company_route(request: Request):
     return {"success": True, "message": "Saved. New emails use it from the next draft."}
 
 
+# ── Email signature and the picture and link library (sellbird/media.py) ──
+
+async def _json_body(request: Request) -> dict:
+    if not request.headers.get("content-type", "").startswith("application/json"):
+        return {}
+    try:
+        body = await request.json()
+    except Exception:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _extras_view() -> dict:
+    from sellbird import media
+    from sellbird.config import load_config
+    from sellbird.integrations.signature import signature_problem
+    config = load_config()
+    email = config.channels.email
+    sig, lib = email.signature, email.library
+    return {
+        "provider": email.provider,
+        "native": email.provider in ("gmail", "microsoft", "smtp"),
+        "sender_name": (config.persona.name or "").split(" ")[0],
+        "signature": {"logo": bool(sig.logo), "logo_preview": media.data_url(sig.logo),
+                      "width": sig.width, "link": sig.link, "alt": sig.alt, "lines": list(sig.lines),
+                      "problem": signature_problem(config)},
+        "library": {"replies": lib.replies, "follow_ups": lib.follow_ups, "max": media.MAX_ITEMS,
+                    "items": [{"id": i.id, "kind": i.kind, "title": i.title, "when": i.when,
+                               "url": i.url, "preview": media.data_url(i.file) if i.kind == "picture" else ""}
+                              for i in lib.items]},
+    }
+
+
+def _extras_saved(change, message: str):
+    from sellbird.media import edit_email_config
+    try:
+        edit_email_config(_offer_config_file(), change)
+    except ValueError as e:
+        return JSONResponse({"success": False, "message": f"Not saved: {e}."}, status_code=400)
+    except Exception as e:
+        return JSONResponse({"success": False, "message": f"Couldn't save: {e}"}, status_code=500)
+    return {"success": True, "message": message, **_extras_view()}
+
+
+@app.get("/api/email-extras")
+async def get_email_extras():
+    """Your email signature and the pictures and links Sellbird may share."""
+    try:
+        return _extras_view()
+    except Exception as e:
+        return JSONResponse({"error": f"Couldn't read your config: {e}"}, status_code=500)
+
+
+@app.post("/api/signature")
+async def save_signature(request: Request):
+    """The lines under your name, and the logo's size and link."""
+    body = await _json_body(request)
+    lines = body.get("lines")
+    if isinstance(lines, str):
+        lines = lines.splitlines()
+    lines = [" ".join(str(x).split())[:120] for x in (lines or []) if str(x).strip()][:4]
+    link = str(body.get("link") or "").strip()
+    if link and not link.lower().startswith(("http://", "https://")):
+        link = "https://" + link
+    try:
+        width = int(body.get("width") or 120)
+    except (TypeError, ValueError):
+        width = 120
+
+    def change(email):
+        sig = email.setdefault("signature", {}) or {}
+        email["signature"] = sig
+        sig.update({"lines": lines, "link": link, "width": max(16, min(600, width)),
+                    "alt": " ".join(str(body.get("alt") or "").split())[:80]})
+    return _extras_saved(change, "Saved. Every email from now on ends with it.")
+
+
+@app.post("/api/signature/logo")
+async def upload_logo(request: Request):
+    """A logo for the bottom of every email: PNG, JPEG or GIF, up to 1 MB."""
+    from sellbird import media
+    from sellbird.integrations.signature import MAX_LOGO_BYTES
+    body = await _json_body(request)
+    try:
+        data, mime = media.decode_upload(str(body.get("data") or ""), MAX_LOGO_BYTES)
+        path = media.save_file(data, mime, media.LOGO_DIR, "logo")
+    except ValueError as e:
+        return JSONResponse({"success": False, "message": f"Not saved: {e}."}, status_code=400)
+
+    def change(email):
+        sig = email.setdefault("signature", {}) or {}
+        email["signature"] = sig
+        sig["logo"] = path
+    return _extras_saved(change, "Logo saved. Every email from now on ends with it.")
+
+
+@app.delete("/api/signature/logo")
+async def remove_logo():
+    def change(email):
+        sig = email.setdefault("signature", {}) or {}
+        email["signature"] = sig
+        sig["logo"] = ""
+    return _extras_saved(change, "Logo removed.")
+
+
+@app.post("/api/library")
+async def library_settings(request: Request):
+    """Whether replies and follow-ups may use the library."""
+    body = await _json_body(request)
+
+    def change(email):
+        lib = email.setdefault("library", {}) or {}
+        email["library"] = lib
+        for key in ("replies", "follow_ups"):
+            if key in body:
+                lib[key] = bool(body[key])
+    return _extras_saved(change, "Saved.")
+
+
+@app.post("/api/library/item")
+async def library_add(request: Request):
+    """Add a picture (uploaded) or a link, with what it is and when it helps."""
+    from sellbird import media
+    body = await _json_body(request)
+    kind = "picture" if body.get("kind") == "picture" else "link"
+    title = " ".join(str(body.get("title") or "").split())[:media.MAX_TITLE]
+    when = " ".join(str(body.get("when") or "").split())[:media.MAX_WHEN]
+    if not title:
+        return JSONResponse({"success": False, "message": "Say what it is, so Sellbird knows when to use it."},
+                            status_code=400)
+    item = {"id": media.new_id(), "kind": kind, "title": title, "when": when}
+    if kind == "picture":
+        try:
+            data, mime = media.decode_upload(str(body.get("data") or ""), media.MAX_PICTURE_BYTES)
+            item["file"] = media.save_file(data, mime, media.MEDIA_DIR, "picture")
+        except ValueError as e:
+            return JSONResponse({"success": False, "message": f"Not saved: {e}."}, status_code=400)
+    else:
+        url = str(body.get("url") or "").strip()
+        if url and not url.lower().startswith(("http://", "https://")):
+            url = "https://" + url
+        if not re.match(r"https?://[^\s\"<>]+\.[^\s\"<>]+$", url):
+            return JSONResponse({"success": False, "message": "That doesn't look like a web address."},
+                                status_code=400)
+        item["url"] = url
+
+    def change(email):
+        lib = email.setdefault("library", {}) or {}
+        email["library"] = lib
+        items = lib.setdefault("items", []) or []
+        lib["items"] = items
+        if len(items) >= media.MAX_ITEMS:
+            raise ValueError(f"the library holds {media.MAX_ITEMS} at most; remove one first")
+        items.append(item)
+    return _extras_saved(change, "Added. Sellbird can use it from the next email it writes.")
+
+
+@app.delete("/api/library/item/{item_id}")
+async def library_remove(item_id: str):
+    def change(email):
+        lib = email.get("library") or {}
+        lib["items"] = [i for i in (lib.get("items") or []) if str((i or {}).get("id")) != item_id]
+        email["library"] = lib
+    return _extras_saved(change, "Removed. Emails already written keep their text; a removed picture is left out.")
+
+
 @app.post("/api/offer/propose")
 async def propose_offer(request: Request):
     """Your agent's proposed offer, waiting for you to use or dismiss it on
@@ -1099,32 +1303,123 @@ async def get_feedback(entity_type: str, entity_id: str):
 # ── Sellbird Controls ──
 
 
+# "Sellbird is working" is one switch the person sets, remembered: "on" after
+# Start (here or a Yes in the chat), "off" after Pause, "" if never started.
+# While it's on, the dashboard keeps the engine running (_keep_engine), so
+# nobody has to know there is an engine, or start it again after a restart.
+ENGINE_WANTED_KEY = "engine_wanted"
+ENGINE_PROBLEM_KEY = "engine_keep_problem"
+KEEP_EVERY = 60                # seconds between the keeper's checks
+KEEP_MAX_STARTS = 3            # restarts it may make in KEEP_WINDOW before it stops
+KEEP_WINDOW = 15 * 60          # trying and says why (an engine that exits at once)
+_keep_starts: list[float] = []
+
+
+def _autopilot_on() -> bool:
+    try:
+        from sellbird.config import load_config
+        return not load_config(str(_resolve_config_file())).channels.email.require_approval
+    except Exception:
+        return False
+
+
+def _setup_problem() -> str:
+    from sellbird import main as engine_main
+    if engine_main._needs_setup():
+        return engine_main.setup_problem() or "run `sellbird setup` in a terminal first"
+    return ""
+
+
 @app.get("/api/sellbird/status")
 async def get_sellbird_status():
-    """Check if Sellbird is currently running."""
+    """Whether Sellbird is working, whether the person wants it to, and what
+    starting it would mean (autopilot sends without asking)."""
     pid = _check_sellbird_pid()
     started = _sellbird_started_at.isoformat() if _sellbird_started_at else None
+    wanted = problem = ""
     try:
         state = _state()
         await state.init_db()
         paused = await state.get_setting("sending_paused") or ""
+        wanted = await state.get_setting(ENGINE_WANTED_KEY) or ""
+        problem = await state.get_setting(ENGINE_PROBLEM_KEY) or ""
     except Exception:
         paused = ""
-    return {"running": pid is not None, "pid": pid, "started_at": started,
-            "sending_paused": paused}
+    running = pid is not None
+    setup = "" if running else _setup_problem()
+    return {"running": running, "pid": pid, "started_at": started,
+            "sending_paused": paused, "wanted": wanted or "never",
+            "autopilot": _autopilot_on(), "setup_problem": setup,
+            "problem": "" if running else problem}
+
+
+async def _set_wanted(value: str) -> None:
+    state = _state()
+    await state.init_db()
+    await state.set_setting(ENGINE_WANTED_KEY, value)
+    await state.set_setting(ENGINE_PROBLEM_KEY, "")
+    _keep_starts.clear()
 
 
 @app.post("/api/sellbird/start")
 async def start_sellbird():
+    """Start Sellbird working, and keep it working until it's paused."""
+    if _check_sellbird_pid():
+        await _set_wanted("on")
+        return {"success": False, "message": "Sellbird is already running."}
+    out = await _launch_engine()
+    if out.get("success"):
+        await _set_wanted("on")
+    return out
+
+
+async def _keep_engine() -> str:
+    """One check: while the person wants Sellbird working and it isn't, start it.
+    Returns what it did ("", "started", "gave_up", "setup")."""
+    import time
+    state = _state()
+    await state.init_db()
+    if await state.get_setting(ENGINE_WANTED_KEY) != "on" or _check_sellbird_pid():
+        return ""
+    if await state.get_setting(ENGINE_PROBLEM_KEY):
+        return ""
+    if _setup_problem():
+        return "setup"
+    now = time.monotonic()
+    _keep_starts[:] = [t for t in _keep_starts if now - t < KEEP_WINDOW]
+    if len(_keep_starts) >= KEEP_MAX_STARTS:
+        await state.set_setting(ENGINE_PROBLEM_KEY,
+                                "Sellbird kept stopping right after it started, so it's paused. "
+                                "Set up, Engine has the log; press Start to try again.")
+        return "gave_up"
+    _keep_starts.append(now)
+    out = await _launch_engine()
+    if out.get("success"):
+        logger.info("Sellbird was meant to be working, so it was started again.")
+        return "started"
+    return ""
+
+
+async def _keeper_loop() -> None:
+    while True:
+        try:
+            await _keep_engine()
+        except Exception as e:     # never let the keeper take the dashboard down
+            logger.warning("Couldn't check whether Sellbird is working: %s", e)
+        await asyncio.sleep(KEEP_EVERY)
+
+
+async def _launch_engine() -> dict:
     """Start Sellbird's heartbeat loop as a subprocess."""
     global _sellbird_process, _sellbird_started_at
 
     if _check_sellbird_pid():
         return {"success": False, "message": "Sellbird is already running."}
-    from sellbird.main import _needs_setup
-    if _needs_setup():
+    from sellbird import main as engine_main
+    if engine_main._needs_setup():
+        problem = engine_main.setup_problem() or "run `sellbird setup` in a terminal first"
         return {"success": False,
-                "message": "Sellbird isn't set up yet. Run `sellbird setup` in a terminal first."}
+                "message": f"Sellbird isn't set up yet: {problem}."}
 
     # Ensure data dir exists
     (PROJECT_ROOT / "data").mkdir(parents=True, exist_ok=True)
@@ -1163,12 +1458,13 @@ async def start_sellbird():
 
 @app.post("/api/sellbird/stop")
 async def stop_sellbird():
-    """Stop the Sellbird subprocess."""
+    """Pause Sellbird: stop the engine, and keep it stopped until someone starts it."""
     global _sellbird_process, _sellbird_started_at
 
+    await _set_wanted("off")
     pid = _check_sellbird_pid()
     if not pid:
-        return {"success": False, "message": "Sellbird is not running."}
+        return {"success": True, "message": "Sellbird is paused."}
 
     own = _sellbird_process if _sellbird_process and _sellbird_process.pid == pid else None
 
@@ -2129,7 +2425,9 @@ _YOU = {"user", "dashboard"}
 
 
 def _agent_name() -> str:
-    """The thinking agent's name, from the brain Sellbird is set to use."""
+    """The brain's name, for before any agent has called in. Once one has, the
+    report names that agent instead (AGENT_CLIENT_KEY): Codex can be the agent
+    while Claude is the brain."""
     from sellbird.config import load_config
     try:
         cfg = load_config(str(_resolve_config_file()))
@@ -2205,7 +2503,7 @@ async def agent_report(limit: int = 12):
         datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
     off = await _agent_is_off()
     return {
-        "name": _agent_name(),
+        "name": (await state.get_setting(AGENT_CLIENT_KEY) or "") or _agent_name(),
         "chip": "off" if off else ("working" if running else ("connected" if recent else "not_connected")),
         "engine_running": running, "last_seen": last_seen,
         "day": day, "log": merged[:limit],
@@ -2877,6 +3175,39 @@ async def outbox_approve(item_id: str):
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
 
 
+async def _edit_problem(state, item: dict, subject: str, text: str) -> tuple[str, str]:
+    """(the subject to keep, why the sender would refuse this edit or '').
+
+    The sender re-checks every email before it goes out; an edit it would
+    block is refused now, while the reviewer can still fix it, instead of
+    failing quietly at send time. Content rules only: the recipient isn't
+    something an edit can change."""
+    if item.get("kind") == "reply":
+        # Gmail threads a reply by its subject: a new one would land as a
+        # fresh, unthreaded email to someone who wrote in. Only the body
+        # of a reply is editable; its stored subject is kept exactly.
+        subject = item.get("subject") or ""
+    if not subject.strip() or not text:
+        return subject, "Subject and body are both required."
+    from sellbird.gate import pre_send_check
+    checked = text
+    footer = _compliance_view()["footer"]
+    if item.get("kind") == "sequence" and footer and not text.rstrip().endswith(footer):
+        checked = text.rstrip() + "\n\n" + footer  # as the Sender will send it
+    gate = pre_send_check("reviewer@example.com", subject, checked)
+    from sellbird.email_style import style_problems
+    prospect = await state.get_prospect(item.get("prospect_id") or "")
+    names = [n for n in (getattr(prospect, "company", ""), getattr(prospect, "first_name", ""),
+                         getattr(prospect, "last_name", "")) if n]
+    style = style_problems(subject, text, shape=False, names=names,
+                           kind="reply" if item.get("kind") == "reply" else "cold")
+    if style:
+        return subject, "The sender would hold this: the email " + "; ".join(style)
+    if not gate:
+        return subject, "The sender would have blocked this: " + "; ".join(gate.reasons)
+    return subject, ""
+
+
 @app.post("/api/outbox/{item_id}/edit")
 async def outbox_edit(item_id: str, request: Request):
     """Rewrite a draft awaiting review. Never approves it."""
@@ -2896,41 +3227,9 @@ async def outbox_edit(item_id: str, request: Request):
             return JSONResponse({"success": False,
                                  "message": "Only drafts awaiting review can be edited."},
                                 status_code=409)
-        if item.get("kind") == "reply":
-            # Gmail threads a reply by its subject: a new one would land as a
-            # fresh, unthreaded email to someone who wrote in. Only the body
-            # of a reply is editable; its stored subject is kept exactly.
-            subject = item.get("subject") or ""
-        if not subject.strip() or not text:
-            return JSONResponse({"success": False,
-                                 "message": "Subject and body are both required."},
-                                status_code=400)
-        # The sender re-checks every email before it goes out; an edit it
-        # would block is refused now, while the reviewer can still fix it,
-        # instead of failing quietly at send time. Content rules only: the
-        # recipient isn't something an edit can change.
-        from sellbird.gate import pre_send_check
-        checked = text
-        footer = _compliance_view()["footer"]
-        if item.get("kind") == "sequence" and footer and not text.rstrip().endswith(footer):
-            checked = text.rstrip() + "\n\n" + footer  # as the Sender will send it
-        gate = pre_send_check("reviewer@example.com", subject, checked)
-        from sellbird.email_style import style_problems
-        prospect = await state.get_prospect(item.get("prospect_id") or "")
-        names = [n for n in (getattr(prospect, "company", ""), getattr(prospect, "first_name", ""),
-                             getattr(prospect, "last_name", "")) if n]
-        style = style_problems(subject, text, shape=False, names=names,
-                               kind="reply" if item.get("kind") == "reply" else "cold")
-        if style:
-            return JSONResponse({"success": False,
-                                 "message": "The sender would hold this: the email "
-                                            + "; ".join(style)},
-                                status_code=400)
-        if not gate:
-            return JSONResponse({"success": False,
-                                 "message": "The sender would have blocked this: "
-                                            + "; ".join(gate.reasons)},
-                                status_code=400)
+        subject, problem = await _edit_problem(state, item, subject, text)
+        if problem:
+            return JSONResponse({"success": False, "message": problem}, status_code=400)
         if not await state.edit_outbox_draft(item_id, subject, text):
             return JSONResponse({"success": False,
                                  "message": "Only drafts awaiting review can be edited."},
@@ -2942,6 +3241,72 @@ async def outbox_edit(item_id: str, request: Request):
         return {"success": True}
     except Exception as e:
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
+
+
+# A test is the email as the prospect would get it, sent to you. A few in a
+# short while at most: each one is a real send from your inbox.
+TEST_SENDS_MAX = 10
+TEST_SENDS_WINDOW = 600
+_test_sends: list[float] = []
+_EMAIL_RE = re.compile(r"^[^@\s<>\"']{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,}$")
+
+
+@app.post("/api/outbox/{item_id}/test")
+async def outbox_test(item_id: str, request: Request):
+    """Send this email, exactly as it would go out (signature, pictures, the
+    lines under a cold email), to your own address with "[Test]" in front of
+    the subject. Unsaved edits can be passed in. Approves, sends and changes
+    nothing for the prospect."""
+    import time as _time
+    from sellbird.config import compliance_footer_lines, load_config, load_env
+    from sellbird.integrations.mail_provider import get_mail_provider
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    item = await state.get_outbox_item(item_id)
+    if not item or item.get("status") not in ("pending_review", "approved"):
+        return JSONResponse({"success": False, "message": "Only an email waiting to go out can be tested."},
+                            status_code=409)
+    config = load_config()
+    to = str(body.get("to") or config.persona.email or "").strip()
+    if not _EMAIL_RE.match(to):
+        return JSONResponse({"success": False, "message": "Type the address to send the test to."},
+                            status_code=400)
+    subject = " ".join(str(body.get("subject") or item.get("subject") or "").split())
+    text = str(body.get("body") or item.get("body") or "").strip()
+    if item.get("kind") == "reply":
+        subject = item.get("subject") or subject
+    if not subject or not text:
+        return JSONResponse({"success": False, "message": "Subject and body are both required."}, status_code=400)
+    if item.get("kind") == "sequence":
+        footer = "\n".join(compliance_footer_lines(config))
+        if footer and not text.rstrip().endswith(footer):
+            text = text.rstrip() + "\n\n" + footer
+    provider = get_mail_provider(config, load_env())
+    if provider is None:
+        return JSONResponse({"success": False, "message": "A test needs Gmail, Microsoft 365 or SMTP: "
+                             "Instantly sends from its own platform."}, status_code=400)
+    if not provider.is_configured():
+        return JSONResponse({"success": False, "message": "Connect your inbox first, under Set up, Inboxes."},
+                            status_code=400)
+    now = _time.monotonic()
+    _test_sends[:] = [t for t in _test_sends if now - t < TEST_SENDS_WINDOW]
+    if len(_test_sends) >= TEST_SENDS_MAX:
+        return JSONResponse({"success": False, "message": "That's a lot of tests in a few minutes. "
+                             "Wait a little, then try again."}, status_code=429)
+    _test_sends.append(now)
+    try:
+        result = await provider.send_email(to, "[Test] " + subject, text)
+    except Exception as e:
+        logger.warning(f"Test send failed: {e}")
+        return JSONResponse({"success": False, "message": "The test didn't send. Check your inbox under "
+                             "Set up, Inboxes."}, status_code=502)
+    if not result.ok:
+        why = result.error[10:].strip() if result.error.startswith("signature:") else "check your inbox under Set up, Inboxes"
+        return JSONResponse({"success": False, "message": f"The test didn't send: {why}."}, status_code=502)
+    await state.log_action("outbox_test_sent", "dashboard", {"outbox_id": item_id, "to_email": to})
+    return {"success": True, "to": to,
+            "message": f"Test sent to {to}. Check your inbox, and your spam folder too."}
 
 
 # A hand send is only offered to someone Sellbird could still email: never to
@@ -3061,6 +3426,49 @@ async def _sellbird_sent_to(prospect_id: str) -> bool:
 
 def _refuse(message: str, code: int = 409):
     return JSONResponse({"success": False, "message": message}, status_code=code)
+
+
+# ── Clear business and people data (Engine page) ──
+# For testing: empties companies, people and what hangs off them; leaves
+# sellbird.yaml, settings, signals, inboxes and the never-email list alone.
+# Yours alone (never the agent or a pane it opened), only while nothing is
+# running, and only with the word typed back.
+
+@app.get("/api/data/clear")
+async def clear_data_preview(request: Request):
+    """How many rows Clear data would delete, per table."""
+    refused = _yours_alone(request)
+    if refused:
+        return refused
+    state = _state()
+    await state.init_db()
+    counts = await state.clearable_counts()
+    return {"counts": counts, "total": sum(counts.values())}
+
+
+@app.post("/api/data/clear")
+async def clear_data(request: Request):
+    """Delete all business and people data: {"confirm": "clear"}."""
+    refused = _yours_alone(request)
+    if refused:
+        return refused
+    body = await _json_body(request)
+    if str(body.get("confirm") or "").strip().lower() != "clear":
+        return _refuse('Type "clear" to confirm.', 400)
+    if _check_sellbird_pid():
+        return _refuse("Stop Sellbird first, then clear the data.")
+    state = _state()
+    await state.init_db()
+    from sellbird import progress
+    if (await progress.overview(state))["running"]:
+        return _refuse("A search or website reading is still running. Stop it or let it finish first.")
+    sending = await query_db("SELECT COUNT(*) AS n FROM outbox WHERE status = 'sending'")
+    if sending and sending[0]["n"]:
+        return _refuse("An email is being sent right now. Try again in a minute.")
+    deleted = await state.clear_business_data()
+    total = sum(deleted.values())
+    await state.log_action("data_cleared", "dashboard", {"deleted": deleted, "total": total})
+    return {"success": True, "deleted": deleted, "total": total}
 
 
 @app.post("/api/prospects/{prospect_id}/sent")
@@ -3424,6 +3832,127 @@ async def set_conversation_status(convo_id: str, request: Request):
     return {"success": True, "status": status}
 
 
+def _plural(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
+@app.get("/api/brief")
+async def get_brief(hours: int = 24):
+    """"Anything for me?" in one answer: what happened in the last ``hours``,
+    what waits for the person, and any long job going. Read-only; the agent's
+    daily_brief tool adds one approval link for everything waiting."""
+    from sellbird import progress
+    from sellbird import standing_orders as so
+    from sellbird.state import HELD_FOR_REVIEW
+    hours = max(1, min(24 * 14, int(hours)))
+    since = f"-{hours} hours"
+    state = _state()
+    await state.init_db()
+
+    async def count(sql: str, *params) -> int:
+        return await _scalar(sql, params)
+    done = {
+        "companies_found": await count(
+            "SELECT COUNT(*) FROM companies WHERE created_at >= datetime('now', ?)", since),
+        "people_found": await count(
+            "SELECT COUNT(*) FROM prospects WHERE created_at >= datetime('now', ?)", since),
+        "emails_written": await count(
+            "SELECT COUNT(*) FROM outbox WHERE created_at >= datetime('now', ?)", since),
+        "emails_sent": await count(
+            "SELECT COUNT(*) FROM outbox WHERE status = 'sent' AND sent_at >= datetime('now', ?)", since),
+        "replies": await count(
+            "SELECT COUNT(*) FROM conversations WHERE created_at >= datetime('now', ?)", since),
+        "meetings": await count(
+            "SELECT COUNT(*) FROM meetings WHERE status = 'booked' AND created_at >= datetime('now', ?)", since),
+    }
+    emails = await count("SELECT COUNT(*) FROM outbox WHERE status = 'pending_review'")
+    held = await count("SELECT COUNT(*) FROM outbox WHERE status = 'pending_review' AND error LIKE ?",
+                       HELD_FOR_REVIEW + "%")
+    try:
+        searches = sum(1 for r in await so.list_requests(state) if r.get("status") == "pending")
+    except Exception:
+        searches = 0
+    waiting = {"emails": emails, "held": held, "searches": searches, "total": emails + searches}
+    try:
+        jobs = await progress.overview(state, limit=5)
+    except Exception:
+        jobs = {"running": [], "stopped": [], "summary": ""}
+
+    when = "today" if hours == 24 else f"in the last {hours} hours"
+    parts = [_plural(done["companies_found"], "company found", "companies found"),
+             _plural(done["people_found"], "person found", "people found"),
+             _plural(done["emails_written"], "email written", "emails written"),
+             _plural(done["emails_sent"], "sent", "sent"),
+             _plural(done["replies"], "reply", "replies")]
+    if done["meetings"]:
+        parts.append(_plural(done["meetings"], "meeting booked", "meetings booked"))
+    lines = [f"{when[:1].upper()}{when[1:]}: " + ", ".join(parts) + "."
+             if any(done.values()) else f"Nothing new {when}."]
+    if waiting["total"]:
+        what = []
+        if emails:
+            what.append(_plural(emails, "email", "emails")
+                        + (f" ({held} held for a look)" if held else ""))
+        if searches:
+            what.append(_plural(searches, "search", "searches"))
+        lines.append("Waiting for you: " + " and ".join(what) + ".")
+    else:
+        lines.append("Nothing is waiting for you.")
+    if jobs["running"] or jobs["stopped"]:
+        lines.append(jobs["summary"])
+    return {"hours": hours, "done": done, "waiting": waiting,
+            "running": jobs["running"], "stopped": jobs["stopped"], "summary": " ".join(lines)}
+
+
+@app.get("/api/approvals")
+async def get_approvals():
+    """Everything waiting for the person's yes, in one list: emails (cold,
+    replies, answers to leads), searches outside standing orders, social
+    posts, texts, the offer the agent proposed, and terms it proposed to
+    watch. Read-only: each is approved through the route it always had, so
+    every check stays where it was. Signals aren't here: they are setup."""
+    from sellbird import approvals as ap
+    from sellbird import standing_orders as so
+    from sellbird.offer import PROPOSED_KEY
+    state = _state()
+    await state.init_db()
+
+    emails = []
+    for item in await state.get_outbox(status="pending_review", limit=200):
+        prospect = await state.get_prospect(item.get("prospect_id") or "")
+        name = " ".join(n for n in (getattr(prospect, "first_name", ""),
+                                    getattr(prospect, "last_name", "")) if n)
+        emails.append({
+            "id": item["id"], "kind": item.get("kind"), "step": item.get("step"),
+            "to": item.get("to_email", ""), "name": name,
+            "company": getattr(prospect, "company", "") or "",
+            "subject": item.get("subject", ""), "body": item.get("body", ""),
+            "held": ap.held_reason(item), "editable_subject": item.get("kind") != "reply",
+        })
+    try:
+        searches = [{k: r.get(k) for k in ("id", "provider_label", "queries", "estimate", "reason", "by")}
+                    for r in await so.list_requests(state) if r.get("status") == "pending"]
+    except Exception:
+        searches = []
+    posts = [{"id": p["id"], "platform": p.get("platform", ""), "body": p.get("body", ""),
+              "media_note": p.get("media_note", ""), "playbook": p.get("playbook", "")}
+             for p in await state.get_social_posts("pending_review")]
+    texts = [{"id": x["id"], "phone": x.get("phone", ""), "body": x.get("body", ""),
+              "name": " ".join(n for n in (x.get("first_name"), x.get("last_name")) if n),
+              "company": x.get("company") or ""}
+             for x in await state.get_texts("pending_review") if x.get("direction") != "inbound"]
+    try:
+        offer = json.loads(await state.get_setting(PROPOSED_KEY) or "null")
+    except (TypeError, ValueError):
+        offer = None
+    watches = [{"id": w["id"], "term": w.get("term", ""), "kind": w.get("kind", "")}
+               for w in await state.get_mention_watches()
+               if not w.get("active") and (w.get("added_by") or "") == "agent"]
+    total = len(emails) + len(searches) + len(posts) + len(texts) + len(watches) + (1 if offer else 0)
+    return {"total": total, "emails": emails, "searches": searches, "posts": posts,
+            "texts": texts, "offer": offer, "watches": watches}
+
+
 @app.get("/api/trend")
 async def get_trend(days: int = 14, tz: int = 0):
     """Daily counts for the last `days` days in the viewer's time zone
@@ -3721,6 +4250,21 @@ _discovery_report: dict | None = None
 _discovery_kind = "discover"   # or "profile": reading sites has no stop switch
 
 
+async def _running_line(state) -> dict | None:
+    """The run going now, for the progress bar: its line ("Reading websites:
+    5 of 19 websites, ..."), name, done, total and percent. None when idle."""
+    from sellbird import progress
+    try:
+        running = (await progress.overview(state, limit=5))["running"]
+    except Exception:
+        return None
+    if not running:
+        return None
+    r = running[0]
+    return {k: r.get(k) for k in ("line", "name", "stage", "done", "total", "percent", "eta_text", "note",
+                                  "by_engine")}
+
+
 def _discovery_queries(body: dict, config):
     from sellbird.collectors.discover import build_queries, preset_problem
 
@@ -3746,13 +4290,24 @@ async def get_discovery_providers():
 
         state = _state()
         await state.init_db()
+        from sellbird.collectors.discover import build_queries, split_searchable
+        from sellbird.config import load_config
+        try:
+            wanted = build_queries(load_config())
+        except Exception:
+            wanted = []
+        menu = provider_menu(load_env().model_dump())
+        # Whether each source can search what the person sells to, so the
+        # dropdowns mark (and never pick by default) one that can only fail.
+        for p in menu:
+            p["can_search"] = not wanted or bool(split_searchable(p["key"], wanted)[0])
         return {
-            "providers": provider_menu(load_env().model_dump()),
+            "providers": menu,
             "default": DEFAULT_PROVIDER,
             "selected": await state.get_setting("discovery_provider") or DEFAULT_PROVIDER,
-            "paused": await state.get_setting("discovery_paused"),
             "running": bool(_discovery_task and not _discovery_task.done()),
             "running_kind": _discovery_kind,
+            "progress": await _running_line(state),
             "unprofiled": await state.count_companies_needing_profile(),
             "last_report": _discovery_report,
         }
@@ -3778,8 +4333,15 @@ async def estimate_discovery(request: Request):
             queries = _discovery_queries(body, load_config())
         except ValueError as e:
             return JSONResponse({"error": str(e)}, status_code=400)
+        from sellbird.collectors.discover import cant_search_message, split_searchable
+        queries, skipped = split_searchable(provider, queries)
+        if skipped and not queries:
+            return JSONResponse({"error": cant_search_message(provider, skipped, True)},
+                                status_code=400)
         return {
             "provider": provider,
+            "skipped": skipped,
+            "skipped_message": cant_search_message(provider, skipped, False) if skipped else "",
             "queries": [q.keyword() for q in queries],
             "query_count": len(queries),
             "estimated_cost": round(estimate_cost(provider, queries), 4),
@@ -3787,6 +4349,46 @@ async def estimate_discovery(request: Request):
         }
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
+
+
+@app.post("/api/discover/plan")
+async def plan_discovery(request: Request):
+    """The calculator: what finding N new companies takes (searches, cost) and
+    which of the person's limits it would go past. Runs nothing."""
+    from sellbird import standing_orders as so
+    from sellbird.collectors.discover import PROVIDERS, cant_search_message
+    from sellbird.config import load_config
+    body = await _json_body(request)
+    provider = str(body.get("provider") or "")
+    if provider not in PROVIDERS:
+        return JSONResponse({"error": f"unknown provider {provider!r}"}, status_code=400)
+    cities = body.get("cities") if isinstance(body.get("cities"), list) else []
+    try:
+        plan = so.plan_for_count(load_config(), provider, int(body.get("count") or 100),
+                                 cities, str(body.get("preset") or ""))
+    except (so.OrdersError, ValueError) as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    state = _state()
+    await state.init_db()
+    room = await _room_today(state)
+    return {
+        "provider": provider, "count": plan["count"],
+        "query_count": len(plan["queries"]), "queries": [q.keyword() for q in plan["queries"]],
+        "per_search": plan["per_search"], "depth": plan["depth"],
+        "estimated_cost": plan["estimate"], "free": PROVIDERS[provider].estimate(plan["queries"]) == 0,
+        "most": plan["most"], "skipped": plan["skipped"],
+        "skipped_message": cant_search_message(provider, plan["skipped"], False) if plan["skipped"] else "",
+        **room, "over_limit": plan["count"] > room["new_left_today"],
+    }
+
+
+async def _room_today(state) -> dict:
+    """How many new companies today still has room for, under the person's limit."""
+    from sellbird import standing_orders as so
+    orders = await so.load(state)
+    new_today = await state.count_new_companies_today()
+    return {"per_day": orders.max_new_companies_per_day, "new_today": new_today,
+            "new_left_today": max(0, orders.max_new_companies_per_day - new_today)}
 
 
 @app.post("/api/discover/run")
@@ -3813,43 +4415,656 @@ async def start_discovery(request: Request):
                                  "message": f"unknown provider {provider!r}"},
                                 status_code=400)
 
+        from sellbird import standing_orders as so
+        from sellbird.collectors.discover import cant_search_message
         config = load_config()
-        try:
-            queries = _discovery_queries(body, config)
-        except ValueError as e:
-            return JSONResponse({"success": False, "message": str(e)}, status_code=400)
-        max_spend = float(body.get("max_spend") or 1.0)
-
         state = _state()
         await state.init_db()
+        room = await _room_today(state)
+        count = int(body.get("count") or room["new_left_today"] or 0)
+        # Today's limit is checked before anything starts: a run never quietly
+        # finds fewer than the person asked for because of it.
+        if count <= 0 or count > room["new_left_today"]:
+            return JSONResponse({"success": False, "over_limit": True, **room,
+                                 "message": so.over_limit_message(max(count, 1), room["new_left_today"],
+                                                                  room["per_day"], to_agent=False)},
+                                status_code=409)
+        cities = body.get("cities") if isinstance(body.get("cities"), list) else []
+        try:
+            plan = so.plan_for_count(config, provider, count, cities, str(body.get("preset") or ""))
+        except (so.OrdersError, ValueError) as e:
+            return JSONResponse({"success": False, "message": str(e)}, status_code=400)
+        # Spending stops a little over the estimate the person saw, never more.
+        max_spend = round(plan["estimate"] * so.APPROVED_SPEND_MARGIN, 4)
         await state.set_setting("discovery_provider", provider)
-        await state.set_setting("discovery_paused", "")
-
-        global _discovery_kind
-        _discovery_kind = "discover"
-
-        async def _go():
-            global _discovery_report
-            try:
-                # Discovery chains straight into profiling: reading the sites
-                # is free, and it is what makes the results worth anything.
-                result = await run_prospecting(state, config, provider, queries,
-                                               max_spend=max_spend)
-                _discovery_report = {
-                    **(result.discover or {}),
-                    "profiled_companies": result.profiled_companies,
-                    "profile_observations": result.profile_observations,
-                    "errors": result.errors,
-                }
-            except Exception as exc:
-                logger.exception("discovery run failed")
-                _discovery_report = {"errors": [str(exc)], "stopped": "failed"}
-
-        _discovery_report = None
-        _discovery_task = asyncio.create_task(_go())
-        return {"success": True, "queries": len(queries)}
+        _launch_discovery(state, config, provider, plan["queries"], max_spend, max_new=count)
+        skipped = plan["skipped"]
+        return {"success": True, "queries": len(plan["queries"]), "count": count,
+                "max_spend": max_spend, "skipped": skipped,
+                "skipped_message": cant_search_message(provider, skipped, False) if skipped else ""}
     except Exception as e:
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
+
+
+def _discovery_busy() -> bool:
+    return bool(_discovery_task and not _discovery_task.done())
+
+
+def _launch_discovery(state, config, provider: str, queries, max_spend: float, *,
+                      max_new: int | None = None, started_by: str = "", also=()) -> None:
+    """Start a run in the background: every route that starts one comes here."""
+    global _discovery_task, _discovery_report, _discovery_kind
+    from sellbird.pipeline import run_prospecting
+
+    _discovery_kind = "discover"
+
+    async def _go():
+        global _discovery_report
+        try:
+            # Discovery chains straight into profiling: reading the sites
+            # is free, and it is what makes the results worth anything.
+            result = await run_prospecting(state, config, provider, queries,
+                                           max_spend=max_spend, max_new_companies=max_new,
+                                           started_by=started_by, also=also)
+            _discovery_report = {
+                **(result.discover or {}),
+                "profiled_companies": result.profiled_companies,
+                "profile_observations": result.profile_observations,
+                "errors": result.errors,
+                **({"target": max_new} if max_new else {}),
+                **({"started_by": started_by} if started_by else {}),
+            }
+        except Exception as exc:
+            logger.exception("discovery run failed")
+            _discovery_report = {"errors": [str(exc)], "stopped": "failed"}
+
+    _discovery_report = None
+    _discovery_task = asyncio.create_task(_go())
+
+
+# ── Standing orders: what Sellbird may find on its own (sellbird/standing_orders.py) ──
+
+
+@app.get("/api/standing-orders")
+async def get_standing_orders():
+    """The limits, the room left in them, and searches waiting for the person."""
+    from sellbird import standing_orders as so
+    state = _state()
+    await state.init_db()
+    try:
+        return await so.status(state)
+    except Exception as e:
+        logger.exception("standing orders status failed")
+        return {"error": str(e)}
+
+
+@app.post("/api/standing-orders")
+async def set_standing_orders(request: Request):
+    """Turn standing orders on or off, or change them. Yours alone: neither
+    the agent nor a pane it opened can widen what Sellbird does without you."""
+    from sellbird import standing_orders as so
+    refused = _yours_alone(request)
+    if refused:
+        return refused
+    body = await _json_body(request)
+    if "enabled" not in body:
+        return _refuse("Send the auto-search settings as a JSON object with \"enabled\".", 400)
+    state = _state()
+    await state.init_db()
+    try:
+        orders = await so.save(state, body, "dashboard")
+    except so.OrdersError as e:
+        return _refuse(str(e), 400)
+    return {"success": True, "orders": orders.as_dict()}
+
+
+@app.post("/api/discover/agent-run")
+async def agent_run_discovery(request: Request):
+    """The agent asks for a search. Inside the person's standing orders it
+    starts; outside them it becomes a request the person answers; with the
+    orders off it is refused. Nothing here can change the orders."""
+    from sellbird import standing_orders as so
+    from sellbird.config import load_config, load_env
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    orders = await so.load(state)
+    if not orders.enabled or not orders.agent_may_start:
+        return _refuse("Auto-search doesn't let the agent start searches. The person turns it "
+                       "on under Set up, Limits and rules, Auto-search (or `sellbird orders --on`).", 403)
+    env = load_env().model_dump()
+    order = await so.source_order(state, orders, env)
+    named = str(body.get("provider") or "")
+    provider = named or (order[0] if order else "")
+    if not provider:
+        return _refuse("None of the sources allowed in auto-search is set up in .env.", 409)
+    if not named:
+        # The first allowed source that can search what the person sells to.
+        from sellbird.collectors.discover import build_queries, split_searchable
+        try:
+            wanted = build_queries(load_config(), preset=str(body.get("preset") or ""))
+        except Exception:
+            wanted = []
+        provider = next((p for p in order if split_searchable(p, wanted)[0]), provider)
+    if _discovery_busy() or await state.discovery_running():
+        return _refuse("A search is already running. Ask again when it has finished.", 409)
+    config = load_config()
+    by = so.BY_AGENT
+    cities = body.get("cities") if isinstance(body.get("cities"), list) else []
+    try:
+        count = max(0, int(body.get("count") or 0))
+    except (TypeError, ValueError):
+        count = 0
+    decision = await so.decide(state, config, orders, provider, by, env,
+                               cities=cities, preset=str(body.get("preset") or ""), count=count)
+    if decision.action == "refuse":
+        return _refuse(decision.reason, 403)
+    if decision.action == "request":
+        entry = await so.add_request(state, decision, by)
+        # Hand the person a link to approve it in one tap, not a place to go.
+        from sellbird import approvals
+        link = await approvals.create_link(state, "agent")
+        url = f"http://{request.headers.get('host') or '127.0.0.1:5555'}/approve#ref={link['ref']}" if link else ""
+        return {"success": True, "started": False, "requested": entry["id"],
+                "reason": decision.reason, "approval_url": url,
+                "message": ("This search waits for the person's approval. Give them approval_url as a "
+                            "link: they approve it there in one tap (it also lists any emails waiting). "
+                            "It is also on their dashboard: Today, Review all here.")}
+    plan = decision.plan
+    await state.log_action("discovery_started", by, {
+        "provider": provider, "queries": len(plan.queries), "estimate": plan.estimate})
+    also = [p for p in order if p != provider]
+    _launch_discovery(state, config, provider, plan.queries, decision.max_spend,
+                      max_new=decision.max_new, started_by=so.BY_AGENT, also=also)
+    return {"success": True, "started": True, "provider": provider, "then": also,
+            "queries": len(plan.queries), "estimate": plan.estimate, "skipped": plan.skipped,
+            "max_new_companies": decision.max_new,
+            "message": "Searching " + ", then ".join(so._label(p) for p in [provider, *also])
+                       + f", up to {decision.max_new} new companies. It moves to the next "
+                         "source while there is room under today's limit."}
+
+
+@app.post("/api/discover/requests/{request_id}/{answer}")
+async def answer_discovery_request(request_id: str, answer: str, request: Request):
+    """Approve (and start) or turn down a search standing orders didn't
+    cover. Approving spends money, so it is yours alone; turning one down
+    only takes reach away."""
+    from sellbird import standing_orders as so
+    if answer not in ("approve", "reject"):
+        return _refuse("Answer approve or reject.", 404)
+    if answer == "approve":
+        refused = _yours_alone(request)
+        if refused:
+            return refused
+        if _discovery_busy():
+            return _refuse("A search is already running. Approve this one when it has finished.", 409)
+    state = _state()
+    await state.init_db()
+    try:
+        if answer == "reject":
+            await so.answer_request(state, request_id, False, "dashboard")
+            return {"success": True, "status": "rejected"}
+        return await _approve_discovery_request(state, request_id)
+    except so.OrdersError as e:
+        return _refuse(str(e), 409)
+
+
+async def _approve_discovery_request(state, request_id: str, by: str = "dashboard") -> dict:
+    """Approve a waiting search and start it. Callers have checked that the
+    person is asking (_yours_alone, or a remembered browser) and that no run
+    is going. Raises OrdersError when it isn't waiting any more."""
+    from sellbird import standing_orders as so
+    from sellbird.config import load_config
+    config = load_config()
+    pending = next((r for r in await so.list_requests(state) if r.get("id") == request_id), None)
+    if pending is None or pending.get("status") != "pending":
+        raise so.OrdersError("That request isn't waiting any more.")
+    plan, cap, max_new = so.approved_run_args(config, pending)
+    entry = await so.answer_request(state, request_id, True, by)
+    # After the approved source, the other allowed ones, inside the amount
+    # approved: in practice the free ones (a paid one over what's left refuses).
+    from sellbird.config import load_env
+    order = await so.source_order(state, await so.load(state), load_env().model_dump())
+    _launch_discovery(state, config, entry["provider"], plan.queries, cap, max_new=max_new,
+                      started_by=so.BY_REQUEST, also=[p for p in order if p != entry["provider"]])
+    return {"success": True, "status": "approved", "queries": len(plan.queries), "max_spend": cap,
+            "max_new_companies": max_new}
+
+
+# ── Approve from a link (sellbird/approvals.py) ──
+#
+# The agent may make a link; only a remembered browser (or the person's own
+# dashboard sign-in) may approve through one. The guard sets principal
+# "approver" for a remembered browser, and only on /api/approve/ routes.
+
+NOT_REMEMBERED = ("Open this link in a browser you've opened your Sellbird dashboard in. For a "
+                  "new browser, open your dashboard link (sellbird dashboard) there once.")
+
+
+def _approver_only(request: Request):
+    if getattr(request.state, "principal", "") not in ("approver", "user"):
+        return _refuse(NOT_REMEMBERED, 403)
+    return None
+
+
+@app.get("/approve", response_class=HTMLResponse)
+async def approve_page():
+    return (WEB_DIR / "approve.html").read_text(encoding="utf-8")
+
+
+@app.post("/api/approval-links")
+async def make_approval_link(request: Request):
+    """A link to everything waiting for the person. The agent may make one:
+    the link approves nothing by itself."""
+    from sellbird import approvals
+    state = _state()
+    await state.init_db()
+    by = "agent" if getattr(request.state, "principal", "") == "agent" else "dashboard"
+    link = await approvals.create_link(state, by)
+    if link is None:
+        return {"success": True, "empty": True, "message": "Nothing is waiting for approval."}
+    host = request.headers.get("host") or "127.0.0.1:5555"
+    remembered = len(approver_devices.listing())
+    return {
+        "success": True, "url": f"http://{host}/approve#ref={link['ref']}",
+        "emails": len(link["outbox_ids"]), "searches": len(link["request_ids"]),
+        "expires_at": link["expires_at"], "remembered_browsers": remembered,
+        "note": ("Opens in the browser the person approves with." if remembered else
+                 "No browser can approve yet: the person opens their own dashboard link "
+                 "(sellbird dashboard) in their browser once, and it's remembered."),
+    }
+
+
+@app.get("/api/approver")
+async def get_approver_browsers():
+    """Which browsers may approve from a link."""
+    return {"browsers": approver_devices.listing()}
+
+
+@app.get("/api/approve/this-browser")
+async def approver_this_browser(request: Request):
+    """Whether this browser is a remembered one. Under /api/approve/ because
+    that is the only path its cookie is sent to. (Before /api/approve/{ref}.)"""
+    from sellbird import approvals
+    cookie = approvals.cookie_from(request.headers.getlist("cookie"))
+    return {"remembered": approver_devices.check(cookie)}
+
+
+@app.post("/api/approver/remember")
+async def remember_approver_browser(request: Request):
+    """Mark this browser as one the person approves with. Yours alone: a pane
+    the agent opened, or the agent, must never become an approver."""
+    from sellbird import approvals
+    refused = _yours_alone(request)
+    if refused:
+        return refused
+    token = approver_devices.register(request.headers.get("user-agent", ""))
+    state = _state()
+    await state.init_db()
+    await state.set_setting(APPROVER_AUTO_KEY, "on")
+    await state.log_action("approver_browser_added", "dashboard", {})
+    response = JSONResponse({"success": True, "browsers": len(approver_devices.listing())})
+    response.headers.append("set-cookie", approvals.cookie_header(token))
+    return response
+
+
+# A browser the person opens their own dashboard in is remembered by itself,
+# so an approval link works there in one click. Never a pane the agent opened
+# (_yours_alone), and not after "Forget all" until they remember one by hand.
+APPROVER_AUTO_KEY = "approver_auto"
+
+
+@app.post("/api/approver/auto")
+async def auto_remember_approver_browser(request: Request):
+    """Called by the dashboard on load when this browser isn't remembered yet."""
+    from sellbird import approvals
+    if getattr(request.state, "principal", "") != "user":
+        return {"success": True, "remembered": False}
+    state = _state()
+    await state.init_db()
+    if (await state.get_setting(APPROVER_AUTO_KEY) or "") == "off":
+        return {"success": True, "remembered": False}
+    token = approver_devices.register(request.headers.get("user-agent", ""))
+    await state.log_action("approver_browser_added", "dashboard", {"auto": True})
+    response = JSONResponse({"success": True, "remembered": True})
+    response.headers.append("set-cookie", approvals.cookie_header(token))
+    return response
+
+
+@app.post("/api/approver/forget")
+async def forget_approver_browsers(request: Request):
+    """Forget every remembered browser. Takes reach away, so a pane may too."""
+    from sellbird import approvals
+    if getattr(request.state, "principal", "") not in ("user", "pane"):
+        return _refuse("Only you can do this, from your dashboard.", 403)
+    n = approver_devices.forget_all()
+    state = _state()
+    await state.init_db()
+    await state.set_setting(APPROVER_AUTO_KEY, "off")
+    await state.log_action("approver_browsers_forgotten", "dashboard", {"count": n})
+    response = JSONResponse({"success": True, "forgotten": n})
+    response.headers.append("set-cookie", approvals.clear_cookie_header())
+    return response
+
+
+async def _link_or_refuse(state, ref: str):
+    from sellbird import approvals
+    link = await approvals.get_link(state, ref)
+    if link is None:
+        return None, _refuse("This link has expired or doesn't exist. Ask for a new one.", 404)
+    return link, None
+
+
+@app.get("/api/approve/{ref}")
+async def approve_link_view(ref: str, request: Request):
+    from sellbird import approvals
+    refused = _approver_only(request)
+    if refused:
+        return refused
+    state = _state()
+    await state.init_db()
+    link, refused = await _link_or_refuse(state, ref)
+    if refused:
+        return refused
+    return {"success": True, **await approvals.link_view(state, link), "pictures": _link_pictures()}
+
+
+@app.post("/api/approve/{ref}/pictures")
+async def approve_link_add_picture(ref: str, request: Request):
+    """Upload a picture to the library from an approval-link page (the
+    person's own remembered browser, with a live link). Pictures only: the
+    same checks and limits as the dashboard's upload."""
+    refused = _approver_only(request)
+    if refused:
+        return refused
+    state = _state()
+    await state.init_db()
+    link, refused = await _link_or_refuse(state, ref)
+    if refused:
+        return refused
+    body = await _json_body(request)
+    if body.get("kind") != "picture":
+        return _refuse("Only pictures can be added here.", 400)
+    out = await library_add(request)
+    if isinstance(out, dict) and out.get("success"):
+        await state.log_action("library_picture_added", "dashboard", {"via": "link"})
+        items = (out.get("library") or {}).get("items") or []
+        added = items[-1]["id"] if items else ""
+        return {"success": True, "id": added, "pictures": _link_pictures()}
+    return out
+
+
+def _link_pictures() -> list:
+    """The library's pictures, for the editor on an approval-link page: read
+    only (the link can't add or change them)."""
+    from sellbird import media
+    from sellbird.config import load_config
+    try:
+        return [{"id": i.id, "title": i.title, "preview": media.data_url(i.file)}
+                for i in media.items(load_config()) if i.kind == "picture"]
+    except Exception:
+        return []
+
+
+async def _approve_one(state, item: dict, fingerprint_sent: str) -> str:
+    """Approve one email from a link if it is still what the person read.
+    Returns '' on success, else why not."""
+    from sellbird import approvals
+    if item.get("status") != "pending_review":
+        return "This email isn't waiting any more."
+    if fingerprint_sent != approvals.fingerprint(item):
+        return "This email changed since you opened the page. Reload to read it again."
+    if not await state.approve_outbox_exact(item["id"], item.get("to_email", ""),
+                                            item.get("subject", ""), item.get("body", "")):
+        return "This email changed or was answered meanwhile. Reload to see it as it is now."
+    await state.log_action("outbox_approved", "dashboard", {
+        "outbox_id": item["id"], "to_email": item.get("to_email", ""), "via": "link"})
+    return ""
+
+
+@app.post("/api/approve/{ref}/emails/{item_id}")
+async def approve_link_email(ref: str, item_id: str, request: Request):
+    """approve | reject | edit (edit approves the edited text)."""
+    from sellbird import approvals
+    refused = _approver_only(request)
+    if refused:
+        return refused
+    body = await _json_body(request)
+    action = body.get("action")
+    if action not in ("approve", "reject", "edit"):
+        return _refuse("Answer approve, reject or edit.", 400)
+    state = _state()
+    await state.init_db()
+    link, refused = await _link_or_refuse(state, ref)
+    if refused:
+        return refused
+    if item_id not in link["outbox_ids"]:
+        return _refuse("That email isn't part of this link.", 404)
+    item = await state.get_outbox_item(item_id)
+    if not item:
+        return _refuse("That email no longer exists.", 404)
+    sent_fp = str(body.get("fingerprint") or "")
+
+    if action == "reject":
+        if item.get("status") != "pending_review" or sent_fp != approvals.fingerprint(item):
+            return _refuse("This email changed or was answered meanwhile. Reload the page.", 409)
+        await state.reject_outbox_item(item_id)
+        await state.log_action("outbox_rejected", "dashboard", {"outbox_id": item_id, "via": "link"})
+        return {"success": True, "status": "rejected"}
+
+    if action == "edit":
+        if item.get("status") != "pending_review" or sent_fp != approvals.fingerprint(item):
+            return _refuse("This email changed or was answered meanwhile. Reload the page.", 409)
+        subject, problem = await _edit_problem(state, item, str(body.get("subject") or "").strip(),
+                                               str(body.get("body") or "").strip())
+        if problem:
+            return _refuse(problem, 400)
+        text = str(body.get("body") or "").strip()
+        if not await state.edit_outbox_draft(item_id, subject, text):
+            return _refuse("This email isn't waiting any more.", 409)
+        await state.log_action("outbox_edited", "dashboard", {
+            "outbox_id": item_id, "to_email": item.get("to_email", ""), "via": "link",
+            "old_subject": item.get("subject", ""), "old_body": item.get("body", "")})
+        item = await state.get_outbox_item(item_id) or {}
+        # What they typed is what they read: approve exactly that text.
+        sent_fp = approvals.fingerprint({**item, "subject": subject, "body": text})
+
+    problem = await _approve_one(state, item, sent_fp)
+    if problem:
+        return _refuse(problem, 409)
+    return {"success": True, "status": "approved"}
+
+
+@app.post("/api/approve/{ref}/all")
+async def approve_link_all(ref: str, request: Request):
+    """Approve every email on the page the person read, as they read it.
+    Emails held for a look (a link to another site, a leak) are skipped:
+    those are approved one at a time."""
+    from sellbird import approvals
+    refused = _approver_only(request)
+    if refused:
+        return refused
+    body = await _json_body(request)
+    prints = body.get("fingerprints")
+    if not isinstance(prints, dict) or not prints:
+        return _refuse("Send the fingerprints of the emails you read.", 400)
+    state = _state()
+    await state.init_db()
+    link, refused = await _link_or_refuse(state, ref)
+    if refused:
+        return refused
+    approved, skipped = 0, []
+    for item_id, fp in prints.items():
+        item = await state.get_outbox_item(str(item_id)) if item_id in link["outbox_ids"] else None
+        if not item:
+            skipped.append({"id": item_id, "why": "Not part of this link."})
+            continue
+        if approvals.held_reason(item):
+            skipped.append({"id": item_id, "why": "Held for a look: approve it on its own."})
+            continue
+        problem = await _approve_one(state, item, str(fp))
+        if problem:
+            skipped.append({"id": item_id, "why": problem})
+        else:
+            approved += 1
+    return {"success": True, "approved": approved, "skipped": skipped}
+
+
+@app.post("/api/approve/{ref}/searches/{request_id}")
+async def approve_link_search(ref: str, request_id: str, request: Request):
+    from sellbird import standing_orders as so
+    refused = _approver_only(request)
+    if refused:
+        return refused
+    action = (await _json_body(request)).get("action")
+    if action not in ("approve", "reject"):
+        return _refuse("Answer approve or reject.", 400)
+    state = _state()
+    await state.init_db()
+    link, refused = await _link_or_refuse(state, ref)
+    if refused:
+        return refused
+    if request_id not in link["request_ids"]:
+        return _refuse("That search isn't part of this link.", 404)
+    try:
+        if action == "reject":
+            await so.answer_request(state, request_id, False, "dashboard")
+            return {"success": True, "status": "rejected"}
+        if _discovery_busy():
+            return _refuse("A search is already running. Approve this one when it has finished.", 409)
+        return await _approve_discovery_request(state, request_id)
+    except so.OrdersError as e:
+        return _refuse(str(e), 409)
+
+
+# ── Approve in the chat (sellbird/chat_approvals.py) ──
+#
+# The agent's approve tools land here, after Sellbird's MCP server asked the
+# person its own Yes / No question about these same items, and each argument
+# must match the search or email as it is now. Turning this off works from
+# anywhere; turning it back on is yours alone.
+
+def _agent_name_of(request: Request) -> str:
+    """The agent's app as its MCP server names it ("Claude", "Codex")."""
+    return (request.headers.get("x-sellbird-agent") or "")[:40]
+
+
+def _chat_by(request: Request) -> str:
+    return "chat:" + (_agent_name_of(request) or "agent")
+
+
+@app.post("/api/chat-approve/searches/{request_id}")
+async def chat_answer_search(request_id: str, request: Request):
+    """{"approve": true, "source": ..., "searches": n, "cost": x} or {"approve": false}."""
+    from sellbird import chat_approvals as ca
+    from sellbird import standing_orders as so
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    if not await ca.enabled(state):
+        return _refuse(ca.OFF_MESSAGE, 403)
+    entry = next((r for r in await so.list_requests(state) if r.get("id") == request_id), None)
+    if entry is None or entry.get("status") != "pending":
+        return _refuse("That search isn't waiting any more.", 409)
+    by = _chat_by(request)
+    try:
+        if not body.get("approve"):
+            await so.answer_request(state, request_id, False, by)
+            return {"success": True, "status": "rejected"}
+        problem = ca.search_matches(entry, str(body.get("source") or ""),
+                                    body.get("searches") or 0, body.get("cost") or 0)
+        if problem:
+            return _refuse(problem + " Read it again with auto_search.", 409)
+        if _discovery_busy() or await state.discovery_running():
+            return _refuse("A search is already running. This one still waits: approve it when "
+                           "that one has finished.", 409)
+        return await _approve_discovery_request(state, request_id, by=by)
+    except so.OrdersError as e:
+        return _refuse(str(e), 409)
+
+
+@app.post("/api/chat-approve/engine")
+async def chat_start_engine(request: Request):
+    """{"autopilot": bool}: start Sellbird working after the person said Yes in the
+    chat. What the question said about autopilot must still be true."""
+    from sellbird import chat_approvals as ca
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    if not await ca.enabled(state):
+        return _refuse(ca.OFF_MESSAGE, 403)
+    if bool(body.get("autopilot")) != _autopilot_on():
+        return _refuse("Sending mode changed since the question was asked. Ask again.", 409)
+    if _check_sellbird_pid():
+        await _set_wanted("on")
+        return {"success": True, "status": "already_working"}
+    problem = _setup_problem()
+    if problem:
+        return _refuse(f"Sellbird isn't set up yet: {problem}.", 409)
+    out = await _launch_engine()
+    if not out.get("success"):
+        return _refuse(out.get("message") or "Sellbird couldn't start.", 409)
+    await _set_wanted("on")
+    logger.info("Sellbird started from the chat (%s).", _chat_by(request))
+    return {"success": True, "status": "started"}
+
+
+@app.post("/api/chat-approve/emails")
+async def chat_answer_emails(request: Request):
+    """{"approve": [{"id", "to", "subject"}], "reject": [{"id", "to", "subject"}]}."""
+    from sellbird import chat_approvals as ca
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    if not await ca.enabled(state):
+        return _refuse(ca.OFF_MESSAGE, 403)
+    by = _chat_by(request)
+    done = {"approved": [], "rejected": [], "skipped": []}
+    for action in ("approve", "reject"):
+        rows = body.get(action) if isinstance(body.get(action), list) else []
+        for row in rows[:ca.MAX_EMAILS]:
+            row = row if isinstance(row, dict) else {}
+            item_id = str(row.get("id") or "")
+            item = await state.get_outbox_item(item_id) if item_id else None
+            problem = ca.email_matches(item, str(row.get("to") or ""), str(row.get("subject") or "")) \
+                if item else "No such email."
+            if problem:
+                done["skipped"].append({"id": item_id, "why": problem})
+                continue
+            if action == "reject":
+                await state.reject_outbox_item(item_id)
+                await state.log_action("outbox_rejected", by, {"outbox_id": item_id, "via": "chat"})
+                done["rejected"].append(item_id)
+            elif await state.approve_outbox_exact(item_id, item.get("to_email", ""),
+                                                  item.get("subject", ""), item.get("body", "")):
+                await state.log_action("outbox_approved", by, {
+                    "outbox_id": item_id, "to_email": item.get("to_email", ""), "via": "chat"})
+                done["approved"].append(item_id)
+            else:
+                done["skipped"].append({"id": item_id, "why": "This email changed or was answered meanwhile."})
+    return {"success": True, **done}
+
+
+@app.get("/api/chat-approvals")
+async def get_chat_approvals():
+    from sellbird import chat_approvals as ca
+    state = _state()
+    await state.init_db()
+    return {"enabled": await ca.enabled(state)}
+
+
+@app.post("/api/chat-approvals")
+async def set_chat_approvals(request: Request):
+    """{"enabled": bool}. Off works from anywhere; on is yours alone."""
+    from sellbird import chat_approvals as ca
+    on = bool((await _json_body(request)).get("enabled"))
+    refused = _yours_alone(request) if on else None
+    if refused:
+        return refused
+    state = _state()
+    await state.init_db()
+    await ca.set_enabled(state, on, _who(request))
+    return {"success": True, "enabled": on}
 
 
 @app.post("/api/profile/run")
@@ -3905,7 +5120,10 @@ async def stop_discovery():
     try:
         state = _state()
         await state.init_db()
-        await state.set_setting("discovery_paused", "stopped from dashboard")
+        # Stops the run going now, at its next search or website, wherever it
+        # runs. It switches nothing off for later: whether Sellbird may search
+        # at all is the standing orders' Turn on / Turn off (Set up, Limits and rules).
+        await state.request_stop()
         return {"success": True}
     except Exception as e:
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
@@ -4005,27 +5223,29 @@ async def get_live_status():
     cost = float(await _first(
         "SELECT COALESCE(SUM(cost_usd), 0) AS c FROM runs", key="c") or 0)
 
+    # Each run says where it is itself (sellbird/progress.py); one whose
+    # process is gone is closed as interrupted and offered for Resume.
+    from sellbird import progress
     running, stopped = [], []
-    for run in await query_db(
-            "SELECT * FROM runs WHERE status = 'running' ORDER BY started_at"):
-        started = _parse_ts(run.get("started_at"))
+    try:
+        live = await progress.overview(_state(), limit=10)
+    except Exception:
+        live = {"running": [], "stopped": []}
+    for r in live["running"]:
+        started = _parse_ts(r.get("started_at"))
         elapsed = max(0.0, (now - started).total_seconds()) if started else 0.0
-        last = _parse_ts(await _first(
-            "SELECT MAX(observed_at) AS t FROM observations WHERE run_id = ?",
-            (run["id"],))) or started
-        item = {"stage": run.get("stage"), "provider": run.get("provider"),
-                "elapsed_min": round(elapsed / 60, 1), "eta_min": None}
-        if last and (now - last).total_seconds() > STALE_RUN_SECONDS:
-            stopped.append(item)
-            continue
-        if run.get("stage") == "profile" and started:
+        if r["eta_min"] is None and r["stage"] == "profile" and started and not r["total"]:
+            # A run from before progress rows: judge its pace by the database.
             done_in_run = await _scalar(
                 f"SELECT COUNT(*) FROM companies WHERE {has_site} AND profile_checked_at >= ?",
-                (run["started_at"],))
+                (r["started_at"],))
             left = max(0, with_site - profiled)
             if left and done_in_run and elapsed > 0:
-                item["eta_min"] = left / (done_in_run / elapsed) / 60
-        running.append(item)
+                r = {**r, "eta_min": left / (done_in_run / elapsed) / 60}
+                r["eta_text"] = progress.eta_text(r["eta_min"])
+                r["line"] = f"{r['name']}: {r['eta_text']}"
+        running.append({**r, "provider": r["name"], "elapsed_min": round(elapsed / 60, 1)})
+    stopped = live["stopped"]
 
     last_contact = _parse_ts(await _first(
         "SELECT MAX(prospects_checked_at) AS t FROM companies"))
@@ -4079,7 +5299,7 @@ async def get_live_status():
     elif finding_emails:
         next_up = "Wait. Emails are being found."
     elif stopped:
-        next_up, next_tab = "A job stopped before finishing. Run it again.", "discover"
+        next_up, next_tab = "A job stopped before finishing. Resume it above.", ""
     elif sellbird_sends and awaiting_review:
         next_up, next_tab = f"Review the {awaiting_review} draft(s) waiting in the Outbox.", "outbox"
     elif by_hand:
@@ -4327,6 +5547,22 @@ async def get_today():
                            "Autopilot sends the rest on its own; these wait for you. "
                            "Read them one at a time."),
                 "action": "Open the decisions desk", "tab": "outbox",
+            })
+
+        # Searches outside Auto-search wait for a yes too (sellbird/standing_orders.py).
+        try:
+            from sellbird import standing_orders as so
+            asked = [r for r in await so.list_requests(state) if r.get("status") == "pending"]
+        except Exception:
+            asked = []
+        if asked:
+            items.append({
+                "key": "searches", "tone": "warn",
+                "title": (f"{len(asked)} search waiting for your approval" if len(asked) == 1
+                          else f"{len(asked)} searches waiting for your approval"),
+                "detail": ("; ".join(f"{r.get('provider_label')}: {r.get('reason')}" for r in asked[:2])[:300]
+                           + ". Or just allow it in your chat with Claude or Codex."),
+                "action": "Review in Approvals", "tab": "approvals",
             })
 
         if open_convos:
@@ -4617,6 +5853,64 @@ async def export_cohort(require: str = "", exclude: str = "", ranges: str = ""):
     )
 
 
+@app.get("/api/runs/status")
+async def get_runs_status():
+    """Where each long job is: running (done of total, what it's on, time
+    left), stopped before finishing (with what Resume would do), and what
+    finished lately. Read-only; the agent may ask (sellbird/progress.py)."""
+    from sellbird import progress
+    state = _state()
+    await state.init_db()
+    return await progress.overview(state)
+
+
+@app.post("/api/runs/{run_id}/resume")
+async def resume_run(run_id: str):
+    """Carry on a run that stopped before finishing: discovery runs the
+    searches it hadn't done, inside the money it had left; reading websites
+    reads the ones still unread. Like starting a search, the agent can't."""
+    from sellbird import progress
+    state = _state()
+    await state.init_db()
+    await state.close_dead_runs()
+    run = next((r for r in await state.runs_with_progress(limit=50) if r["id"] == run_id), None)
+    if run is None:
+        return _refuse("That run isn't in the recent list.", 404)
+    item = progress.describe(run)
+    if not item["can_resume"]:
+        return _refuse("That run can't be resumed: it finished, or it is still going.", 409)
+    if _discovery_busy() or await state.discovery_running():
+        return _refuse("Another run is going. Resume this one when it has finished.", 409)
+    if run.get("stage") == "profile":
+        if not await state.mark_resumed(run_id):
+            return _refuse("That run was already resumed.", 409)
+        started = await start_profile()
+        return {"success": True, "stage": "profile", **(started if isinstance(started, dict) else {})}
+
+    from sellbird.collectors.discover import DiscoveryQuery
+    from sellbird.config import load_config
+    data = progress._resume(run)
+    try:
+        queries = [DiscoveryQuery(**q) for q in data.get("queries") or []]
+    except TypeError:
+        return _refuse("This run's saved searches can't be read. Start a new search instead.", 409)
+    left = queries[int(run.get("progress_done") or 0):]
+    budget = max(0.0, float(data.get("max_spend") or 0) - float(data.get("spent") or 0))
+    max_new = data.get("max_new")
+    if max_new is not None:
+        max_new = max(0, int(max_new) - int(data.get("new") or 0))
+    if not await state.mark_resumed(run_id):
+        return _refuse("That run was already resumed.", 409)
+    await state.log_action("discovery_resumed", "dashboard",
+                           {"run_id": run_id, "searches": len(left), "max_spend": budget})
+    if not left:
+        started = await start_profile()
+        return {"success": True, "stage": "profile", "searches": 0}
+    _launch_discovery(state, load_config(), data.get("provider") or run.get("provider"), left, budget,
+                      max_new=max_new, started_by=data.get("started_by") or "")
+    return {"success": True, "stage": "discover", "searches": len(left), "max_spend": round(budget, 2)}
+
+
 @app.get("/api/runs")
 async def get_runs_api():
     """The collector run log — what ran, when, what it produced and cost."""
@@ -4624,19 +5918,10 @@ async def get_runs_api():
         state = _state()
         await state.init_db()
         await state.sweep_stale_runs()
-        runs = await state.get_runs(limit=25)
-        # Same rule as the live panel: a "running" run that has recorded
-        # nothing for STALE_RUN_SECONDS has stopped, whatever its row says.
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
-        for run in runs:
-            if run.get("status") != "running":
-                continue
-            last = _parse_ts(await _first(
-                "SELECT MAX(observed_at) AS t FROM observations WHERE run_id = ?",
-                (run["id"],))) or _parse_ts(run.get("started_at"))
-            if last and (now - last).total_seconds() > STALE_RUN_SECONDS:
-                run["status"] = "stalled"
-        return runs
+        # Same rule as the live panel: a run whose process is gone, or that
+        # has said nothing for a while, is closed as interrupted.
+        await state.close_dead_runs(quiet_seconds=STALE_RUN_SECONDS)
+        return await state.get_runs(limit=25)
     except Exception as e:
         return {"error": str(e)}
 
@@ -4773,6 +6058,10 @@ def start_dashboard(host: str = "127.0.0.1", port: int = 5555):
         print("  not POSIX file modes.\n")
     from sellbird import dashboard_instance
     dashboard_instance.write(DB_PATH.parent, host=bind, port=port, instance=INSTANCE_ID)
+
+    async def _start_keeper():
+        asyncio.get_running_loop().create_task(_keeper_loop())
+    app.router.on_startup.append(_start_keeper)
     try:
         uvicorn.run(app, host=bind, port=port, log_level="warning",
                     proxy_headers=False, server_header=False, date_header=False)

@@ -237,6 +237,21 @@ def missing_flags(help_text: str) -> list[str]:
             if not re.search(rf"(?<![\w-]){re.escape(f)}(?![\w-])", help_text)]
 
 
+def codex_hint(url: str = "<url>") -> str:
+    """When Claude isn't installed but Codex is: how to use Codex instead.
+    '' when Codex isn't there either, or on Windows (Sellbird refuses Codex
+    there). Logged in is judged by the login file existing; it is never read."""
+    import shutil
+    if sys.platform == "win32" or not shutil.which("codex"):
+        return ""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    if not (home / "auth.json").exists():
+        return (" Codex is installed here: run 'codex login' (with ChatGPT), then "
+                f"'sellbird train {url} --provider codex --model gpt-5.5'.")
+    return (f" Codex is installed and signed in here: run 'sellbird train {url} --provider codex "
+            "--model gpt-5.5', or set brain.provider: codex in your config.")
+
+
 def check_cli(env: dict | None = None) -> str:
     """Path of a Claude CLI that supports every isolation flag, or raise
     ClaudeRuntimeError saying what to do. A passing result is cached until
@@ -245,7 +260,7 @@ def check_cli(env: dict | None = None) -> str:
     if not exe:
         raise ClaudeRuntimeError(
             "Claude CLI not found on PATH. Install it (https://code.claude.com/docs/en/setup) "
-            "and run 'claude login'.")
+            "and run 'claude login'." + codex_hint())
     key = _fingerprint(exe)
     with _capable_lock:
         if _capable.get(key):

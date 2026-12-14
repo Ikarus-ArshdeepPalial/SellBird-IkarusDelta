@@ -139,6 +139,8 @@ def test_the_allowlist_is_reads_estimates_pause_and_offer_proposals_only():
     # Moving a person's stage sends nothing, and recording a booking can only
     # stop email: neither lets the agent cause a send.
     allowed_posts = ("/api/discover/estimate", "/api/sending/pause", "/api/inboxes/[^/]+/pause",
+                     # Pausing Sellbird stops work; starting it needs the user's Yes.
+                     "/api/sellbird/stop", "/api/chat-approve/engine",
                      "/api/offer/suggest", "/api/offer/preview", "/api/offer/propose",
                      "/api/prospects/[^/]+/stage", "/api/prospects/[^/]+/meeting",
                      # A text draft waits for the user; the check and a block send nothing.
@@ -159,7 +161,16 @@ def test_the_allowlist_is_reads_estimates_pause_and_offer_proposals_only():
                      # Which page a dashboard tab you have open shows. Nothing else changes.
                      "/api/navigate",
                      # A card's pass: it too can only switch the page of an open tab.
-                     "/api/navigate/pass")
+                     "/api/navigate/pass",
+                     # A search inside the standing orders the person set; outside them it
+                     # only files a request they answer (tests/test_standing_orders.py).
+                     "/api/discover/agent-run",
+                     # A link to what waits for the person; it approves nothing by itself
+                     # (tests/test_approve_from_link.py).
+                     "/api/approval-links",
+                     # Approve in the chat: tools the agent's app asks the person to allow
+                     # first, matched to what they read (tests/test_chat_approvals.py).
+                     "/api/chat-approve/searches/[^/]+", "/api/chat-approve/emails")
     for method, pattern in agent_policy.AGENT_ROUTES:
         assert method == "GET" or pattern in allowed_posts
     assert not agent_policy.agent_may("POST", "/api/offer")

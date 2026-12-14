@@ -188,7 +188,9 @@ def test_stop_never_signals_a_reused_pid(status_client, monkeypatch, tmp_path):
     status_client.pid_file.write_text("4242")
     monkeypatch.setattr(dash, "pid_alive", lambda pid: True)
     # dash.os.kill is _no_kill: any signal fails the test.
-    assert status_client.post("/api/sellbird/stop").json()["success"] is False
+    # Not running: nothing to signal, and Sellbird is now paused (stays stopped).
+    out = status_client.post("/api/sellbird/stop").json()
+    assert out["success"] is True and "paused" in out["message"]
 
 
 def test_sellbird_run_refuses_when_a_loop_is_already_running(monkeypatch, tmp_path, capsys):
