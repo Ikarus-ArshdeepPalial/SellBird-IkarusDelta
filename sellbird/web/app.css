@@ -2394,3 +2394,8 @@ th.num .sortbtn { flex-direction: row-reverse; }
 .apv-card .desk-edit-body.ed { max-width: none; min-height: 180px; border-radius: 0 0 var(--r-ctl) var(--r-ctl);
   white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; padding: 12px 14px; }
 .apv-card > .form-input { max-width: 72ch; }
+.apv-card .test-row, .ap .test-row { margin-top: 12px; }
+.test-status { margin: 0; font-size: var(--fs-caption); font-weight: 600; }
+.test-status.ok { color: var(--ok, #2f8a5b); }
+.test-status.bad { color: var(--danger, #c0392b); }
+.test-status[hidden] { display: none; }

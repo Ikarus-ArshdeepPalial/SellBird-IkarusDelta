@@ -381,3 +381,31 @@ def test_a_remembered_browser_uploads_a_picture_from_the_link(client, agent, dev
         assert [p["id"] for p in got["pictures"]] == [got["id"]]
         assert got["pictures"][0]["preview"].startswith("data:image/png")
         assert http.post("/api/approve/no-such-link/pictures", headers=jar, json=pic).status_code == 404
+
+
+def test_a_test_send_from_the_link_goes_where_you_say_and_approves_nothing(client, agent, devices, monkeypatch):  # noqa: F811
+    from sellbird.integrations.mail_provider import SendResult
+    sent = []
+
+    class Fake:
+        def is_configured(self):
+            return True
+
+        async def send_email(self, to, subject, body, **kw):
+            sent.append((to, subject, body))
+            return SendResult(ok=True)
+    monkeypatch.setattr("sellbird.integrations.mail_provider.get_mail_provider", lambda c, e: Fake())
+    dash._test_sends.clear()
+    item_id = _email(client)
+    ref = _ref(agent)
+    assert agent.post(f"/api/approve/{ref}/emails/{item_id}/test", json={"to": "a@example.net"}).status_code == 403
+    jar = _remember(client)
+    with _browser() as http:
+        assert http.post(f"/api/approve/{ref}/emails/{item_id}/test", json={"to": "a@example.net"}).status_code == 401
+        assert http.post(f"/api/approve/{ref}/emails/not-in-link/test", headers=jar,
+                         json={"to": "a@example.net"}).status_code == 404
+        got = http.post(f"/api/approve/{ref}/emails/{item_id}/test", headers=jar,
+                        json={"to": "other@example.net", "subject": "edited", "body": "Hi.\n\nAda"}).json()
+        assert got["success"] and sent[0][0] == "other@example.net" and sent[0][1] == "[Test] edited"
+        assert "test_to" in http.get(f"/api/approve/{ref}", headers=jar).json()
+    assert _item(client, item_id)["status"] == "pending_review"

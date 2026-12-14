@@ -31,7 +31,7 @@ import tempfile
 import tomllib
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Callable, Literal, Mapping
 
 from sellbird.paths import HOME_ENV, PROJECT_ROOT
@@ -119,7 +119,11 @@ def wait_command(python: str | None = None) -> str:
     """The exact command the agent runs in the background after starting a search
     (`sellbird wait`): this Python, so it works when `sellbird` isn't on its PATH.
     Forward slashes, because Claude Code's shell on Windows is Git Bash."""
-    py = Path(python or sys.executable).as_posix()
+    py = str(python or sys.executable)
+    # A Windows path becomes forward slashes on any OS (on macOS and Linux,
+    # Path doesn't read a backslash as a separator).
+    if os.name == "nt" or re.match(r"^[A-Za-z]:[\\/]", py):
+        py = PureWindowsPath(py).as_posix()
     return (shlex.quote(py) if " " in py else py) + " -P -m sellbird wait"
 
 

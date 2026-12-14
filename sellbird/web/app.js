@@ -933,7 +933,8 @@ function apvEditEmail(id) {
     '<p class="ed-warn"' + (edNeedsWarn(e, e.body) ? '' : ' hidden') + '>' + icon('alert') +
       'A first email with a picture, a link or bold lands in spam more often. Plain text does best for a first email.</p>' +
     '<div class="apv-actions">' + apvBtn('Save and approve', 'btn-primary', 'apvSaveEmail(' + jsq(id) + ')') +
-    apvBtn('Cancel', 'btn-secondary', 'loadApprovals()') + '</div>';
+    apvBtn('Cancel', 'btn-secondary', 'loadApprovals()') +
+    apvBtn('Send me a test', 'btn-ghost', 'apvTest(' + jsq(id) + ')') + '</div>';
   document.getElementById('apv-subj-' + id).value = e.subject;
   const ed = document.getElementById('apv-body-' + id);
   _edActive = ed;
@@ -2464,6 +2465,7 @@ async function loadOutbox() {
   const pending = data.pending || [];
   _desk.items = pending;
   _desk.footer = data.footer || '';
+  _desk.testTo = data.test_to || '';
   // Keep the desk on the draft being edited even if the list shifted.
   const editingAt = _desk.editing ? pending.findIndex(p => p.id === _desk.editing) : -1;
   if (editingAt >= 0) _desk.i = editingAt;
@@ -2833,7 +2835,7 @@ function renderDraft(it) {
         '<p>' + escHtml(held) + '. Read it first: text from a website or an email can try to steer what Sellbird writes.</p></div></div>' : '') +
       '<p class="draft-to">To ' + escHtml(it.to_email) + ' · sends ' + escHtml(formatDate(it.send_at)) + '</p>' +
       draft + (added ? '<div class="desk-footer" title="Added when it sends">' + escHtml(added) + '</div>' : '') +
-      '<div class="draft-acts">' + acts + '</div>' + testRow(it) +
+      '<div class="draft-acts">' + acts + '</div>' +
     '</div></div></div></div></div>';
 }
 
@@ -7069,49 +7071,28 @@ edHooks.changed = ed => {
   if (warn && e) warn.hidden = !edNeedsWarn(e, editorMarkup(ed));
 };
 
-// ── Send me a test ──
-
-let _testOpen = null;
-function testRow(it) {
-  if (_testOpen !== it.id) return '';
-  const last = localStorage.getItem('sellbird-test-to') || '';
-  return '<div class="test-row" id="test-row"><label class="form-label" for="test-to">Send a test of this email to</label>' +
-    '<div class="with-btn"><input class="form-input" id="test-to" type="email" autocomplete="email" value="' + escHtml(last) + '" ' +
-      'placeholder="Your address (empty: the inbox you send from)" onkeydown="if(event.key===\'Enter\'){event.preventDefault();testSend(' + jsq(it.id) + ')}">' +
-    '<button type="button" class="btn btn-primary btn-sm" id="test-go" onclick="testSend(' + jsq(it.id) + ')">Send test</button>' +
-    '<button type="button" class="btn btn-ghost btn-sm" onclick="testOpen(null)">Close</button></div>' +
-    '<p class="form-hint">It goes out exactly as ' + (it.kind === 'reply' ? 'this reply' : 'they’d get it') + ', from your inbox, with “[Test]” in front of the subject' +
-      (_desk.editing === it.id ? ', including the changes you haven’t saved' : '') + '. Nothing is approved or sent to them.</p></div>';
-}
+// ── Send me a test (the box is editor.js's edTestOpen) ──
 
 function testOpen(id) {
-  _testOpen = id;
-  if (_desk.editing) {
-    // Keep the editor as it is: only add or remove the test row.
-    const old = document.getElementById('test-row');
-    if (old) old.remove();
-    const it = _desk.items.find(x => x.id === id);
-    const acts = document.querySelector('#outbox-desk .draft[data-id="' + CSS.escape(_desk.editing) + '"] .draft-acts');
-    if (it && acts) acts.insertAdjacentHTML('afterend', testRow(it));
-  } else paintDesk();
-  const input = document.getElementById('test-to');
-  if (input) input.focus();
+  const acts = document.querySelector('#outbox-desk .draft[data-id="' + CSS.escape(id) + '"] .draft-acts') ||
+    document.querySelector('#outbox-desk .draft-acts');
+  if (!acts) return;
+  edTestOpen(acts, _desk.testTo, ED_TEST_NOTE, to => {
+    const body = {to};
+    if (_desk.editing === id) {
+      body.subject = document.getElementById('desk-subject').value;
+      body.body = editorMarkup(document.getElementById('desk-body'));
+    }
+    return api('/api/outbox/' + encodeURIComponent(id) + '/test', {method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  });
 }
 
-async function testSend(id) {
-  const to = (document.getElementById('test-to').value || '').trim();
-  const body = {to};
-  if (_desk.editing === id) {
-    body.subject = document.getElementById('desk-subject').value;
-    body.body = editorMarkup(document.getElementById('desk-body'));
-  }
-  const go = document.getElementById('test-go');
-  go.disabled = true; go.textContent = 'Sending…';
-  const r = await api('/api/outbox/' + encodeURIComponent(id) + '/test', {method: 'POST',
-    headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-  go.disabled = false; go.textContent = 'Send test';
-  if (r && r.success) {
-    if (to) localStorage.setItem('sellbird-test-to', to);
-    showToast(r.message, 'success');
-  } else showToast((r && r.message) || 'The test didn’t send.', 'error');
+function apvTest(id) {
+  const acts = document.querySelector('#apv-' + CSS.escape(id) + ' .apv-actions');
+  if (!acts) return;
+  edTestOpen(acts, _approvals && _approvals.test_to, ED_TEST_NOTE, to => api('/api/outbox/' + encodeURIComponent(id) + '/test', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({to, subject: document.getElementById('apv-subj-' + id).value,
+      body: editorMarkup(document.getElementById('apv-body-' + id))})}));
 }

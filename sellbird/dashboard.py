@@ -3075,6 +3075,7 @@ async def get_outbox_api():
         await state.fail_stale_sending_outbox()
         return {
             **_compliance_view(),
+            "test_to": _send_as(),
             "paused": await state.get_setting("sending_paused"),
             "pending": await _with_context(
                 await state.get_outbox(status="pending_review", limit=100)),
@@ -3257,12 +3258,17 @@ async def outbox_test(item_id: str, request: Request):
     lines under a cold email), to your own address with "[Test]" in front of
     the subject. Unsaved edits can be passed in. Approves, sends and changes
     nothing for the prospect."""
+    body = await _json_body(request)
+    body.pop("_via", None)
+    state = _state()
+    await state.init_db()
+    return await _send_test(state, item_id, body)
+
+
+async def _send_test(state, item_id: str, body: dict):
     import time as _time
     from sellbird.config import compliance_footer_lines, load_config, load_env
     from sellbird.integrations.mail_provider import get_mail_provider
-    body = await _json_body(request)
-    state = _state()
-    await state.init_db()
     item = await state.get_outbox_item(item_id)
     if not item or item.get("status") not in ("pending_review", "approved"):
         return JSONResponse({"success": False, "message": "Only an email waiting to go out can be tested."},
@@ -3304,7 +3310,8 @@ async def outbox_test(item_id: str, request: Request):
     if not result.ok:
         why = result.error[10:].strip() if result.error.startswith("signature:") else "check your inbox under Set up, Inboxes"
         return JSONResponse({"success": False, "message": f"The test didn't send: {why}."}, status_code=502)
-    await state.log_action("outbox_test_sent", "dashboard", {"outbox_id": item_id, "to_email": to})
+    await state.log_action("outbox_test_sent", "dashboard", {"outbox_id": item_id, "to_email": to,
+                                                             "via": body.get("_via", "dashboard")})
     return {"success": True, "to": to,
             "message": f"Test sent to {to}. Check your inbox, and your spam folder too."}
 
@@ -3950,7 +3957,7 @@ async def get_approvals():
                if not w.get("active") and (w.get("added_by") or "") == "agent"]
     total = len(emails) + len(searches) + len(posts) + len(texts) + len(watches) + (1 if offer else 0)
     return {"total": total, "emails": emails, "searches": searches, "posts": posts,
-            "texts": texts, "offer": offer, "watches": watches}
+            "texts": texts, "offer": offer, "watches": watches, "test_to": _send_as()}
 
 
 @app.get("/api/trend")
@@ -4766,7 +4773,8 @@ async def approve_link_view(ref: str, request: Request):
     link, refused = await _link_or_refuse(state, ref)
     if refused:
         return refused
-    return {"success": True, **await approvals.link_view(state, link), "pictures": _link_pictures()}
+    return {"success": True, **await approvals.link_view(state, link), "pictures": _link_pictures(),
+            "test_to": _send_as()}
 
 
 @app.post("/api/approve/{ref}/pictures")
@@ -4792,6 +4800,25 @@ async def approve_link_add_picture(ref: str, request: Request):
         added = items[-1]["id"] if items else ""
         return {"success": True, "id": added, "pictures": _link_pictures()}
     return out
+
+
+@app.post("/api/approve/{ref}/emails/{item_id}/test")
+async def approve_link_test(ref: str, item_id: str, request: Request):
+    """Send me a test, from an approval-link page: the same send, limits and
+    "[Test]" subject as the dashboard's. Approves nothing."""
+    refused = _approver_only(request)
+    if refused:
+        return refused
+    state = _state()
+    await state.init_db()
+    link, refused = await _link_or_refuse(state, ref)
+    if refused:
+        return refused
+    if item_id not in link["outbox_ids"]:
+        return _refuse("That email isn't part of this link.", 404)
+    body = await _json_body(request)
+    return await _send_test(state, item_id, {"to": body.get("to"), "subject": body.get("subject"),
+                                            "body": body.get("body"), "_via": "link"})
 
 
 def _link_pictures() -> list:
