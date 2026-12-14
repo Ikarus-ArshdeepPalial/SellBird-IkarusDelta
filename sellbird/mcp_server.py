@@ -49,7 +49,8 @@ the Outbox, signals, inboxes, usage, setup, the company profile), estimate what 
 discovery run would cost, and pause sending or one inbox. Writing is your job too: work
 out the offer every first email ends with (offer_suggest, offer_preview) and set it with
 offer_set once the user agrees; rewrite an email that hasn't gone out with draft_rewrite
-(read it with outbox_list first); after the offer, rules or signature change, have the
+(read it with outbox_list first; end it with the user's first name, never a signature:
+Sellbird adds that when it sends); after the offer, rules or signature change, have the
 waiting ones written again with drafts_write_again. A rewritten or rewritten-again email
 always waits for the user's approval: sending and approving stay theirs. You can find more businesses with discover_run, inside the
 auto-search limits the user set (auto_search shows them): a search outside them waits for
@@ -1163,7 +1164,10 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
     @server.tool()
     async def draft_rewrite(id: str, body: str, subject: str = "", why: str = "") -> dict:
         """Rewrite one email that hasn't gone out (an outbox id from outbox_list): the whole
-        new body, and a new subject if it should change (a reply keeps its subject). Keep any
+        new body, and a new subject if it should change (a reply keeps its subject). End the
+        body with the sender's first name only, as the draft does: no "Best regards", full
+        name, title, phone, website or address. Sellbird adds the user's signature, logo and
+        footer when it sends, so writing them in puts them in twice. Keep any
         [picture: ID] line the user put in, and don't add links they didn't ask for. It goes
         back to waiting for the user's approval, even if they had approved it: it never sends.
         Refused, with the reason, if the sender would block it. `why` says what you changed."""

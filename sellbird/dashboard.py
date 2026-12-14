@@ -3079,6 +3079,7 @@ async def get_outbox_api():
         return {
             **_compliance_view(),
             "test_to": _send_as(),
+            "sign": _sign_view(),
             "paused": await state.get_setting("sending_paused"),
             "pending": await _with_context(
                 await state.get_outbox(status="pending_review", limit=100)),
@@ -3440,6 +3441,22 @@ def _send_as() -> str:
         return load_config().persona.email or ""
     except Exception:
         return ""
+
+
+def _sign_view() -> dict:
+    """What the Sender puts under every email: the signature lines and the
+    logo, plus the footer under cold email, so a reviewer sees it all."""
+    try:
+        from sellbird import media
+        from sellbird.config import compliance_footer_lines, load_config
+        config = load_config()
+        sig = config.channels.email.signature
+        return {"lines": [str(x).strip() for x in (sig.lines or []) if str(x).strip()],
+                "logo": media.data_url(sig.logo) if sig.logo else "",
+                "logo_width": max(16, min(600, int(sig.width or 120))),
+                "footer": "\n".join(compliance_footer_lines(config))}
+    except Exception:
+        return {"lines": [], "logo": "", "logo_width": 120, "footer": ""}
 
 
 def _compliance_view() -> dict:
@@ -4031,7 +4048,8 @@ async def get_approvals():
                if not w.get("active") and (w.get("added_by") or "") == "agent"]
     total = len(emails) + len(searches) + len(posts) + len(texts) + len(watches) + (1 if offer else 0)
     return {"total": total, "emails": emails, "searches": searches, "posts": posts,
-            "texts": texts, "offer": offer, "watches": watches, "test_to": _send_as()}
+            "texts": texts, "offer": offer, "watches": watches, "test_to": _send_as(),
+            "sign": _sign_view()}
 
 
 @app.get("/api/trend")
@@ -4848,7 +4866,7 @@ async def approve_link_view(ref: str, request: Request):
     if refused:
         return refused
     return {"success": True, **await approvals.link_view(state, link), "pictures": _link_pictures(),
-            "test_to": _send_as()}
+            "test_to": _send_as(), "sign": _sign_view()}
 
 
 @app.post("/api/approve/{ref}/pictures")

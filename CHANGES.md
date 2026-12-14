@@ -419,3 +419,11 @@ Sending and approving stay the user's; writing is the agent's job.
 - `offer_set` (`POST /api/offer`, now allowed for the agent): sets the offer every new first email ends with. The agent can't change the saved offer ideas.
 - Outbound: **Write again** on a cold draft, and **Write all again** at the top.
 
+
+## Built: "What to say to your agent" page
+
+A book button in the top bar opens a page of plain prompts by job (setup, every day, better emails, finding businesses, when something's wrong), each with a Copy button. Parts to fill in are marked in [brackets]. It replaces the `docs/guide.md` draft.
+
+## Built: the signature shows under every draft
+
+Outbound, Approvals and the approval link show, under each email, what Sellbird adds when it sends: the signature lines, the logo and (cold email) the address and opt-out line, marked "Added when it sends". The agent's `draft_rewrite` is told to end with the first name only and never write the signature in.
