@@ -91,6 +91,7 @@ function emailCard(e) {
   if (e.held) card.append(el('div', 'ap-held', 'Held for a look: ' + e.held));
   card.append(el('p', 'ap-subject', e.subject));
   card.append(el('p', 'ap-body', String(e.body || '').replace(/^[ \t]*\[picture:\s*[A-Za-z0-9_-]{1,32}\s*\][ \t]*$/gm, '(a picture from your library goes here)').replace(/\[b\]([^\[\]\n]{1,300}?)\[\/b\]/g, '$1').replace(/\[link:\s*([^\]|\n]{1,200}?)\s*\|\s*(https?:\/\/[^\s\]|<>"]+)\s*\]/g, '$1 ($2)')));
+  signUnder(card, e);
   if (!waiting(e)) {
     card.append(el('p', 'ap-status', e.status === 'approved' ? 'Approved' : e.status === 'rejected' ? 'Not sent' : e.status));
     return card;
@@ -132,6 +133,15 @@ edHooks.changed = ed => {
   if (warn && card._email) warn.hidden = !edNeedsWarn(card._email, editorMarkup(ed));
 };
 
+// The signature, logo and cold-email footer Sellbird adds when it sends.
+function signUnder(card, e) {
+  const html = edSign(view && view.sign, e.kind, e.body);
+  if (!html) return;
+  const box = el('div');
+  box.innerHTML = html;  // edSign escapes every line
+  card.append(box.firstElementChild);
+}
+
 function editMode(card, e) {
   card.replaceChildren();
   card._email = e;
@@ -165,7 +175,9 @@ function editMode(card, e) {
     }),
     button('Cancel', 'btn-secondary', render),
     button('Send me a test', 'btn-ghost', () => testOpen(actions, e, {subject: subject.value, body: editorMarkup(body)}, subject, body)));
-  card.append(subject, frame, warn, actions);
+  card.append(subject, frame, warn);
+  signUnder(card, e);
+  card.append(actions);
   edFillPictures(body);
   _edActive = body;
   body.focus();

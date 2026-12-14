@@ -251,13 +251,16 @@ def needs_you_card(outbox: dict, conversations, leads: dict, social: dict, texti
         r["attention"] = r["tone"] == "bad"
     leads_new = len([x for x in (leads.get("leads") or []) if x.get("status") in ("new", "unreadable")])
     posts = len(social.get("waiting") or []) + len(texting.get("pending") or [])
+    # Everything waiting, not just the rows the card lists (it shows a few of each).
+    total = pending + len(handed) + leads_new + posts
+    shown = "" if total <= len(rows) else f" The first {len(rows)} are below."
     return {
-        "kind": "needs_you", "title": "Waiting for you", "count": len(rows), "only_you": bool(rows),
-        "answer": (_plural(len(rows), "thing is", "things are") + " waiting for your decision. Each opens in the dashboard, "
-                   "where only you can approve it." if rows else "Nothing is waiting for you."),
+        "kind": "needs_you", "title": "Waiting for you", "count": total, "only_you": bool(rows),
+        "answer": (_plural(total, "thing is", "things are") + " waiting for your decision. Each opens in the dashboard, "
+                   "where only you can approve it." + shown if rows else "Nothing is waiting for you."),
         "tiles": [_tile("Emails", pending, tone="wait" if pending else ""), _tile("Conversations", len(handed), tone="bad" if handed else ""),
                   _tile("Leads", leads_new), _tile("Posts and texts", posts)],
-        "subtitle": (f"{len(rows)} things are waiting for your decision." if rows else "Nothing is waiting for you."),
+        "subtitle": (f"{total} things are waiting for your decision." if rows else "Nothing is waiting for you."),
         "stats": [[pending, "emails"], [len(handed), "conversations"],
                   [len([x for x in (leads.get("leads") or []) if x.get("status") in ("new", "unreadable")]), "leads"],
                   [len(social.get("waiting") or []) + len(texting.get("pending") or []), "posts and texts"]],
@@ -304,11 +307,19 @@ def as_text(card: dict) -> str:
 
 # A card may post its click straight to the dashboard on this machine (see
 # dashboard.navigate_card), for apps that don't pass its tool calls on.
+APPROVE_URL = re.compile(r"^http://(127\.0\.0\.1|localhost):\d+/approve#ref=[A-Za-z0-9_-]+$")
 CARD_CSP = {"connectDomains": ["http://127.0.0.1:*", "http://localhost:*"]}
 
 
 def register(server, guarded, read) -> None:
     """Add the pane tool, the card tools and the card resources to ``server``."""
+
+    async def read_post(path: str) -> dict:
+        try:
+            got = await guarded(lambda c: c.post(path, {}))
+        except Exception:
+            return {}
+        return got if isinstance(got, dict) else {}
 
     async def with_go(card: dict) -> dict:
         """A card's pass and where to post it: it can only switch the page of
@@ -406,6 +417,12 @@ def register(server, guarded, read) -> None:
         conversations = conversations.get("result", conversations) if isinstance(conversations, dict) else conversations
         card = needs_you_card(outbox, conversations, await read("/api/leads"),
                               await read("/api/social"), await read("/api/texting"))
+        if outbox.get("pending"):
+            # Where an email's Review goes when the app can't pass the click on
+            # to Sellbird: the approval page, opened by the app or clicked.
+            link = await read_post("/api/approval-links")
+            if APPROVE_URL.match(str(link.get("url") or "")):
+                card["approve"] = {"url": link["url"]}
         return _result(as_text(card), await with_go(card))
 
     @server.tool(meta={"ui": {"resourceUri": CARD_URIS["campaign"]}})

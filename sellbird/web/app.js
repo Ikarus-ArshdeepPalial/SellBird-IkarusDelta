@@ -344,6 +344,66 @@ function logHtml(entries, empty) {
 }
 
 // "Ask your agent to change it": put a ready prompt on the clipboard.
+// What to say to your agent: plain lines to copy, by job. Your agent writes,
+// finds and explains; approving and sending stay yours.
+const GUIDE = [
+  {h: 'Setup', note: 'Once, in Claude Code opened in the Sellbird folder: setup changes files on your computer. Come back there to change a setting later.', items: [
+    ['Start', "Set up Sellbird for me. I'm not technical, so go one step at a time and tell me exactly what to click."],
+    ['Your mailbox', 'I want to send from my Google Workspace mailbox. Walk me through connecting it.'],
+    ['Checking addresses', 'Help me set up a free email checker so Sellbird only writes to real addresses.'],
+    ['Teach it your business', 'Learn about my business from my website: [https://www.example.com]'],
+    ['Or in your own words', "Here's what I sell, who buys it and what it costs: [a few sentences]"],
+    ['Who to reach', 'I want to reach [dentists / roofing companies / startups] in [cities or countries]. The person I want is usually the [owner / marketing manager].'],
+    ['Your offer', 'Help me work out a good offer for my first emails. Suggest a few, show me a preview, and set the one I pick.'],
+    ['Your signature', 'Help me add my signature: [name], [title], [company], [phone]. Show me where to add my logo.'],
+    ['Your hours', "I'm in [city / country]. Set Sellbird to rest at my night, and send emails only during office hours in each prospect's own time zone."],
+    ['Follow-ups', 'Send [no / one / two] follow-ups after the first email.'],
+    ['Connect your apps', 'Connect Sellbird to my Claude desktop app so I can use it there too.'],
+    ['Go', 'Find the first [50] businesses using the free source, then start Sellbird.'],
+  ]},
+  {h: 'Every day', note: 'In any app Sellbird is connected to.', items: [
+    ['', 'What needs me today?'],
+    ['', 'What did Sellbird do overnight?'],
+    ['', 'Show me the emails waiting for my approval.'],
+    ['', 'How are my campaigns doing? Any replies?'],
+    ['', 'Did anyone reply? Summarise the replies and tell me which ones need an answer.'],
+  ]},
+  {h: 'Better emails', note: 'Your agent rewrites them itself. You review, add a picture if you like, and approve in Outbound.', items: [
+    ['', "Read the emails waiting for me. Tell me what's weak, then rewrite them to sound professional and short."],
+    ['', 'Rewrite the email to [person or company]: [what to change].'],
+    ['', 'I changed my offer and signature. Write all the waiting emails again with my new settings.'],
+    ['', 'Make every email shorter and more direct from now on. Fix the rules, not just these emails.'],
+  ]},
+  {h: 'Finding more businesses', items: [
+    ['', 'How much would it cost to find [200] more [type of business] in [city]?'],
+    ['', 'Show me which kinds of businesses reply the most.'],
+    ['', 'Why was [company] picked? Show me what Sellbird found about them.'],
+  ]},
+  {h: 'When something seems wrong', items: [
+    ['', "Nothing is happening. Check if Sellbird is running and tell me why."],
+    ['', 'Pause all sending now.'],
+    ['', "Why didn't this email go out?"],
+    ['', 'Is my mailbox healthy? Am I going to spam?'],
+    ['', 'Explain in simple words what Sellbird is doing right now.'],
+  ]},
+];
+
+function renderGuide() {
+  const el = document.getElementById('guide-body');
+  if (!el || el.childElementCount) return;
+  el.innerHTML =
+    '<div class="banner">' + icon('info') + '<div><b>Your agent never sends or approves an email</b>' +
+      '<p>It writes, rewrites, finds businesses and explains. You read and approve. Never paste a password or key into the chat.</p></div></div>' +
+    '<div class="guide-grid">' + GUIDE.map((g, gi) => '<section class="guide-sec"><h2>' + escHtml(g.h) + '</h2>' +
+      (g.note ? '<p class="guide-note">' + escHtml(g.note) + '</p>' : '') +
+      '<ul class="guide-list">' + g.items.map((it, i) =>
+        '<li class="guide-row">' + (it[0] ? '<span class="guide-label">' + escHtml(it[0]) + '</span>' : '') +
+        '<span class="guide-text">' + escHtml(it[1]).replace(/\[([^\]]+)\]/g, '<mark>[$1]</mark>') + '</span>' +
+        '<button type="button" class="btn btn-sm btn-secondary" onclick="copyPrompt(GUIDE[' + gi + '].items[' + i + '][1])">Copy</button></li>'
+      ).join('') + '</ul></section>').join('') + '</div>' +
+    '<p class="guide-note">New Sellbird version? Quit your agent app completely, reopen it and start a new chat, so it sees the latest tools.</p>';
+}
+
 async function copyPrompt(text) {
   let ok = false;
   try { await navigator.clipboard.writeText(text); ok = true; } catch {
@@ -619,6 +679,7 @@ const SCREENS = {
   limits:        {place: 'setup', parent: 'setup'},
   agent:         {place: 'setup', parent: 'setup'},
   help:          {place: 'setup', parent: 'setup'},
+  guide:         {place: 'setup'},
 };
 // The dock's own names, and the old tab names links may still carry.
 const SCREEN_ALIASES = {outbound: 'outbox', inbound: 'leads', inbox: 'conversations', people: 'prospects',
@@ -773,6 +834,7 @@ function loadCurrentTab() {
     case 'calendar': loadCalendar(); break;
     case 'numbers': loadNumbers(); break;
     case 'setup': loadSetup(); break;
+    case 'guide': renderGuide(); break;
     case 'events': loadEvents(); break;
     case 'leads': loadLeads(); break;
     case 'texts': loadTexts(); break;
@@ -852,7 +914,8 @@ function apvEmail(e) {
     (e.company ? ', ' + escHtml(e.company) : '') +
     (e.kind === 'reply' ? ' <span class="muted">(reply)</span>' : e.step > 1 ? ' <span class="muted">(follow-up ' + Number(e.step) + ')</span>' : '');
   return apvCard(e.id, 'To ' + who,
-    '<p class="apv-subject">' + escHtml(e.subject) + '</p><p class="apv-body">' + mailBody(e.body) + '</p>',
+    '<p class="apv-subject">' + escHtml(e.subject) + '</p><p class="apv-body">' + mailBody(e.body) + '</p>' +
+      edSign(_approvals && _approvals.sign, e.kind, e.body),
     apvBtn('Approve', 'btn-primary', 'apvEmail_(' + jsq(e.id) + ',\'approve\')') +
     apvBtn('Edit', 'btn-secondary', 'apvEditEmail(' + jsq(e.id) + ')') +
     apvBtn('Don’t send', 'btn-secondary', 'apvEmail_(' + jsq(e.id) + ',\'reject\')'), e.held);
@@ -932,6 +995,7 @@ function apvEditEmail(id) {
       'aria-label="Email" spellcheck="true" oninput="edChanged()" onpaste="edPaste(event)" onkeydown="edKey(event)">' + markupToHtml(e.body) + '</div></div>' +
     '<p class="ed-warn"' + (edNeedsWarn(e, e.body) ? '' : ' hidden') + '>' + icon('alert') +
       'A first email with a picture, a link or bold lands in spam more often. Plain text does best for a first email.</p>' +
+    edSign(_approvals.sign, e.kind, e.body) +
     '<div class="apv-actions">' + apvBtn('Save and approve', 'btn-primary', 'apvSaveEmail(' + jsq(id) + ')') +
     apvBtn('Cancel', 'btn-secondary', 'loadApprovals()') +
     apvBtn('Send me a test', 'btn-ghost', 'apvTest(' + jsq(id) + ')') + '</div>';
@@ -2466,6 +2530,7 @@ async function loadOutbox() {
   _desk.items = pending;
   _desk.footer = data.footer || '';
   _desk.testTo = data.test_to || '';
+  _desk.sign = data.sign || {};
   // Keep the desk on the draft being edited even if the list shifted.
   const editingAt = _desk.editing ? pending.findIndex(p => p.id === _desk.editing) : -1;
   if (editingAt >= 0) _desk.i = editingAt;
@@ -2483,6 +2548,9 @@ async function loadOutbox() {
   actions.innerHTML = data.paused
     ? onlyYou() + '<button class="btn btn-primary btn-sm" onclick="sendingToggle(\'resume\')">Resume sending</button>'
     : '<button class="btn btn-secondary btn-sm" onclick="sendingToggle(\'pause\')">Pause all sending</button>';
+  if (pending.some(p => p.kind === 'sequence'))
+    actions.insertAdjacentHTML('afterbegin', '<button class="btn btn-secondary btn-sm" onclick="redraft(null)" ' +
+      'title="After you change your offer, rules or signature">Write all again</button>');
 
   // The kill switch gets a banner only when it's actually on — a permanent
   // bar for a thing that isn't happening is just noise.
@@ -2797,7 +2865,6 @@ function renderDraft(it) {
   const first = String(c.contact || '').split(' ')[0] || 'this person';
   const unsaved = (editing && _desk.unsaved) || {subject: it.subject || '', body: it.body || ''};
   const fixedSubject = it.kind === 'reply' ? ' readonly title="A reply keeps its subject so it stays in the thread"' : '';
-  const added = it.kind === 'sequence' && !(it.body || '').trimEnd().endsWith(_desk.footer) ? _desk.footer : '';
   const kind = held ? '<span class="tag t-bad" title="Sellbird held this instead of sending it">Held</span>'
     : '<span class="tag">' + (it.kind === 'reply' ? 'Reply' : 'Email ' + escHtml(String(it.step || 1))) + '</span>';
   const draft = editing
@@ -2818,6 +2885,8 @@ function renderDraft(it) {
       '<button class="btn btn-sm" onclick="deskEdit(' + jsq(it.id) + ')">Edit <kbd>E</kbd></button>' +
       '<button class="btn btn-ghost btn-sm" onclick="outboxAct(' + jsq(it.id) + ',\'reject\')">Skip <kbd>R</kbd></button>' +
       '<button class="btn btn-ghost btn-sm" onclick="testOpen(' + jsq(it.id) + ')">Send me a test</button>' +
+      (it.kind === 'sequence' ? '<button class="btn btn-ghost btn-sm" onclick="redraft(' + jsq(it.id) + ')" ' +
+        'title="Drop this draft and have Sellbird write it again with your current offer and rules">Write again</button>' : '') +
       onlyYou();
   return '<div class="draft' + (open ? ' open' : '') + '" data-id="' + escHtml(it.id) + '"><div class="draft-in">' +
     '<button type="button" class="draft-head" aria-expanded="' + open + '" aria-controls="dm-' + escHtml(it.id) + '" ' +
@@ -2834,7 +2903,7 @@ function renderDraft(it) {
       (held ? '<div class="banner wait">' + icon('alert') + '<div><b>Sellbird held this instead of sending it</b>' +
         '<p>' + escHtml(held) + '. Read it first: text from a website or an email can try to steer what Sellbird writes.</p></div></div>' : '') +
       '<p class="draft-to">To ' + escHtml(it.to_email) + ' · sends ' + escHtml(formatDate(it.send_at)) + '</p>' +
-      draft + (added ? '<div class="desk-footer" title="Added when it sends">' + escHtml(added) + '</div>' : '') +
+      draft + edSign(_desk.sign, it.kind, unsaved.body) +
       '<div class="draft-acts">' + acts + '</div>' +
     '</div></div></div></div></div>';
 }
@@ -2876,6 +2945,18 @@ function openDraft(id) {
     d.classList.toggle('open', on);
     d.querySelector('.draft-head').setAttribute('aria-expanded', String(on));
   });
+}
+
+// Write again with the current offer, rules and signature: the unsent
+// drafts go, and Sellbird writes new ones on its next cycle (they wait too).
+async function redraft(id) {
+  const n = id ? 1 : _desk.items.filter(x => x.kind === 'sequence').length;
+  if (!id && !confirm('Write all ' + n + ' waiting emails again with your current offer and rules? ' +
+      'Edits you made to them are lost. The new drafts wait for your approval.')) return;
+  const r = await api('/api/outbox/redraft', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(id ? {ids: [id]} : {all: true})});
+  if (r && r.success) { showToast(r.message, 'success'); loadOutbox(); }
+  else showToast(failMsg(r, 'That didn’t work.'), 'error');
 }
 
 function askAboutDraft(id) {

@@ -245,6 +245,9 @@ button:disabled { opacity: .55; cursor: default; }
   // Sellbird tab already open. Posted straight to the dashboard when the app
   // doesn't pass the card's tool calls on.
   var go = null;
+  // The approval page (needs-you card): where an email's Review goes when
+  // the app can't pass the click to Sellbird.
+  var approve = null;
   function direct(page) {
     if (!go || !window.fetch) return Promise.resolve(null);
     var ctl = window.AbortController ? new AbortController() : null;
@@ -307,6 +310,7 @@ button:disabled { opacity: .55; cursor: default; }
       var old = where.querySelector('.fb'); if (old) old.remove();
       if (how === 'tab') status(where, 'Opened in your Sellbird tab.');
       else if (how === 'opened') status(where, 'Opened Sellbird in a new tab.');
+      else if (!reached && page === 'outbox' && approve) toApproval(where);
       else if (!reached) unpassed(where, page);
       else fallback(where);
       resized();
@@ -338,6 +342,28 @@ button:disabled { opacity: .55; cursor: default; }
     var app = host.name || 'This app';
     quiet(where, app + ' doesn’t pass card clicks to Sellbird yet. Ask your agent instead.',
           'Show ' + (page || 'today') + ' in my Sellbird tab.');
+  }
+  // Open the approval page through the app; if it can't, show the link to click.
+  function toApproval(where) {
+    rpc('ui/open-link', {url: approve}, 5000).then(function (o) {
+      var ok = result(o);
+      if (ok && !ok.isError) { status(where, 'Opened your approval page in your browser.'); resized(); return; }
+      linkLine(where);
+    }, function () { linkLine(where); });
+  }
+  function linkLine(where) {
+    var box = el('div', 'fb quiet');
+    box.setAttribute('role', 'status');
+    var line = el('div', 'fbrow');
+    var p = el('p', 's', 'Open your approval page to read, edit and approve each email: ');
+    var a = el('a', '', 'open it'); a.href = approve; a.target = '_blank'; a.rel = 'noopener noreferrer';
+    p.appendChild(a); line.appendChild(p);
+    var pin = el('input', 'fbin sr'); pin.readOnly = true; pin.value = approve; pin.tabIndex = -1;
+    var pb = el('button', '', 'Copy link'); pb.type = 'button';
+    pb.addEventListener('click', function () { copy(approve, pin, pb); });
+    line.appendChild(pin); line.appendChild(pb); box.appendChild(line);
+    where.appendChild(box);
+    resized();
   }
   function quiet(where, text, prompt) {
     var box = el('div', 'fb quiet');
@@ -408,6 +434,7 @@ button:disabled { opacity: .55; cursor: default; }
 
   function render(data) {
     go = (data && data.go && /^http:\/\/(127\.0\.0\.1|localhost):\d+\/api\/navigate\/card$/.test(data.go.url || '')) ? data.go : null;
+    approve = (data && data.approve && /^http:\/\/(127\.0\.0\.1|localhost):\d+\/approve#ref=[A-Za-z0-9_-]+$/.test(data.approve.url || '')) ? data.approve.url : null;
     if (!data || typeof data !== 'object') return;
     card.textContent = '';
     if (firstRender) { card.classList.add('in'); firstRender = false; }

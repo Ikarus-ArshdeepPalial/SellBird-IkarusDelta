@@ -207,6 +207,9 @@ def test_the_cards_shape_real_answers_and_never_offer_to_approve():
         {"leads": [{"status": "new", "name": "Pat Lee", "message": "word " * 60}]},
         {"waiting": []}, {"pending": []})
     assert [i["page"] for i in needs["items"]] == ["outbox", "conversations", "leads"]
+    many = mcp_cards.needs_you_card({"pending": [{"kind": "sequence", "subject": "s", "to_email": "a@example.com"}] * 14},
+                                    [], {"leads": []}, {"waiting": []}, {"pending": []})
+    assert many["count"] == 14 and len(many["items"]) == 6 and "The first 6 are below." in many["answer"]
     assert needs["items"][2]["detail"].endswith("...") and len(needs["items"][2]["detail"]) <= 143
     assert all(i["action"] in ("Review", "Open") for i in needs["items"])
     report = mcp_cards.campaign_card({"name": "Dentists", "people": 6, "reached": 6, "sent": 36, "replied": 3,

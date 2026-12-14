@@ -279,3 +279,35 @@ async def test_already_working_asks_nothing(core, engine):  # noqa: F811
 
 def test_autopilot_is_named_in_the_question():
     assert "sends emails without asking you" in mcp_server.engine_question({"autopilot": True})
+
+
+def test_an_app_that_shows_cards_is_sent_to_the_card():
+    from types import SimpleNamespace
+    ui = SimpleNamespace(client_capabilities=mt.ClientCapabilities(extensions={mcp_server.UI_EXTENSION: {}}))
+    plain = SimpleNamespace(client_capabilities=mt.ClientCapabilities())
+    assert mcp_server.shows_cards(ui) is True
+    assert mcp_server.shows_cards(plain) is False and mcp_server.shows_cards(None) is False
+
+
+@pytest.mark.asyncio
+async def test_with_cards_the_emails_go_to_the_needs_you_card(core, monkeypatch):  # noqa: F811
+    client, _, data = core
+    item_id = await _email_in(data)
+    monkeypatch.setattr(mcp_server, "shows_cards", lambda ctx: True)
+    person = Person("accept")
+    out = await _tool(_server(client), "approve_emails", {}, person)
+    assert out["next_tool"] == "show_needs_you" and "show_needs_you" in out["message"]
+    assert out["approval_url"].startswith("http://") and person.asked == []
+    assert await _status(data, item_id) == "pending_review"
+
+
+@pytest.mark.asyncio
+async def test_the_needs_you_card_carries_the_approval_page_for_emails(core):  # noqa: F811
+    client, _, data = core
+    await _email_in(data)
+    async with Client(_server(client), mode="2026-07-28",
+                      client_info=mt.Implementation(name="claude-ai", version="1")) as c:
+        result = await c.call_tool("show_needs_you", {})
+    card = result.structured_content
+    assert card["approve"]["url"].startswith("http://") and "/approve#ref=" in card["approve"]["url"]
+    assert card["count"] == 1

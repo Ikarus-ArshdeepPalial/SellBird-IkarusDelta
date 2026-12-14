@@ -283,3 +283,20 @@ function edTestOpen(after, defaultTo, note, send) {
 
 const ED_TEST_NOTE = 'It goes out from your inbox exactly as they’d get it, with “[Test]” in front of the subject, ' +
   'including changes you haven’t saved. Nothing is approved or sent to them.';
+
+// What Sellbird adds under the email when it sends: the signature lines and
+// logo (every email) and, under a cold email, the address and opt-out line.
+// Shown under every draft so nobody wonders whether the signature is on.
+function edSign(sign, kind, body) {
+  sign = sign || {};
+  const lines = (sign.lines || []).filter(l => String(l).trim());
+  const logo = /^data:image\/(png|jpeg|gif);base64,[A-Za-z0-9+\/=]+$/.test(sign.logo || '') ? sign.logo : '';
+  const footer = String(sign.footer || '').trim();
+  const foot = kind === 'sequence' && footer && !String(body || '').trimEnd().endsWith(footer) ? footer : '';
+  if (!lines.length && !logo && !foot) return '';
+  const w = Math.max(16, Math.min(600, Number(sign.logo_width) || 120));
+  return '<div class="ed-sign"><p class="ed-sign-label">Added when it sends</p>' +
+    (lines.length ? '<p class="ed-sign-lines">' + lines.map(edEsc).join('<br>') + '</p>' : '') +
+    (logo ? '<img class="ed-sign-logo" src="' + logo + '" alt="" style="width:' + w + 'px">' : '') +
+    (foot ? '<p class="ed-sign-foot">' + edEsc(foot).replace(/\n/g, '<br>') + '</p>' : '') + '</div>';
+}

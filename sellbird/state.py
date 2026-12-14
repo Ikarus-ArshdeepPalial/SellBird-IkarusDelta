@@ -808,6 +808,10 @@ _CONVERSATION_COLUMNS = frozenset({
 })
 
 
+# Why an unsent email was cancelled when it was written again (redraft_prospect).
+REDRAFT_REASON = "written again with your current settings"
+
+
 class StateManager:
     def __init__(self, db_path: str | None = None):
         if not db_path:
@@ -2282,6 +2286,50 @@ class StateManager:
             )
             await db.commit()
             return cursor.rowcount
+
+    async def rewrite_outbox_draft(self, item_id: str, subject: str, body: str) -> int:
+        """Your agent's rewrite of an email not yet sent. Whatever it was
+        (waiting or already approved), it goes back to waiting for you: a
+        rewrite never approves and never keeps an earlier approval."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE outbox SET subject = ?, body = ?, status = 'pending_review', approved_by = '', "
+                "updated_at = ? WHERE id = ? AND status IN ('pending_review', 'approved')",
+                (subject, body, _utcnow().isoformat(), item_id),
+            )
+            await db.commit()
+            return cursor.rowcount
+
+    async def redraft_prospect(self, prospect_id: str) -> str:
+        """Throw away a prospect's unsent sequence so the Writer writes it
+        again with the current settings. '' when done, else why not: once an
+        email of theirs is sent, the sequence has started and stays."""
+        now = _utcnow().isoformat()
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                async with db.execute(
+                    "SELECT COUNT(*) FROM outbox WHERE prospect_id = ? AND kind = 'sequence' "
+                    "AND status IN ('sending', 'sent')", (prospect_id,)) as cursor:
+                    if (await cursor.fetchone())[0]:
+                        await db.rollback()
+                        return "an email to them has already gone out"
+                async with db.execute("SELECT status FROM prospects WHERE id = ?", (prospect_id,)) as cursor:
+                    row = await cursor.fetchone()
+                if row is None or row[0] not in ("new", "queued"):
+                    await db.rollback()
+                    return "they're no longer someone Sellbird writes to"
+                await db.execute(
+                    "UPDATE outbox SET status = 'cancelled', error = ?, updated_at = ? "
+                    "WHERE prospect_id = ? AND kind = 'sequence' AND status IN ('pending_review', 'approved')",
+                    (REDRAFT_REASON, now, prospect_id))
+                await db.execute("UPDATE prospects SET status = 'new', updated_at = ? WHERE id = ?",
+                                 (now, prospect_id))
+                await db.commit()
+                return ""
+            except BaseException:
+                await db.rollback()
+                raise
 
     async def restore_hand_cancelled_outbox(self, prospect_id: str, reason: str) -> int:
         """Undo a cancel made with `reason`: those items go back for review.

@@ -2399,3 +2399,25 @@ th.num .sortbtn { flex-direction: row-reverse; }
 .test-status.ok { color: var(--ok, #2f8a5b); }
 .test-status.bad { color: var(--danger, #c0392b); }
 .test-status[hidden] { display: none; }
+
+/* What to say to your agent */
+#guide-body .banner { margin-bottom: var(--sp-6); }
+.guide-grid { columns: 2 440px; column-gap: var(--sp-6); }
+.guide-sec { break-inside: avoid; margin-bottom: var(--sp-6); }
+.guide-sec h2 { font-size: var(--fs-h3); font-weight: 600; letter-spacing: -0.01em; margin-bottom: var(--sp-2); }
+.guide-note { font-size: var(--fs-ui); color: var(--text-2); line-height: 1.55; margin-bottom: var(--sp-3); text-wrap: pretty; }
+.guide-list { list-style: none; margin: 0; padding: 0; background: var(--surface); border-radius: var(--r-md); box-shadow: var(--shadow-border); }
+.guide-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px var(--sp-3); padding: 12px var(--sp-4); }
+.guide-row + .guide-row { border-top: 1px solid var(--line); }
+.guide-label { grid-column: 1; font-size: 12px; font-weight: 600; color: var(--fg2); text-transform: uppercase; letter-spacing: .04em; }
+.guide-text { grid-column: 1; font-size: var(--fs-body); line-height: 1.5; }
+.guide-row .btn { grid-column: 2; grid-row: 1 / span 2; }
+.guide-text mark { background: var(--chip); color: inherit; border-radius: 4px; padding: 0 2px; }
+
+
+/* What Sellbird adds under a draft when it sends: signature, logo, footer */
+.ed-sign { max-width: 72ch; margin: 10px 0 12px; padding: 10px 0 0; border-top: 1px dashed var(--line2); font-size: 14px; line-height: 1.55; color: var(--fg2); }
+.ed-sign-label { margin: 0 0 4px; font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--fg3); }
+.ed-sign-lines { margin: 0; white-space: normal; }
+.ed-sign-logo { display: block; height: auto; max-width: 100%; margin-top: 10px; }
+.ed-sign-foot { margin: 10px 0 0; font-size: 12px; color: var(--fg3); }

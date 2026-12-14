@@ -39,6 +39,7 @@
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 2.4 17.5A2 2 0 0 0 4.1 20.5h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></symbol>
     <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H11v16H5.5A1.5 1.5 0 0 1 4 18.5z"/><path d="M20 5.5A1.5 1.5 0 0 0 18.5 4H13v16h5.5a1.5 1.5 0 0 0 1.5-1.5z"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.6 4.5L20 16M20 20v-4h-4"/></symbol>
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></symbol>
     <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
@@ -83,6 +84,7 @@
   <button type="button" class="jobchip" id="job-chip" hidden onclick="goTab('discover')" title="A job is running. Open Find businesses"></button>
   <button type="button" class="agentchip not-connected" id="agent-chip" onclick="goTab('agent')" aria-label="Your agent. Open its settings"><span class="dot-live" aria-hidden="true"></span><span class="lbl">Your agent</span></button>
   <div class="brand-tools">
+    <button type="button" class="tool-btn" onclick="goTab('guide')" title="What to say to your agent" aria-label="What to say to your agent"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg></button>
     <button type="button" class="tool-btn" onclick="loadCurrentTab()" title="Refresh this page" aria-label="Refresh this page"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
   </div>
 </header>
@@ -675,6 +677,11 @@
 </div>
 
 <!-- Help -->
+<div id="guide" class="section">
+  <div class="section-head"><div><h1 tabindex="-1">What to say to your agent</h1><p>Copy a line, fill in the [brackets], and paste it to your agent. No code needed.</p></div></div>
+  <div id="guide-body"></div>
+</div>
+
 <div id="help" class="section">
   <div class="section-head"><div><h1 tabindex="-1">Help</h1><p>What Sellbird is, how it works, and how to fix the usual problems.</p></div></div>
 

@@ -52,7 +52,10 @@ def browser():
         try:
             b = p.chromium.launch()
         except Exception:
-            pytest.skip("Playwright has no Chromium here")
+            try:     # Windows without Playwright's Chromium: Edge is Chromium too
+                b = p.chromium.launch(channel="msedge")
+            except Exception:
+                pytest.skip("Playwright has no Chromium here")
         yield b
         b.close()
 
@@ -193,4 +196,33 @@ def test_a_pass_for_somewhere_other_than_this_machines_dashboard_is_ignored(brow
     page.frame_locator("#f").locator("button.pri").first.click()
     page.wait_for_timeout(500)
     assert hits == []
+    page.close()
+
+
+APPROVE = "http://127.0.0.1:5555/approve#ref=" + "R" * 22
+
+
+def _click_approve(browser, mode):
+    page = browser.new_page()
+    card = {**CARD, "approve": {"url": APPROVE}}
+    page.set_content(HOST % (json.dumps(mcp_cards.card_html()).replace("</", "<\\/"), json.dumps(card), json.dumps(LINK),
+                             json.dumps(CLAUDE), json.dumps(0), json.dumps(mode), json.dumps("refuse")))
+    frame = page.frame_locator("#f")
+    frame.locator("button.pri").first.click()
+    page.wait_for_timeout(800)
+    return page, frame
+
+
+def test_when_the_app_drops_the_click_an_email_opens_the_approval_page(browser):
+    page, frame = _click_approve(browser, "open")
+    opened = [m["params"]["url"] for m in page.evaluate("window.seen") if m["method"] == "ui/open-link"]
+    assert opened == [APPROVE]
+    assert "Opened your approval page in your browser." in frame.locator(".fb").inner_text()
+    page.close()
+
+
+def test_when_the_app_wont_open_it_the_approval_link_is_shown_to_click(browser):
+    page, frame = _click_approve(browser, "refuse")
+    fb = frame.locator(".fb")
+    assert fb.locator("a").get_attribute("href") == APPROVE and fb.locator("button").inner_text() == "Copy link"
     page.close()
