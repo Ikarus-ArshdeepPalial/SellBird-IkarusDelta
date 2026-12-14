@@ -427,3 +427,7 @@ A book button in the top bar opens a page of plain prompts by job (setup, every 
 ## Built: the signature shows under every draft
 
 Outbound, Approvals and the approval link show, under each email, what Sellbird adds when it sends: the signature lines, the logo and (cold email) the address and opt-out line, marked "Added when it sends". The agent's `draft_rewrite` is told to end with the first name only and never write the signature in.
+
+## Fixed: reconnecting Codex failed with "The change didn't check out"
+
+When Codex already had a Sellbird entry with per-tool "always allow" choices (`[mcp_servers.sellbird.tools.*]`), `sellbird connect` refused and restored the file. Reconnecting now keeps those choices, uninstalling removes them with the entry, and an entry with them counts as connected.
