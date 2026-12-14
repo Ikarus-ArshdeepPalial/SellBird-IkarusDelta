@@ -902,11 +902,14 @@ async def save_offer_route(request: Request):
     ideas = [str(i) for i in ideas] if isinstance(ideas, list) else None
     target = _offer_config_file()
     try:
+        if getattr(request.state, "principal", "") == "agent":
+            ideas = None      # your agent sets the offer; the saved ideas stay yours
         save_offer(target, entry, ideas)
         from sellbird.offer import PROPOSED_KEY
         state = _state()
         await state.init_db()
         await state.delete_setting(PROPOSED_KEY)
+        await state.log_action("offer_saved", "dashboard", {"entry": entry, "by": _who_did_it(request)})
     except Exception as e:
         return JSONResponse({"success": False, "message": f"Couldn't save to {target.name}: {e}"},
                             status_code=500)
@@ -3207,6 +3210,77 @@ async def _edit_problem(state, item: dict, subject: str, text: str) -> tuple[str
     if not gate:
         return subject, "The sender would have blocked this: " + "; ".join(gate.reasons)
     return subject, ""
+
+
+def _who_did_it(request: Request) -> str:
+    return "agent" if getattr(request.state, "principal", "") == "agent" else "you"
+
+
+@app.post("/api/outbox/{item_id}/rewrite")
+async def outbox_rewrite(item_id: str, request: Request):
+    """Your agent rewrites one email not yet sent. It goes back to waiting for
+    your approval, even if you had approved it: a rewrite never sends."""
+    body = await _json_body(request)
+    subject = " ".join(str(body.get("subject") or "").split())
+    text = str(body.get("body") or "").strip()
+    why = " ".join(str(body.get("why") or "").split())[:300]
+    state = _state()
+    await state.init_db()
+    item = await state.get_outbox_item(item_id)
+    if not item or item.get("status") not in ("pending_review", "approved"):
+        return _refuse("Only an email that hasn't gone out yet can be rewritten.", 409)
+    subject, problem = await _edit_problem(state, item, subject or item.get("subject", ""), text)
+    if problem:
+        return _refuse(problem, 400)
+    if not await state.rewrite_outbox_draft(item_id, subject, text):
+        return _refuse("Only an email that hasn't gone out yet can be rewritten.", 409)
+    await state.log_action("outbox_rewritten", "dashboard", {
+        "outbox_id": item_id, "to_email": item.get("to_email", ""), "by": _who_did_it(request),
+        "why": why, "was_approved": item.get("status") == "approved",
+        "old_subject": item.get("subject", ""), "old_body": item.get("body", "")})
+    return {"success": True, "status": "pending_review",
+            "message": "Rewritten. It waits for your approval in Outbound."}
+
+
+REDRAFT_MAX = 200
+
+
+@app.post("/api/outbox/redraft")
+async def outbox_redraft(request: Request):
+    """Write emails again with the current settings (offer, rules, signature):
+    their unsent drafts are dropped and the people go back to the Writer,
+    which writes new drafts on its next cycle. Those wait for approval like
+    any other. `ids` (outbox ids) or `all: true` for every waiting first email."""
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    pending = (await state.get_outbox(status="pending_review", limit=1000, kind="sequence")
+               + await state.get_outbox(status="approved", limit=1000, kind="sequence"))
+    pending = [p for p in pending if p.get("prospect_id")]
+    ids = body.get("ids")
+    if body.get("all") is True:
+        chosen = pending
+    elif isinstance(ids, list) and ids:
+        wanted = {str(i) for i in ids}
+        chosen = [p for p in pending if p.get("id") in wanted]
+    else:
+        return _refuse("Say which emails (ids), or all.", 400)
+    people = list(dict.fromkeys(p["prospect_id"] for p in chosen))[:REDRAFT_MAX]
+    if not people:
+        return _refuse("None of those is a cold email waiting to go out. A reply is rewritten "
+                       "one at a time instead.", 400)
+    done, left = [], []
+    for pid in people:
+        why = await state.redraft_prospect(pid)
+        (left if why else done).append({"prospect_id": pid, **({"why": why} if why else {})})
+    await state.log_action("outbox_redrafted", "dashboard", {"people": len(done), "by": _who_did_it(request)})
+    working = _check_sellbird_pid() is not None
+    msg = (f"{len(done)} {'person goes' if len(done) == 1 else 'people go'} back to be written again with your "
+           f"current settings. " + ("New drafts show up in Outbound within a few minutes."
+                                    if working else "Start Sellbird so it writes them."))
+    if left:
+        msg += f" {len(left)} left as they are: their first email has already gone out."
+    return {"success": True, "rewriting": len(done), "left": left, "sellbird_working": working, "message": msg}
 
 
 @app.post("/api/outbox/{item_id}/edit")

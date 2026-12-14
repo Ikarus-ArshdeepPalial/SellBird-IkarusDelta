@@ -142,6 +142,9 @@ def test_the_allowlist_is_reads_estimates_pause_and_offer_proposals_only():
                      # Pausing Sellbird stops work; starting it needs the user's Yes.
                      "/api/sellbird/stop", "/api/chat-approve/engine",
                      "/api/offer/suggest", "/api/offer/preview", "/api/offer/propose",
+                     # Writing is the agent's job: the offer, a rewrite (back to waiting
+                     # for the user, even if approved) and writing drafts again. None sends.
+                     "/api/offer", "/api/outbox/[^/]+/rewrite", "/api/outbox/redraft",
                      "/api/prospects/[^/]+/stage", "/api/prospects/[^/]+/meeting",
                      # A text draft waits for the user; the check and a block send nothing.
                      "/api/texts", "/api/consent/check", "/api/phone-blocks",
@@ -173,7 +176,9 @@ def test_the_allowlist_is_reads_estimates_pause_and_offer_proposals_only():
                      "/api/chat-approve/searches/[^/]+", "/api/chat-approve/emails")
     for method, pattern in agent_policy.AGENT_ROUTES:
         assert method == "GET" or pattern in allowed_posts
-    assert not agent_policy.agent_may("POST", "/api/offer")
+    assert agent_policy.agent_may("POST", "/api/offer")          # the user asked it to write
+    assert not agent_policy.agent_may("POST", "/api/outbox/x/approve")
+    assert not agent_policy.agent_may("POST", "/api/outbox/x/edit")
     assert not agent_policy.agent_may("POST", "/api/company")
     assert not agent_policy.agent_may("DELETE", "/api/offer/propose")
     assert agent_policy.agent_may("HEAD", "/api/today")

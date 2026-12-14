@@ -2483,6 +2483,9 @@ async function loadOutbox() {
   actions.innerHTML = data.paused
     ? onlyYou() + '<button class="btn btn-primary btn-sm" onclick="sendingToggle(\'resume\')">Resume sending</button>'
     : '<button class="btn btn-secondary btn-sm" onclick="sendingToggle(\'pause\')">Pause all sending</button>';
+  if (pending.some(p => p.kind === 'sequence'))
+    actions.insertAdjacentHTML('afterbegin', '<button class="btn btn-secondary btn-sm" onclick="redraft(null)" ' +
+      'title="After you change your offer, rules or signature">Write all again</button>');
 
   // The kill switch gets a banner only when it's actually on — a permanent
   // bar for a thing that isn't happening is just noise.
@@ -2818,6 +2821,8 @@ function renderDraft(it) {
       '<button class="btn btn-sm" onclick="deskEdit(' + jsq(it.id) + ')">Edit <kbd>E</kbd></button>' +
       '<button class="btn btn-ghost btn-sm" onclick="outboxAct(' + jsq(it.id) + ',\'reject\')">Skip <kbd>R</kbd></button>' +
       '<button class="btn btn-ghost btn-sm" onclick="testOpen(' + jsq(it.id) + ')">Send me a test</button>' +
+      (it.kind === 'sequence' ? '<button class="btn btn-ghost btn-sm" onclick="redraft(' + jsq(it.id) + ')" ' +
+        'title="Drop this draft and have Sellbird write it again with your current offer and rules">Write again</button>' : '') +
       onlyYou();
   return '<div class="draft' + (open ? ' open' : '') + '" data-id="' + escHtml(it.id) + '"><div class="draft-in">' +
     '<button type="button" class="draft-head" aria-expanded="' + open + '" aria-controls="dm-' + escHtml(it.id) + '" ' +
@@ -2876,6 +2881,18 @@ function openDraft(id) {
     d.classList.toggle('open', on);
     d.querySelector('.draft-head').setAttribute('aria-expanded', String(on));
   });
+}
+
+// Write again with the current offer, rules and signature: the unsent
+// drafts go, and Sellbird writes new ones on its next cycle (they wait too).
+async function redraft(id) {
+  const n = id ? 1 : _desk.items.filter(x => x.kind === 'sequence').length;
+  if (!id && !confirm('Write all ' + n + ' waiting emails again with your current offer and rules? ' +
+      'Edits you made to them are lost. The new drafts wait for your approval.')) return;
+  const r = await api('/api/outbox/redraft', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(id ? {ids: [id]} : {all: true})});
+  if (r && r.success) { showToast(r.message, 'success'); loadOutbox(); }
+  else showToast(failMsg(r, 'That didn’t work.'), 'error');
 }
 
 function askAboutDraft(id) {

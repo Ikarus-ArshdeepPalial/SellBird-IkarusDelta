@@ -46,15 +46,19 @@ writes cold email, sends it from the user's own inboxes and handles replies.
 
 You can read everything (today's summary, campaigns, prospects, companies, conversations,
 the Outbox, signals, inboxes, usage, setup, the company profile), estimate what a
-discovery run would cost, and pause sending or one inbox. You also help the user design
-the offer every first email ends with (offer_suggest, offer_preview, offer_propose): they
-confirm it in the dashboard. You can find more businesses with discover_run, inside the
+discovery run would cost, and pause sending or one inbox. Writing is your job too: work
+out the offer every first email ends with (offer_suggest, offer_preview) and set it with
+offer_set once the user agrees; rewrite an email that hasn't gone out with draft_rewrite
+(read it with outbox_list first); after the offer, rules or signature change, have the
+waiting ones written again with drafts_write_again. A rewritten or rewritten-again email
+always waits for the user's approval: sending and approving stay theirs. You can find more businesses with discover_run, inside the
 auto-search limits the user set (auto_search shows them): a search outside them waits for
 the user. Asked "anything for me?" or what happened today, call daily_brief and answer with
 its summary. When a search or emails wait, don't ask "should I?" yourself: call
 approve_search or approve_emails right away. Sellbird asks the user a plain Yes / No
-question itself, which only they can answer; you get their answer. Never ask twice. If their
-app can't show it, you get approval_url: give it to them as a link. If approving from the chat is turned off, give them
+question itself, which only they can answer; you get their answer. Never ask twice. Emails
+are never approved in the chat: approve_emails says to show the What needs you card, or gives
+approval_url to share as a link. If approving from the chat is turned off, give them
 the approval link (approval_link). Never lead with "open the dashboard".
 Asked how a search or
 reading websites is going, call run_status once and answer with its summary. Never poll it
@@ -286,6 +290,31 @@ async def _setting_off(c) -> bool:
     return isinstance(setting, dict) and setting.get("enabled") is False
 
 
+# An app that draws Sellbird's cards (Claude desktop, Codex) shows the
+# What needs you card instead: its Review buttons open each email in the
+# dashboard beside the chat. The link stays as the way in from elsewhere.
+EMAILS_CARD = ("{n} email(s) wait for the user. Emails are approved one by one, never in the "
+               "chat. Call show_needs_you now: its card lists each one with Review, which opens "
+               "it in the dashboard beside the chat, where they read, edit and approve or skip it. "
+               "Lead with the card, not the link; mention approval_url once, as the way to approve "
+               "from another browser or their phone. Don't open anything or approve anything yourself.")
+UI_EXTENSION = "io.modelcontextprotocol/ui"
+
+
+def shows_cards(ctx) -> bool:
+    """Whether this app draws MCP App cards (it says so in its capabilities)."""
+    try:
+        caps = ctx.client_capabilities
+    except Exception:
+        return False
+    if caps is None:
+        return False
+    for group in (getattr(caps, "extensions", None), getattr(caps, "experimental", None)):
+        if isinstance(group, dict) and UI_EXTENSION in group:
+            return True
+    return False
+
+
 EMAILS_HERE = ("{n} email(s) wait for the user. Emails are approved one by one on the Approvals "
                "screen, never in the chat: give them approval_url as a link and say they can "
                "read, edit and approve or skip each one there. Don't open it yourself, don't "
@@ -379,6 +408,10 @@ async def _emails_waiting(ids: list[str] | None, ctx: Context):
         # Emails are never approved in a chat question: one Yes for several emails
         # is too easy to give without reading them. The user reads, edits and
         # approves each one on the Approvals screen.
+        if shows_cards(ctx):
+            out = await _fallback(c, EMAILS_CARD.format(n=len(ready)))
+            out["next_tool"] = "show_needs_you"
+            return Skip(out)
         return Skip(await _fallback(c, EMAILS_HERE.format(n=len(ready))))
     except Exception:
         logger.exception("Sellbird couldn't read the waiting emails")
@@ -631,7 +664,8 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
 
     @server.tool()
     async def outbox_list() -> dict:
-        """Email waiting for approval, approved and scheduled, and recently sent or failed."""
+        """Email waiting for approval, approved and scheduled, and recently sent or failed,
+        with each one's id, subject and body (to rewrite one: draft_rewrite)."""
         return await read("/api/outbox")
 
     @server.tool()
@@ -734,10 +768,11 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
             ids: list[str] | None = None,
             waiting: Annotated[object, Resolve(_emails_waiting)] = None,
             answer: Annotated[ElicitationResult[Question], Resolve(_emails_answer)] = None) -> dict:
-        """When emails wait for the user: returns approval_url, the Approvals screen where they
-        read, edit and approve or skip each email one by one. It never approves anything and
-        asks no question in the chat. Give them the link; don't open it yourself. `ids` are
-        outbox ids from outbox_list (empty: all waiting)."""
+        """When emails wait for the user: says how they review them, one by one. In an app
+        that shows Sellbird's cards it returns next_tool "show_needs_you": call it, so they
+        get the card whose Review buttons open each email beside the chat. Elsewhere give
+        approval_url as a link. It never approves anything and asks no question in the chat;
+        don't open anything yourself. `ids` are outbox ids from outbox_list (empty: all)."""
         if isinstance(waiting, Skip):
             return waiting.out
         if _said(answer) != "yes":
@@ -768,7 +803,8 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
         """Answer "anything for me?" / "what happened today?" in one message. `summary` says what
         was found, written, sent and replied in the last day, what waits for the user, and any
         job running or stopped. When a search waits, call approve_search (Sellbird asks the user
-        itself: don't ask first). When emails wait, give approval_url: each one is approved there.
+        itself: don't ask first). When emails wait, call approve_emails and do what it says (the What needs you card,
+        or approval_url as a link).
         `approval_link.url` is the fallback when approving from the chat is off: give it as a
         link, and never open it yourself. Lead with this, not with "open the dashboard"."""
         async def brief(c):
@@ -1116,6 +1152,33 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
         waits on dashboard → Your company until they click Use this offer: only
         the user changes what every first email offers."""
         return await guarded(lambda c: c.post("/api/offer/propose", {"entry": entry, "why": why}))
+
+    @server.tool()
+    async def offer_set(entry: str) -> dict:
+        """Set the offer every new first email ends with, when the user asked for it or
+        agreed to the wording. Emails already written keep theirs: call drafts_write_again
+        to write the waiting ones with it. Empty `entry` clears it (emails end with a question)."""
+        return await guarded(lambda c: c.post("/api/offer", {"entry": entry}))
+
+    @server.tool()
+    async def draft_rewrite(id: str, body: str, subject: str = "", why: str = "") -> dict:
+        """Rewrite one email that hasn't gone out (an outbox id from outbox_list): the whole
+        new body, and a new subject if it should change (a reply keeps its subject). Keep any
+        [picture: ID] line the user put in, and don't add links they didn't ask for. It goes
+        back to waiting for the user's approval, even if they had approved it: it never sends.
+        Refused, with the reason, if the sender would block it. `why` says what you changed."""
+        return await guarded(lambda c: c.post(f"/api/outbox/{quote(id, safe='')}/rewrite",
+                                              {"subject": subject, "body": body, "why": why}))
+
+    @server.tool()
+    async def drafts_write_again(ids: list[str] | None = None, all: bool = False) -> dict:
+        """Have Sellbird write waiting cold emails again with the current settings (offer,
+        rules, signature), after those changed. `ids` are outbox ids from outbox_list, or
+        all=True for every waiting one. Their unsent drafts are dropped; Sellbird writes new
+        ones on its next cycle (while it's working), and those wait for approval. People whose
+        first email already went out are left as they are: use draft_rewrite for those."""
+        payload = {"all": True} if all else {"ids": list(ids or [])}
+        return await guarded(lambda c: c.post("/api/outbox/redraft", payload))
 
     @server.tool()
     async def offers_accepted() -> dict:

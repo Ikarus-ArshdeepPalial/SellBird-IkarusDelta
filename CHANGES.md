@@ -410,3 +410,12 @@ every small step.
 - The editor saves text with three marks: `[b]bold[/b]`, `[link: words | https://...]` and a `[picture: ID]` line. Sending turns them into HTML with a plain-text copy (`integrations/signature.py`); the writing rules and Instantly read them as plain words; the autopilot gate still checks every link's address.
 - **Send me a test**: on every draft, also while editing (it sends the unsaved text). Goes from your inbox to your address (empty: the sending address), exactly as the prospect would get it, with "[Test]" before the subject. Approves and sends nothing to the prospect. At most 10 in 10 minutes. `POST /api/outbox/{id}/test`, dashboard only.
 
+## Built: your agent writes, rewrites and sets the offer
+
+Sending and approving stay the user's; writing is the agent's job.
+
+- `draft_rewrite` (`POST /api/outbox/{id}/rewrite`): rewrite one email that hasn't gone out. It goes back to waiting for approval, even if it was approved. Refused, with the reason, when the sender would block it. Logged with the old text and who did it.
+- `drafts_write_again` (`POST /api/outbox/redraft`, ids or all): after the offer, rules or signature change, the waiting cold drafts are cancelled ("written again with your current settings") and the people go back to the Writer, which writes them afresh next cycle. Anyone whose first email already went out is left alone.
+- `offer_set` (`POST /api/offer`, now allowed for the agent): sets the offer every new first email ends with. The agent can't change the saved offer ideas.
+- Outbound: **Write again** on a cold draft, and **Write all again** at the top.
+

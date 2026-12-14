@@ -72,6 +72,12 @@ AGENT_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", r"/api/offer/suggest"),       # ideas only, saves nothing you'd send
     ("POST", r"/api/offer/preview"),       # writes a sample, saves and sends nothing
     ("POST", r"/api/offer/propose"),       # you confirm it on Your company
+    # Writing is your agent's job; sending and approving stay yours. A rewrite
+    # puts the email back to waiting for you, and a redraft only makes new
+    # drafts, which wait too.
+    ("POST", r"/api/offer"),                         # set the offer every new first email ends with
+    ("POST", r"/api/outbox/[^/]+/rewrite"),          # rewrite one unsent email
+    ("POST", r"/api/outbox/redraft"),                # write drafts again with current settings
     ("POST", r"/api/inboxes/[^/]+/pause"), # one inbox; resuming is yours too
     ("GET", r"/api/calendar"),
     ("GET", r"/api/numbers"),
@@ -152,6 +158,9 @@ ROUTE_WORDS: tuple[tuple[str, str], ...] = (
     (r"/api/offer/suggest", "Suggest offers"),
     (r"/api/offer/preview", "Write a sample email for an offer"),
     (r"/api/offer/propose", "Propose an offer for you to confirm"),
+    (r"/api/offer", "Set the offer every new first email ends with"),
+    (r"/api/outbox/[^/]+/rewrite", "Rewrite an email waiting to go out (it waits for you again)"),
+    (r"/api/outbox/redraft", "Write waiting emails again with your current settings"),
     (r"/api/inboxes/[^/]+/pause", "Pause one inbox"),
     (r"/api/calendar", "Read the calendar"),
     (r"/api/numbers", "Read the numbers"),
