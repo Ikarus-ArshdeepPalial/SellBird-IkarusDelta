@@ -714,6 +714,29 @@ def _statements(script: str) -> list[str]:
     return out
 
 
+async def _use_wal(db) -> None:
+    """Switch the file to WAL once. SQLite doesn't wait on its busy timeout
+    for this switch, so a second process opening a brand-new database at the
+    same moment got "database is locked" at once: try again for a while."""
+    import asyncio
+    loop = asyncio.get_running_loop()
+    give_up = loop.time() + BUSY_TIMEOUT_SECONDS
+    while True:
+        async with db.execute("PRAGMA journal_mode") as cursor:
+            row = await cursor.fetchone()
+        if row and str(row[0]).lower() == "wal":
+            return
+        try:
+            await db.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e) and "busy" not in str(e):
+                raise
+            if loop.time() > give_up:
+                raise
+            await asyncio.sleep(0.05)
+
+
 async def _apply_migration(db, script: str, target: int) -> None:
     """One upgrade step, all or nothing.
 
@@ -722,9 +745,20 @@ async def _apply_migration(db, script: str, target: int) -> None:
     version number; the next start ran it again and failed for good on
     "duplicate column name". Here the step and its version number commit
     together or not at all, and a column that already exists counts as
-    added, which also mends a database a half-done step left behind."""
-    await db.execute("BEGIN")
+    added, which also mends a database a half-done step left behind.
+
+    BEGIN IMMEDIATE takes the write lock first, so two processes (or the
+    dashboard's keeper and a request) upgrading at once queue on the busy
+    timeout. A plain BEGIN reads first and then fails at once with "database
+    is locked" when it tries to write. The version is read again inside the
+    lock: the other one may have just applied this step."""
+    await db.execute("BEGIN IMMEDIATE")
     try:
+        async with db.execute("PRAGMA user_version") as cursor:
+            (now,) = await cursor.fetchone()
+        if now >= target:
+            await db.rollback()
+            return
         for stmt in _statements(script):
             # Comment lines above a statement don't hide what it is.
             code = " ".join(l for l in stmt.splitlines() if not l.strip().startswith("--"))
@@ -805,7 +839,7 @@ class StateManager:
         async with self._connect() as db:
             # WAL is persistent in the DB file: readers (dashboard) never
             # block the writer (agent) and vice versa.
-            await db.execute("PRAGMA journal_mode=WAL")
+            await _use_wal(db)
             await db.execute("PRAGMA synchronous=NORMAL")
 
             async with db.execute("PRAGMA user_version") as cursor:

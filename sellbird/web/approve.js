@@ -99,7 +99,8 @@ function emailCard(e) {
   actions.append(
     button('Approve', 'btn-primary', () => act(e, {action: 'approve'})),
     button('Edit', 'btn-secondary', () => editMode(card, e)),
-    button('Don\'t send', 'btn-secondary', () => act(e, {action: 'reject'})));
+    button('Don\'t send', 'btn-secondary', () => act(e, {action: 'reject'})),
+    button('Send me a test', 'btn-ghost', () => testOpen(actions, e, null)));
   card.append(actions);
   return card;
 }
@@ -111,7 +112,7 @@ edHooks.pictures = async () => {
   if (view && !Array.isArray(view.pictures)) say('Restart "sellbird dashboard" to pick pictures here.');
   return (view && view.pictures) || [];
 };
-edHooks.toast = msg => say(msg);
+edHooks.toast = (msg, kind, inBox) => { if (!inBox) say(msg); };  // a test's answer shows in its own box
 edHooks.upload = async (input, title) => {
   const file = input.files && input.files[0];
   if (!file) return null;
@@ -162,11 +163,24 @@ function editMode(card, e) {
       if (!subject.value.trim() || !text) { say('Subject and body are both required.'); return; }
       act(e, {action: 'edit', subject: subject.value, body: text});
     }),
-    button('Cancel', 'btn-secondary', render));
+    button('Cancel', 'btn-secondary', render),
+    button('Send me a test', 'btn-ghost', () => testOpen(actions, e, {subject: subject.value, body: editorMarkup(body)}, subject, body)));
   card.append(subject, frame, warn, actions);
   edFillPictures(body);
   _edActive = body;
   body.focus();
+}
+
+// Send me a test: to your own address unless you type another. While
+// editing it sends the text in the editor.
+function testOpen(actions, e, _unused, subjectEl, bodyEl) {
+  edTestOpen(actions, (view && view.test_to) || '', ED_TEST_NOTE, async to => {
+    const payload = {to};
+    if (bodyEl) { payload.subject = subjectEl.value; payload.body = editorMarkup(bodyEl); }
+    const {status, data} = await call(encodeURIComponent(REF) + '/emails/' + encodeURIComponent(e.id) + '/test', payload);
+    if (status === 401 || status === 403) return {success: false, message: NOT_REMEMBERED};
+    return data;
+  });
 }
 
 async function act(e, body) {

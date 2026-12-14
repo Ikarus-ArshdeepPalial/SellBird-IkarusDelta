@@ -246,3 +246,40 @@ async function edFillPictures(root) {
     else { el.classList.add('gone'); label.textContent = 'A picture that is no longer in your library. It is left out.'; }
   });
 }
+
+// ── Send me a test: an address box (your own address filled in), under
+// `after`. send(to) does the sending and returns {success, message}.
+function edTestOpen(after, defaultTo, note, send) {
+  const old = after.parentNode.querySelector('.test-row');
+  if (old) { old.remove(); return; }
+  const row = document.createElement('div');
+  row.className = 'test-row';
+  row.innerHTML = '<label class="form-label">Send a test of this email to</label>' +
+    '<div class="with-btn"><input class="form-input" type="email" autocomplete="email" placeholder="you@yourcompany.com">' +
+    '<button type="button" class="btn btn-primary btn-sm">Send test</button>' +
+    '<button type="button" class="btn btn-ghost btn-sm">Close</button></div>' +
+    '<p class="form-hint"></p><p class="test-status" role="status" hidden></p>';
+  const status = row.querySelector('.test-status');
+  const input = row.querySelector('input'), go = row.querySelectorAll('button')[0];
+  input.value = defaultTo || '';
+  row.querySelector('.form-label').htmlFor = input.id = 'ed-test-' + Math.random().toString(36).slice(2, 8);
+  row.querySelector('.form-hint').textContent = note;
+  const fire = async () => {
+    const to = input.value.trim();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) { edHooks.toast('Type the address to send the test to.', 'error'); input.focus(); return; }
+    go.disabled = true; go.textContent = 'Sending…';
+    const r = await send(to);
+    go.disabled = false; go.textContent = 'Send test';
+    const ok = !!(r && r.success), msg = (r && r.message) || 'The test didn’t send.';
+    status.textContent = msg; status.className = 'test-status ' + (ok ? 'ok' : 'bad'); status.hidden = false;
+    edHooks.toast(msg, ok ? 'success' : 'error', true);
+  };
+  go.addEventListener('click', fire);
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); fire(); } });
+  row.querySelectorAll('button')[1].addEventListener('click', () => row.remove());
+  after.after(row);
+  input.focus(); input.select();
+}
+
+const ED_TEST_NOTE = 'It goes out from your inbox exactly as they’d get it, with “[Test]” in front of the subject, ' +
+  'including changes you haven’t saved. Nothing is approved or sent to them.';
