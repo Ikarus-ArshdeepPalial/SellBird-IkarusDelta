@@ -2464,3 +2464,11 @@ th.co-check, td.co-check { width: 36px; padding-right: 0; }
 .co-table tr.co-skipped .cell-main, .co-table tr.co-skipped .cell-sub { opacity: .6; }
 td.co-st-wait { color: var(--wait); font-weight: 600; }
 td.co-st-skip { color: var(--text-3); }
+
+/* Changing a limit (Set up → Limits and rules) */
+.lim-row .lim-edit-btn { margin-left: var(--sp-2); }
+.lim-edit { padding: var(--sp-3) var(--sp-4) var(--sp-4); border-top: 1px solid var(--line); background: var(--surface-2); }
+.lim-edit form { display: flex; flex-direction: column; gap: var(--sp-3); }
+.lim-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: var(--sp-3); }
+.lim-grid .form-group { margin: 0; display: flex; flex-direction: column; gap: 6px; }
+.lim-edit .form-actions { display: flex; gap: var(--sp-2); }

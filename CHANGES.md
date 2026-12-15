@@ -460,3 +460,12 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
 - Adding a contact yourself to a waiting company picks it; adding one to a skipped company asks you to pick it first.
 - Today says how many companies wait for you, and so does the agent's daily brief. Your agent: `companies_pick` (`POST /api/companies/pick`), when you tell it which to work on or skip; it can't change the switch. Migration v25 (`companies.pick_status`). Tests: `tests/test_pick_companies.py`.
 
+
+## Built: change limits from the dashboard, and follow-up gaps
+
+- Set up → Limits and rules: every email and text limit has an **Edit** button (emails a day, per inbox a day,
+  bounce limit, sending hours, quiet hours, follow-ups, catch-all addresses, texting quiet hours, replies to
+  people who text first). `POST /api/limits` writes to the config file Sellbird reads, keeps a `.bak`, and
+  saves only if the whole file still loads (`sellbird/limits.py`). The agent can't call it.
+- New `writer.follow_up_days` (days before email 2, 3, ...; the last repeats). Empty keeps 3 then 4 days. The
+  Writer uses the user's gaps whatever the model returns. Emails already waiting keep their dates.

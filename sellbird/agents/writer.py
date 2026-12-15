@@ -98,12 +98,24 @@ PERSONAL_SHAPE = f"""- 60 words at most, and aim for 30-50. Every word you cut r
 DEFAULT_SEQUENCE_LENGTH = 3
 
 
-def follow_up_delay(step: int) -> int:
-    """Days to wait before sequence step ``step`` (1-based) when nobody set one."""
-    return 0 if step <= 1 else 3 if step == 2 else 4
+def follow_up_delay(step: int, days=None) -> int:
+    """Days to wait before sequence step ``step`` (1-based). ``days`` is
+    writer.follow_up_days ([before email 2, before email 3, ...], the last
+    repeating); without it, 3 days and then 4."""
+    if step <= 1:
+        return 0
+    if days:
+        return int(days[min(step - 2, len(days) - 1)])
+    return 3 if step == 2 else 4
 
 
-def sequence_shape(length: int = DEFAULT_SEQUENCE_LENGTH) -> str:
+def _when(step: int, days=None) -> str:
+    n = follow_up_delay(step, days)
+    unit = "day" if n == 1 else "days"
+    return f"{n} {unit} later" if step == 2 else f"{n} {unit} after that"
+
+
+def sequence_shape(length: int = DEFAULT_SEQUENCE_LENGTH, days=None) -> str:
     """The built-in "how" lines for a sequence of ``length`` emails.
 
     There is no fixed length. Email 1 is the observation and the offer. Every
@@ -113,7 +125,7 @@ def sequence_shape(length: int = DEFAULT_SEQUENCE_LENGTH) -> str:
         "- Email 1: One specific finding about them, what it costs them, then YOUR OFFER below as\n"
         f"  the one question. {FIRST_EMAIL_MAX_WORDS} words at most, aim for 30-50. Don't name the product."]
     for step in range(2, length + 1):
-        when = "3 days later" if step == 2 else f"{follow_up_delay(step)} days after that"
+        when = _when(step, days)
         if step == length and length >= 3:
             lines.append(
                 f"- Email {step}: {when}. Close the loop in one or two plain sentences, and leave\n"
@@ -728,12 +740,12 @@ Pricing: {self.config.product.pricing}"""
         if length > 1:
             prompt += media.prompt_block(self.config, "follow_ups")
         prompt += operator_rules_block(rules)
+        days = list(getattr(getattr(self.config, "writer", None), "follow_up_days", None) or [])
         if rules:
+            later = "".join(f", email {n} {_when(n, days)}" for n in range(3, length + 1))
             shape = (
                 "- Email 1 is the first touch" + (
-                    "." if length == 1 else ", email 2 a follow-up 3 days later." if length == 2 else
-                    f", email 2 a follow-up 3 days later, and each one after that 4 days after\n"
-                    f"  the one before, up to email {length}.") +
+                    "." if length == 1 else f", email 2 a follow-up {_when(2, days)}{later}.") +
                 " Follow the OPERATOR'S EMAIL RULES above for\n"
                 "  each one's length, structure, what it says about the product, links and\n"
                 "  subject line.")
@@ -741,11 +753,11 @@ Pricing: {self.config.product.pricing}"""
             strict = ("- Follow every rule in the STRICT EMAIL RULES above that the operator's\n"
                       "  rules don't replace.")
         else:
-            shape, style = sequence_shape(length), "\n" + SEQUENCE_STYLE
+            shape, style = sequence_shape(length, days), "\n" + SEQUENCE_STYLE
             strict = "- Follow every rule in the STRICT EMAIL RULES above. No exceptions."
 
         example = ",\n".join(
-            f'  {{"step": {n}, "subject": "...", "body": "...", "delay_days": {follow_up_delay(n)}}}'
+            f'  {{"step": {n}, "subject": "...", "body": "...", "delay_days": {follow_up_delay(n, days)}}}'
             for n in range(1, length + 1))
         prompt += f"""
 
@@ -929,6 +941,11 @@ Return ONLY a JSON object: {{"subject": "...", "body": "..."}}"""
 
         if steps and steps[0].delay_days != 0:
             steps[0].delay_days = 0  # first email always sends immediately
+        # Gaps the user set are theirs, whatever the model wrote.
+        days = list(getattr(getattr(getattr(self, "config", None), "writer", None), "follow_up_days", None) or [])
+        if days:
+            for st in steps[1:]:
+                st.delay_days = follow_up_delay(st.step, days)
 
         if len(steps) < want:
             logger.warning(f"Writer: Expected {want} emails, got {len(steps)}.")
