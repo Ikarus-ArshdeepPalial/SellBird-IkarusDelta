@@ -374,9 +374,21 @@ async def test_setup_status_venv_check_is_done_outside_a_checkout(tmp_path, monk
     assert await venv_done() is True
     checkout = _make_checkout(tmp_path / "repo")
     monkeypatch.setattr(dash, "PACKAGE_ROOT", checkout)
+    monkeypatch.setattr(dash, "_installed_in_running_python", lambda: False)
     assert await venv_done() is False
     (checkout / ".venv").mkdir()
     assert await venv_done() is True
+
+
+@pytest.mark.asyncio
+async def test_a_venv_with_another_name_counts_as_installed(tmp_path, monkeypatch):
+    """A venv called env (or anything) that runs Sellbird is an install too."""
+    import sellbird.dashboard as dash
+    monkeypatch.setattr(dash, "PACKAGE_ROOT", _make_checkout(tmp_path / "repo"))
+    monkeypatch.setattr(sys, "base_prefix", str(tmp_path / "system-python"))
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "repo" / "env"))
+    checks = (await dash.get_setup_status())["checks"]
+    assert next(c for c in checks if c["id"] == "venv")["done"] is True
 
 
 # ── an installed app ships the defaults it seeds from ──

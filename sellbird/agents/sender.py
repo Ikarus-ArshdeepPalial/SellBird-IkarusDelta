@@ -1143,6 +1143,20 @@ class Sender:
                         outside_window += 1
                         continue
 
+            # US law (CAN-SPAM) needs a postal address in every cold email.
+            # Without one set, a cold email to someone surely in the US waits
+            # with the reason instead of going out; it goes once the address
+            # is set and it is approved again. Elsewhere it's the warning only.
+            if item["kind"] == "sequence" and not compliance_of(self.config).postal_address.strip():
+                where = country or await self._recipient_country(prospect)
+                if where == "US":
+                    await self.state.update_outbox_item(
+                        item["id"], status="pending_review",
+                        error=(HELD_FOR_REVIEW + NO_POSTAL_ADDRESS)[:300])
+                    logger.warning(f"Sender: held the cold email to {item['to_email']}: "
+                                   "no postal address is set, and US law requires one.")
+                    continue
+
             # Claim it. A reply, bounce, hand send or rejection may have
             # cancelled it since the queue was read; then it stays cancelled.
             if not await self.state.claim_outbox_item(item["id"]):
@@ -1307,6 +1321,9 @@ class Sender:
             logger.info(f"Sender: {sent} email(s) sent this cycle "
                         f"({sent_today + sent}/{max_daily} today).")
 
+
+NO_POSTAL_ADDRESS = ("no postal address is set, and US law (CAN-SPAM) requires one in every "
+                     "cold email. Add it (compliance.postal_address, or setup), then approve this again")
 
 def _names(prospect) -> list[str]:
     """The prospect's own name and company: never read as an AI tell."""

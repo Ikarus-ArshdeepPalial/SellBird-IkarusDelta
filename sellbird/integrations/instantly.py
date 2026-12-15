@@ -210,6 +210,8 @@ class InstantlyClient:
             ...
         ]
         """
+        # Instantly can't embed a picture: never send its marker as text.
+        sequences = [{**s, "body": _no_pictures(str(s.get("body") or ""))} for s in sequences]
         result = await self._request(
             "POST",
             f"/campaigns/{campaign_id}/emails",
@@ -278,7 +280,7 @@ class InstantlyClient:
         result = await self._request(
             "POST",
             "/emails/reply",
-            {"reply_to_uuid": reply_to_uuid, "body": body},
+            {"reply_to_uuid": reply_to_uuid, "body": _no_pictures(body)},
         )
         return result if isinstance(result, dict) else None
 
@@ -300,3 +302,10 @@ class InstantlyClient:
         """Check warmup status for an email account."""
         result = await self._request("GET", f"/accounts/{account_id}/warmup")
         return result if isinstance(result, dict) else None
+
+
+def _no_pictures(body: str) -> str:
+    """Instantly can't embed a picture or keep the editor's bold and links:
+    plain words only, never a marker as text."""
+    from sellbird.media import plain_text
+    return plain_text(body)

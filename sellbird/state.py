@@ -10,6 +10,9 @@ upgrade cleanly in place.
 """
 
 import json
+import os
+import re
+import sqlite3
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -679,7 +682,114 @@ MIGRATIONS: list[str] = [
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, approved_at TIMESTAMP, posted_at TIMESTAMP);
     CREATE INDEX IF NOT EXISTS idx_social_posts_status ON social_posts(status, created_at);
     """,
+    # ── v24: run progress ──
+    # Where a long run is (done of total, what it is on now), which process is
+    # doing it, and what it needs to carry on if that process dies. Its own
+    # table, not new columns on runs: CREATE TABLE IF NOT EXISTS is safe to
+    # run twice, an ALTER that half-applied is not.
+    """
+    CREATE TABLE IF NOT EXISTS run_progress (run_id TEXT PRIMARY KEY, done INTEGER DEFAULT 0,
+      total INTEGER DEFAULT 0, note TEXT DEFAULT '', pid INTEGER DEFAULT 0,
+      resume_json TEXT DEFAULT '{}', updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+    """,
+    # ── v25: you pick which companies Sellbird works on ──
+    # '' (before this, and with waiting turned off): worked on as always.
+    # 'waiting': found, nothing more until you pick it. 'picked': yours to
+    # work on. 'skipped': nothing more, and its unsent emails are cancelled.
+    """
+    ALTER TABLE companies ADD COLUMN pick_status TEXT DEFAULT '';
+    CREATE INDEX IF NOT EXISTS idx_companies_pick_status ON companies(pick_status);
+    """,
 ]
+
+# Companies a search finds wait for the user to pick them (a setting, on by
+# default). These two are the statuses that hold a company back.
+PICK_WAIT_SETTING = "companies_wait_for_pick"
+PICK_WAIT_DEFAULT = True
+PICK_HELD = ("waiting", "skipped")
+PICK_SKIP_REASON = "company_skipped"
+_NOT_HELD = "COALESCE(c.pick_status, '') NOT IN ('waiting', 'skipped')"
+
+_ADD_COLUMN = re.compile(r"^\s*ALTER\s+TABLE\s+(\w+)\s+ADD\s+(?:COLUMN\s+)?(\w+)", re.I)
+
+
+def _statements(script: str) -> list[str]:
+    """A migration script as single statements. sqlite3.complete_statement
+    keeps a trigger's BEGIN ... END (semicolons and all) in one piece."""
+    out, buf = [], ""
+    for piece in script.split(";"):
+        buf += piece + ";"
+        if sqlite3.complete_statement(buf):
+            stmt = buf.strip()
+            if stmt.strip(";").strip() and not all(
+                    line.strip().startswith("--") or not line.strip() for line in stmt.splitlines()):
+                out.append(stmt)
+            buf = ""
+    if buf.strip(" ;\n\t"):
+        out.append(buf.strip())
+    return out
+
+
+async def _use_wal(db) -> None:
+    """Switch the file to WAL once. SQLite doesn't wait on its busy timeout
+    for this switch, so a second process opening a brand-new database at the
+    same moment got "database is locked" at once: try again for a while."""
+    import asyncio
+    loop = asyncio.get_running_loop()
+    give_up = loop.time() + BUSY_TIMEOUT_SECONDS
+    while True:
+        async with db.execute("PRAGMA journal_mode") as cursor:
+            row = await cursor.fetchone()
+        if row and str(row[0]).lower() == "wal":
+            return
+        try:
+            await db.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e) and "busy" not in str(e):
+                raise
+            if loop.time() > give_up:
+                raise
+            await asyncio.sleep(0.05)
+
+
+async def _apply_migration(db, script: str, target: int) -> None:
+    """One upgrade step, all or nothing.
+
+    executescript commits as it goes, so a step stopped part-way (the app
+    closed, a disk error) used to leave some of its changes and the old
+    version number; the next start ran it again and failed for good on
+    "duplicate column name". Here the step and its version number commit
+    together or not at all, and a column that already exists counts as
+    added, which also mends a database a half-done step left behind.
+
+    BEGIN IMMEDIATE takes the write lock first, so two processes (or the
+    dashboard's keeper and a request) upgrading at once queue on the busy
+    timeout. A plain BEGIN reads first and then fails at once with "database
+    is locked" when it tries to write. The version is read again inside the
+    lock: the other one may have just applied this step."""
+    await db.execute("BEGIN IMMEDIATE")
+    try:
+        async with db.execute("PRAGMA user_version") as cursor:
+            (now,) = await cursor.fetchone()
+        if now >= target:
+            await db.rollback()
+            return
+        for stmt in _statements(script):
+            # Comment lines above a statement don't hide what it is.
+            code = " ".join(l for l in stmt.splitlines() if not l.strip().startswith("--"))
+            m = _ADD_COLUMN.match(code)
+            if m:
+                async with db.execute(f"PRAGMA table_info({m.group(1)})") as cursor:
+                    if m.group(2).lower() in {row[1].lower() for row in await cursor.fetchall()}:
+                        continue
+            await db.execute(stmt)
+        await db.execute(f"PRAGMA user_version = {int(target)}")
+        await db.commit()
+    except BaseException:
+        await db.rollback()
+        raise
+
 
 # The deal on a person (set_deal) and the agent's request log.
 DEAL_VALUE_MAX = 1_000_000_000
@@ -714,6 +824,10 @@ _CONVERSATION_COLUMNS = frozenset({
 })
 
 
+# Why an unsent email was cancelled when it was written again (redraft_prospect).
+REDRAFT_REASON = "written again with your current settings"
+
+
 class StateManager:
     def __init__(self, db_path: str | None = None):
         if not db_path:
@@ -745,7 +859,7 @@ class StateManager:
         async with self._connect() as db:
             # WAL is persistent in the DB file: readers (dashboard) never
             # block the writer (agent) and vice versa.
-            await db.execute("PRAGMA journal_mode=WAL")
+            await _use_wal(db)
             await db.execute("PRAGMA synchronous=NORMAL")
 
             async with db.execute("PRAGMA user_version") as cursor:
@@ -753,9 +867,7 @@ class StateManager:
 
             for target, script in enumerate(MIGRATIONS, start=1):
                 if version < target:
-                    await db.executescript(script)
-                    await db.execute(f"PRAGMA user_version = {target}")
-                    await db.commit()
+                    await _apply_migration(db, script, target)
 
     # ── Companies ──
 
@@ -782,14 +894,17 @@ class StateManager:
         if not company.id:
             company.id = _new_id()
         company.domain = _norm(company.domain)
+        # A new company waits for the user to pick it, unless they turned
+        # that off or the caller already knows (one they added themselves).
+        pick = company.pick_status or ("waiting" if await self.companies_wait_for_pick() else "")
         async with self._connect() as db:
             cursor = await db.execute(
                 """INSERT OR IGNORE INTO companies
                    (id, name, domain, website, description, industry,
                     company_size, location, phone, source, source_url,
                     external_id, notes, tech_stack_json, signals_json,
-                    created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    created_at, updated_at, pick_status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     company.id, company.name, company.domain, company.website,
                     company.description, company.industry, company.company_size,
@@ -797,7 +912,7 @@ class StateManager:
                     company.source_url, company.external_id, company.notes,
                     json.dumps(company.tech_stack), json.dumps(company.signals),
                     company.created_at.isoformat(),
-                    company.updated_at.isoformat(),
+                    company.updated_at.isoformat(), pick,
                 ),
             )
             await db.commit()
@@ -815,6 +930,71 @@ class StateManager:
                             company.id = row[0]
                             break
         return company.id
+
+    # ── You pick which companies Sellbird works on ──
+
+    async def companies_wait_for_pick(self) -> bool:
+        raw = str(await self.get_setting(PICK_WAIT_SETTING, "") or "").strip().lower()
+        if not raw:
+            return PICK_WAIT_DEFAULT
+        return raw in ("1", "true", "yes", "on")
+
+    async def set_companies_wait_for_pick(self, on: bool) -> None:
+        await self.set_setting(PICK_WAIT_SETTING, "1" if on else "0")
+
+    async def held_company_ids(self) -> set[str]:
+        """Companies waiting for the user, or skipped: nothing is written to them."""
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT id FROM companies WHERE pick_status IN ('waiting', 'skipped')"
+            ) as cursor:
+                return {r[0] for r in await cursor.fetchall()}
+
+    async def count_companies_waiting(self) -> int:
+        async with self._connect() as db:
+            async with db.execute("SELECT COUNT(*) FROM companies WHERE pick_status = 'waiting'") as cursor:
+                return (await cursor.fetchone())[0]
+
+    async def set_company_pick(self, company_ids, action: str) -> dict:
+        """Pick, skip or put back to waiting. Skipping cancels every email to
+        people there that hasn't gone out (approved ones too); picking a
+        skipped company again brings those back, to wait for approval.
+        Returns {"changed", "drafts_cancelled", "drafts_back"}."""
+        status = {"pick": "picked", "skip": "skipped", "wait": "waiting"}.get(action)
+        if status is None:
+            raise ValueError("action must be pick, skip or wait")
+        ids = [str(i) for i in dict.fromkeys(company_ids or []) if i][:5000]
+        out = {"changed": 0, "drafts_cancelled": 0, "drafts_back": 0}
+        if not ids:
+            return out
+        now = _utcnow().isoformat()
+        marks = ",".join("?" * len(ids))
+        async with self._connect() as db:
+            async with db.execute(
+                f"SELECT id, COALESCE(pick_status, '') FROM companies WHERE id IN ({marks})", ids
+            ) as cursor:
+                before = dict(await cursor.fetchall())
+            cursor = await db.execute(
+                f"UPDATE companies SET pick_status = ?, updated_at = ? "
+                f"WHERE id IN ({marks}) AND COALESCE(pick_status, '') != ?", (status, now, *ids, status))
+            out["changed"] = cursor.rowcount or 0
+            if status == "skipped":
+                cursor = await db.execute(
+                    f"UPDATE outbox SET status = 'cancelled', error = ?, updated_at = ? "
+                    f"WHERE status IN ('pending_review', 'approved') AND prospect_id IN "
+                    f"(SELECT id FROM prospects WHERE company_id IN ({marks}))",
+                    (PICK_SKIP_REASON, now, *ids))
+                out["drafts_cancelled"] = cursor.rowcount or 0
+            await db.commit()
+            unskipped = [i for i in ids if before.get(i) == "skipped" and status != "skipped"]
+            people = []
+            if unskipped:
+                m = ",".join("?" * len(unskipped))
+                async with db.execute(f"SELECT id FROM prospects WHERE company_id IN ({m})", unskipped) as cursor:
+                    people = [r[0] for r in await cursor.fetchall()]
+        for pid in people:
+            out["drafts_back"] += await self.restore_hand_cancelled_outbox(pid, PICK_SKIP_REASON)
+        return out
 
     async def update_company_signals(
         self,
@@ -1224,6 +1404,46 @@ class StateManager:
                                       (int(active), watch_id))
             await db.commit()
             return cursor.rowcount == 1
+
+    # ── Clear business and people data (for testing) ──
+    # What "Clear data" empties: everything found about businesses and people
+    # and everything written or sent to them. Kept: settings, signal choices,
+    # the never-email list, phone blocks and consents, inboxes, usage, the
+    # activity log, mention watches and playbook choices. Sent email from the
+    # last 24 hours is kept too, so the daily send limit still counts it.
+    CLEARABLE_TABLES = (
+        "companies", "prospects", "campaigns", "campaign_mailboxes", "conversations",
+        "outbox", "observations", "email_patterns", "runs", "run_progress",
+        "stage_events", "meetings", "leads", "texts", "mentions", "feedback",
+        "events", "event_deliveries", "social_posts",
+    )
+    _OUTBOX_KEEP = "status = 'sent' AND sent_at >= datetime('now', '-1 day')"
+
+    async def clearable_counts(self) -> dict[str, int]:
+        """Rows each table would lose to clear_business_data."""
+        counts: dict[str, int] = {}
+        async with self._connect() as db:
+            for table in self.CLEARABLE_TABLES:
+                where = f" WHERE NOT ({self._OUTBOX_KEEP})" if table == "outbox" else ""
+                cursor = await db.execute(f"SELECT COUNT(*) FROM {table}{where}")
+                counts[table] = int((await cursor.fetchone())[0])
+        return counts
+
+    async def clear_business_data(self) -> dict[str, int]:
+        """Delete every business and person, and what hangs off them, in one
+        transaction. Returns the rows deleted per table."""
+        deleted: dict[str, int] = {}
+        async with self._connect() as db:
+            try:
+                for table in self.CLEARABLE_TABLES:
+                    where = f" WHERE NOT ({self._OUTBOX_KEEP})" if table == "outbox" else ""
+                    cursor = await db.execute(f"DELETE FROM {table}{where}")
+                    deleted[table] = max(int(cursor.rowcount or 0), 0)
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+        return deleted
 
     async def remove_mention_watch(self, watch_id: str) -> bool:
         """Stop watching a term. What it already found stays."""
@@ -1841,6 +2061,24 @@ class StateManager:
             )
             await db.commit()
 
+    async def set_prospect_source(self, prospect_id: str, source: str):
+        """Where this person's details came from (the user, for an address they gave)."""
+        async with self._connect() as db:
+            await db.execute("UPDATE prospects SET source = ?, updated_at = ? WHERE id = ?",
+                             (source, _utcnow().isoformat(), prospect_id))
+            await db.commit()
+
+    async def retarget_unsent_outbox(self, prospect_id: str, email: str) -> int:
+        """Point this person's unsent emails at a new address. An approved one
+        goes back to waiting: it was approved for the old address."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                """UPDATE outbox SET to_email = ?, status = 'pending_review', updated_at = ?
+                   WHERE prospect_id = ? AND status IN ('pending_review', 'approved')""",
+                (_norm(email), _utcnow().isoformat(), prospect_id))
+            await db.commit()
+            return cursor.rowcount or 0
+
     # ── Email pattern cache (per-domain) ──
 
     async def get_email_pattern(self, domain: str) -> dict | None:
@@ -2151,6 +2389,50 @@ class StateManager:
             await db.commit()
             return cursor.rowcount
 
+    async def rewrite_outbox_draft(self, item_id: str, subject: str, body: str) -> int:
+        """Your agent's rewrite of an email not yet sent. Whatever it was
+        (waiting or already approved), it goes back to waiting for you: a
+        rewrite never approves and never keeps an earlier approval."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE outbox SET subject = ?, body = ?, status = 'pending_review', approved_by = '', "
+                "updated_at = ? WHERE id = ? AND status IN ('pending_review', 'approved')",
+                (subject, body, _utcnow().isoformat(), item_id),
+            )
+            await db.commit()
+            return cursor.rowcount
+
+    async def redraft_prospect(self, prospect_id: str) -> str:
+        """Throw away a prospect's unsent sequence so the Writer writes it
+        again with the current settings. '' when done, else why not: once an
+        email of theirs is sent, the sequence has started and stays."""
+        now = _utcnow().isoformat()
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                async with db.execute(
+                    "SELECT COUNT(*) FROM outbox WHERE prospect_id = ? AND kind = 'sequence' "
+                    "AND status IN ('sending', 'sent')", (prospect_id,)) as cursor:
+                    if (await cursor.fetchone())[0]:
+                        await db.rollback()
+                        return "an email to them has already gone out"
+                async with db.execute("SELECT status FROM prospects WHERE id = ?", (prospect_id,)) as cursor:
+                    row = await cursor.fetchone()
+                if row is None or row[0] not in ("new", "queued"):
+                    await db.rollback()
+                    return "they're no longer someone Sellbird writes to"
+                await db.execute(
+                    "UPDATE outbox SET status = 'cancelled', error = ?, updated_at = ? "
+                    "WHERE prospect_id = ? AND kind = 'sequence' AND status IN ('pending_review', 'approved')",
+                    (REDRAFT_REASON, now, prospect_id))
+                await db.execute("UPDATE prospects SET status = 'new', updated_at = ? WHERE id = ?",
+                                 (now, prospect_id))
+                await db.commit()
+                return ""
+            except BaseException:
+                await db.rollback()
+                raise
+
     async def restore_hand_cancelled_outbox(self, prospect_id: str, reason: str) -> int:
         """Undo a cancel made with `reason`: those items go back for review.
 
@@ -2225,6 +2507,22 @@ class StateManager:
                     "AND COALESCE(error, '') NOT LIKE ?",
                     (_utcnow().isoformat(), HELD_FOR_REVIEW + "%"),
                 )
+            await db.commit()
+            return cursor.rowcount
+
+    async def approve_outbox_exact(self, item_id: str, to_email: str, subject: str,
+                                   body: str) -> int:
+        """Approve one pending item only if it still says exactly what the
+        person read (approving from a link). The comparison is part of the
+        same UPDATE, so nothing can change it between the check and the
+        approval. Returns rows changed (0/1)."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE outbox SET status = 'approved', approved_by = 'you', error = '', "
+                "updated_at = ? WHERE id = ? AND status = 'pending_review' "
+                "AND to_email = ? AND subject = ? AND body = ?",
+                (_utcnow().isoformat(), item_id, to_email, subject, body),
+            )
             await db.commit()
             return cursor.rowcount
 
@@ -2887,7 +3185,7 @@ class StateManager:
                 f"""SELECT c.id, c.name, c.domain
                    FROM companies c
                    {_LAST_PROFILED_JOIN}
-                   WHERE c.domain != ''
+                   WHERE c.domain != '' AND {_NOT_HELD}
                      AND ({_LAST_PROFILED} IS NULL
                           OR {_LAST_PROFILED} < datetime('now', ?))
                    ORDER BY {_LAST_PROFILED} IS NOT NULL, {_LAST_PROFILED}
@@ -2901,7 +3199,7 @@ class StateManager:
             async with db.execute(
                 f"""SELECT COUNT(*) FROM companies c
                    {_LAST_PROFILED_JOIN}
-                   WHERE c.domain != ''
+                   WHERE c.domain != '' AND {_NOT_HELD}
                      AND ({_LAST_PROFILED} IS NULL
                           OR {_LAST_PROFILED} < datetime('now', ?))""",
                 (f"-{int(stale_days)} days",),
@@ -2953,10 +3251,10 @@ class StateManager:
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
-                """SELECT c.id, c.name, c.domain, c.industry
+                f"""SELECT c.id, c.name, c.domain, c.industry
                    FROM companies c
                    LEFT JOIN prospects p ON p.company_id = c.id
-                   WHERE c.domain != ''
+                   WHERE c.domain != '' AND {_NOT_HELD}
                      AND (c.prospects_checked_at IS NULL
                           OR c.prospects_checked_at < datetime('now', ?))
                    GROUP BY c.id
@@ -3009,6 +3307,96 @@ class StateManager:
             )
             await db.commit()
 
+    async def set_run_progress(self, run_id: str, done: int, total: int, note: str = "",
+                               resume: dict | None = None) -> None:
+        """Where a run is now, from the process doing it. ``resume`` is what
+        it needs to carry on if that process dies (kept when None)."""
+        if not run_id:
+            return
+        now = _utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        async with self._connect() as db:
+            await db.execute(
+                "INSERT INTO run_progress (run_id, done, total, note, pid, resume_json, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET "
+                "done = excluded.done, total = excluded.total, note = excluded.note, "
+                "pid = excluded.pid, updated_at = excluded.updated_at"
+                + (", resume_json = excluded.resume_json" if resume is not None else ""),
+                (run_id, int(done), int(total), str(note)[:300], os.getpid(),
+                 json.dumps(resume or {}), now),
+            )
+            await db.commit()
+
+    STOP_KEY = "run_stop"   # when the person last pressed Stop
+
+    async def request_stop(self) -> None:
+        """Stop what is running now: every long run checks this between
+        searches and between websites, in whichever process runs it."""
+        await self.set_setting(self.STOP_KEY, _utcnow().strftime("%Y-%m-%d %H:%M:%S"))
+
+    async def stop_requested(self, since: str) -> bool:
+        """Stop was pressed after ``since`` (when the run started). A press
+        before a run began never stops it."""
+        pressed = await self.get_setting(self.STOP_KEY) or ""
+        return bool(pressed) and pressed >= str(since or "")[:19].replace("T", " ")
+
+    async def mark_resumed(self, run_id: str, new_run: str = "") -> bool:
+        """Record that an interrupted run was taken up again, once only.
+        False when it already was."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE runs SET status = 'resumed' WHERE id = ? AND status IN ('interrupted', 'stale')",
+                (run_id,))
+            await db.commit()
+            return cursor.rowcount == 1
+
+    async def runs_with_progress(self, limit: int = 10) -> list[dict]:
+        """Recent runs, newest first, each with its progress row if it has one."""
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT r.*, p.done AS progress_done, p.total AS progress_total, "
+                "p.note AS progress_note, p.pid AS progress_pid, p.resume_json, "
+                "p.updated_at AS progress_at, "
+                "(SELECT MAX(observed_at) FROM observations o WHERE o.run_id = r.id) AS last_observed "
+                "FROM runs r "
+                "LEFT JOIN run_progress p ON p.run_id = r.id "
+                "ORDER BY r.started_at DESC LIMIT ?", (int(limit),)
+            ) as cursor:
+                return [dict(r) for r in await cursor.fetchall()]
+
+    async def close_dead_runs(self, alive=None, quiet_seconds: int = 900) -> list[str]:
+        """Runs still marked 'running' whose process is gone (the window was
+        closed, the machine slept), or that have said nothing for
+        ``quiet_seconds``: closed as 'interrupted', so they can be resumed
+        instead of showing "running" forever. Returns their ids."""
+        from sellbird.pidfile import pid_alive
+        alive = alive or pid_alive
+        now = _utcnow().replace(tzinfo=None)
+        dead = []
+        for run in await self.runs_with_progress(limit=50):
+            if run.get("status") != "running":
+                continue
+            pid = int(run.get("progress_pid") or 0)
+            # The latest sign of life: its progress row, a fact it saved
+            # (a run from before progress rows has only those), or its start.
+            seen = []
+            for value in (run.get("progress_at"), run.get("last_observed"), run.get("started_at")):
+                try:
+                    seen.append(datetime.fromisoformat(str(value).replace("Z", "").split("+")[0]))
+                except (TypeError, ValueError):
+                    pass
+            quiet = (now - max(seen)).total_seconds() if seen else 0
+            if (pid and pid != os.getpid() and not alive(pid)) or quiet > quiet_seconds:
+                dead.append(run["id"])
+        if dead:
+            async with self._connect() as db:
+                await db.executemany(
+                    "UPDATE runs SET status = 'interrupted', ended_at = CURRENT_TIMESTAMP, "
+                    "error = CASE WHEN error = '' THEN 'stopped before finishing' ELSE error END "
+                    "WHERE id = ? AND status = 'running'", [(d,) for d in dead])
+                await db.commit()
+        return dead
+
     async def sweep_stale_runs(self, older_than_hours: int = 6) -> int:
         """A killed collector can't close its own run — never trust it to."""
         async with self._connect() as db:
@@ -3020,6 +3408,61 @@ class StateManager:
             )
             await db.commit()
             return cursor.rowcount
+
+    # ── Standing orders: what they may still spend and add ──
+
+    async def discovery_spend_since(self, days: int = 7,
+                                    started_by: tuple[str, ...] = ("engine", "agent")) -> float:
+        """Dollars spent by discovery runs that standing orders started in the
+        last ``days`` days. A search the person ran by hand isn't counted: the
+        weekly budget is what Sellbird may spend without asking."""
+        if not started_by:
+            return 0.0
+        marks = ",".join("?" * len(started_by))
+        async with self._connect() as db:
+            async with db.execute(
+                f"SELECT COALESCE(SUM(cost_usd), 0) FROM runs "
+                f"WHERE stage = 'discover' AND started_at >= datetime('now', ?) "
+                f"AND json_extract(params_json, '$.by') IN ({marks})",
+                (f"-{int(days)} days", *started_by),
+            ) as cursor:
+                (total,) = await cursor.fetchone()
+                return float(total or 0.0)
+
+    async def count_new_companies_today(self) -> int:
+        """Companies discovery added since midnight (UTC), whoever started it."""
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT COUNT(*) FROM companies WHERE source LIKE 'discover:%' "
+                "AND date(created_at) = date('now')"
+            ) as cursor:
+                (n,) = await cursor.fetchone()
+                return int(n or 0)
+
+    async def count_untouched_companies(self) -> int:
+        """Companies with a website that nobody has looked for people at yet:
+        the list the engine works through. When it runs low, standing orders
+        may search for more."""
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT COUNT(*) FROM companies c WHERE c.domain != '' "
+                "AND c.prospects_checked_at IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM prospects p WHERE p.company_id = c.id)"
+            ) as cursor:
+                (n,) = await cursor.fetchone()
+                return int(n or 0)
+
+    async def discovery_running(self, within_hours: int = 2) -> bool:
+        """A discovery run is open and was started recently. A run whose
+        process is gone is closed first, so it doesn't block a new one."""
+        await self.close_dead_runs()
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT 1 FROM runs WHERE stage = 'discover' AND status = 'running' "
+                "AND started_at >= datetime('now', ?) LIMIT 1",
+                (f"-{int(within_hours)} hours",),
+            ) as cursor:
+                return await cursor.fetchone() is not None
 
     async def get_runs(self, limit: int = 25) -> list[dict]:
         async with self._connect() as db:

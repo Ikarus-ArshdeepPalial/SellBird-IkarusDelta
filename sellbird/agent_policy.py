@@ -35,6 +35,8 @@ AGENT_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", r"/api/sending-mode"),
     ("GET", r"/api/sellbird/status"),
     ("GET", r"/api/runs"),
+    ("GET", r"/api/runs/status"),
+    ("GET", r"/api/brief"),
     ("GET", r"/api/campaigns"),
     ("GET", r"/api/companies"),
     ("GET", r"/api/companies/[^/]+/contacts"),
@@ -46,12 +48,39 @@ AGENT_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", r"/api/discover/providers"),
     ("GET", r"/api/inboxes"),
     ("POST", r"/api/discover/estimate"),   # computes a price, runs nothing
+    ("GET", r"/api/standing-orders"),      # the person's limits; reading them changes nothing
+    # A search inside the standing orders the person set (sources, weekly
+    # budget, daily count); outside them it only files a request they answer.
+    # It can't change the orders or approve a request (sellbird/standing_orders.py).
+    ("POST", r"/api/discover/agent-run"),
+    # A link to what waits for the person. It approves nothing by itself: the
+    # page approves only in a browser they marked as theirs (sellbird/approvals.py).
+    ("POST", r"/api/approval-links"),
+    # Approve in the chat (sellbird/chat_approvals.py): the agent's approve
+    # tools, called after Sellbird asked the person Yes / No in the chat.
+    # What the question showed must match the search or email as it is now.
+    # Turning chat approval off or on is not here: that stays the person's.
+    ("POST", r"/api/chat-approve/searches/[^/]+"),
+    ("POST", r"/api/chat-approve/emails"),
+    # Start Sellbird working, after the person said Yes to Sellbird's question.
+    ("POST", r"/api/chat-approve/engine"),
+    ("GET", r"/api/chat-approvals"),
+    ("POST", r"/api/sellbird/stop"),       # pause Sellbird; starting again is the person's Yes
     ("POST", r"/api/sending/pause"),       # never resume: that's yours
     ("GET", r"/api/company"),
     ("GET", r"/api/offers/accepted"),
     ("POST", r"/api/offer/suggest"),       # ideas only, saves nothing you'd send
     ("POST", r"/api/offer/preview"),       # writes a sample, saves and sends nothing
     ("POST", r"/api/offer/propose"),       # you confirm it on Your company
+    # Writing is your agent's job; sending and approving stay yours. A rewrite
+    # puts the email back to waiting for you, and a redraft only makes new
+    # drafts, which wait too.
+    ("POST", r"/api/offer"),                         # set the offer every new first email ends with
+    ("POST", r"/api/outbox/[^/]+/rewrite"),          # rewrite one unsent email
+    ("POST", r"/api/outbox/redraft"),                # write drafts again with current settings
+    ("POST", r"/api/contacts"),                      # add a person the user names; emails nobody
+    ("POST", r"/api/companies/pick"),                # pick or skip companies; emails still wait for you
+    ("GET", r"/api/companies/pick-setting"),
     ("POST", r"/api/inboxes/[^/]+/pause"), # one inbox; resuming is yours too
     ("GET", r"/api/calendar"),
     ("GET", r"/api/numbers"),
@@ -103,6 +132,8 @@ ROUTE_WORDS: tuple[tuple[str, str], ...] = (
     (r"/api/setup-status", "Read the setup checklist"),
     (r"/api/sending-mode", "Read the sending mode"),
     (r"/api/sellbird/status", "Read the engine's state"),
+    (r"/api/runs/status", "See how long jobs are going"),
+    (r"/api/brief", "Read the daily summary"),
     (r"/api/runs", "Read past runs"),
     (r"/api/campaigns", "Read campaigns"),
     (r"/api/companies", "Read companies"),
@@ -116,12 +147,26 @@ ROUTE_WORDS: tuple[tuple[str, str], ...] = (
     (r"/api/discover/providers", "Read the sources for finding businesses"),
     (r"/api/inboxes", "Read inboxes"),
     (r"/api/discover/estimate", "Price a search (runs nothing)"),
+    (r"/api/standing-orders", "Read your auto-search settings"),
+    (r"/api/discover/agent-run", "Start a search inside your auto-search limits, or ask you for one"),
+    (r"/api/approval-links", "Make a link to what waits for your approval (it approves nothing)"),
+    (r"/api/chat-approve/searches/[^/]+", "Approve or turn down a waiting search, after you allowed it in the chat"),
+    (r"/api/chat-approve/emails", "Approve or reject waiting emails, after you allowed it in the chat"),
+    (r"/api/chat-approve/engine", "Start Sellbird working, after you said Yes in the chat"),
+    (r"/api/sellbird/stop", "Pause Sellbird"),
+    (r"/api/chat-approvals", "Read whether you approve in the chat"),
     (r"/api/sending/pause", "Pause all sending"),
     (r"/api/company", "Read your company"),
     (r"/api/offers/accepted", "Read who said yes to your offer"),
     (r"/api/offer/suggest", "Suggest offers"),
     (r"/api/offer/preview", "Write a sample email for an offer"),
     (r"/api/offer/propose", "Propose an offer for you to confirm"),
+    (r"/api/offer", "Set the offer every new first email ends with"),
+    (r"/api/outbox/[^/]+/rewrite", "Rewrite an email waiting to go out (it waits for you again)"),
+    (r"/api/outbox/redraft", "Write waiting emails again with your current settings"),
+    (r"/api/contacts", "Add a person you named (their emails wait for your approval)"),
+    (r"/api/companies/pick", "Pick or skip companies (skipping cancels their unsent emails)"),
+    (r"/api/companies/pick-setting", "Read whether new companies wait for you"),
     (r"/api/inboxes/[^/]+/pause", "Pause one inbox"),
     (r"/api/calendar", "Read the calendar"),
     (r"/api/numbers", "Read the numbers"),
@@ -204,10 +249,12 @@ class AgentPolicy:
     the method, path and status of every agent request. Both are optional and
     neither may break a request: a failure in either is swallowed."""
 
-    def __init__(self, app, is_off=None, record=None):
+    def __init__(self, app, is_off=None, record=None, client_seen=None):
         self.app = app
         self.is_off = is_off
         self.record = record
+        # Told the calling agent's name ("Claude", "Codex") when its MCP server sends one.
+        self.client_seen = client_seen
 
     async def _note(self, scope, status: int) -> None:
         if self.record is None:
@@ -240,6 +287,15 @@ class AgentPolicy:
         extra = _compile(extensions.registry().agent_routes)
         if not agent_may(scope["method"], scope["path"], extra):
             return await self._refuse(scope, send, USER_ONLY)
+        if self.client_seen is not None:
+            # Which agent is calling, as its MCP server says (sellbird/mcp_server.py).
+            for k, v in scope.get("headers") or []:
+                if k.decode("latin-1").lower() == "x-sellbird-agent":
+                    try:
+                        await self.client_seen(v.decode("utf-8", "replace")[:40])
+                    except Exception:
+                        pass
+                    break
         seen = {"status": 0}
 
         async def watch(message):

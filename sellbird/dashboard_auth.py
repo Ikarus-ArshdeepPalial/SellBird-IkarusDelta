@@ -11,9 +11,9 @@ every request passes, in order:
    looked at.
 2. Browser provenance: a request carrying ``Origin`` must come from exactly
    this origin, and ``Sec-Fetch-Site`` must be ``same-origin`` or ``none``.
-   (A top-level navigation to ``/`` is the one exception: the shell carries
-   no data.) No CORS headers are ever sent, so preflights fail.
-3. Public shell: only ``GET``/``HEAD`` of ``/`` and ``/static/*`` (HTML, CSS,
+   (A top-level navigation to ``/`` or ``/approve`` is the one exception:
+   those pages carry no data.) No CORS headers are ever sent, so preflights fail.
+3. Public shell: only ``GET``/``HEAD`` of ``/``, ``/approve`` and ``/static/*`` (HTML, CSS,
    JS, fonts; no data, no token) skip authentication, plus ``/api/instance``
    (a random id per core process, so a new tab's token handoff can tell the
    core from another server on the port; it unlocks nothing).
@@ -27,6 +27,10 @@ every request passes, in order:
    the MCP server). The guard records which one matched as the request's
    principal (``request.state.principal``: ``"user"`` or ``"agent"``); routes
    that only the user may call check it (``dashboard.require_user``).
+   The one cookie ever read is the approver cookie, and only on
+   ``/api/approve/`` routes, only on a request with no token: a browser the
+   person marked as theirs gets principal ``"approver"`` there and nowhere
+   else (``sellbird/approvals.py``).
 5. Mutations with a body must be ``application/json``.
 
 Each token is created once in its own file, ``data/dashboard-token`` or
@@ -421,6 +425,10 @@ def is_public_path(method: str, path: str) -> bool:
         return False
     if path == "/":
         return True
+    # The approval page itself: static HTML. What it shows and every approval
+    # it sends need a remembered browser (sellbird/approvals.py).
+    if path == "/approve":
+        return True
     # ── Phase 6: which core answers here (a random id, never the token; R6-2) ──
     if path == "/api/instance":
         return True
@@ -453,11 +461,13 @@ class DashboardGuard:
     request, and the security headers to every response."""
 
     def __init__(self, app, store: TokenStore, agent_store: TokenStore | None = None,
-                 panes: PaneSessions | None = None):
+                 panes: PaneSessions | None = None, approvers=None):
         self.app = app
         self.store = store
         self.agent_store = agent_store
         self.panes = panes
+        # sellbird.approvals.ApproverDevices: browsers the person marked as theirs.
+        self.approvers = approvers
 
     def _same_tokens_message(self) -> str:
         return (f"The agent token ({self.agent_store.path}) is the same as the dashboard "
@@ -526,7 +536,7 @@ class DashboardGuard:
 
         # 2. Browser provenance.
         public = is_public_path(method, path)
-        navigation = (method in ("GET", "HEAD") and path == "/"
+        navigation = (method in ("GET", "HEAD") and path in ("/", "/approve")
                       and headers.get("sec-fetch-mode", [""])[0] == "navigate"
                       and headers.get("sec-fetch-dest", [""])[0] == "document")
         origins = headers.get("origin", [])
@@ -582,6 +592,15 @@ class DashboardGuard:
             # session in that pane, signed out with the agent switch.
             if principal is None and self.panes is not None and self.panes.check(authorization):
                 principal = "pane"
+            # A remembered browser, and only on the approval routes: its cookie
+            # opens nothing else. Never with a token (that request is someone
+            # else's), and the cookie is SameSite=Strict on top of the
+            # provenance checks above.
+            if principal is None and not authorization and self.approvers is not None \
+                    and path.startswith("/api/approve/"):
+                from sellbird.approvals import cookie_from
+                if self.approvers.check(cookie_from(headers.get("cookie", []))):
+                    principal = "approver"
             if principal is None:
                 return await deny(401, "unauthorized",
                                   "Open the link printed by 'sellbird dashboard' to unlock.",

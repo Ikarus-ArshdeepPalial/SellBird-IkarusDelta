@@ -222,9 +222,9 @@ def offer(*, out: Callable[[str], None] = print, **kwargs) -> int | None:
 
 LABELS = {"connected": "Connected", "not_connected": "Not connected",
           "elsewhere": "Points at another Sellbird folder", "moved": "Points at an older copy",
-          "blocked": "Can't connect"}
+          "blocked": "Can't connect", "update": "Connected, needs an update"}
 BUTTON = {"connected": "remove", "not_connected": "connect", "elsewhere": "reconnect",
-          "moved": "reconnect", "blocked": ""}
+          "moved": "reconnect", "blocked": "", "update": "reconnect"}
 
 
 def agent_states(*, home: Path | None = None, env: Mapping[str, str] | None = None,
@@ -241,9 +241,13 @@ def agent_states(*, home: Path | None = None, env: Mapping[str, str] | None = No
             state = "connected"
         elif c.action == "refuse":
             state, detail = "blocked", c.reason
+        elif c.action == "allow":
+            state = "update"
         elif c.old_json:
-            elsewhere = "" if install_gone(c) else other_home(c)
-            state = "elsewhere" if elsewhere else "moved"
+            gone = install_gone(c)
+            elsewhere = "" if gone else other_home(c)
+            # Same folder, same program, an older entry: an update, not a move.
+            state = "elsewhere" if elsewhere else ("moved" if gone else "update")
             detail = elsewhere
         else:
             state = "not_connected"

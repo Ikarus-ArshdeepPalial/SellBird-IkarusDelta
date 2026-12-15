@@ -225,6 +225,19 @@ class SignatureConfig(BaseModel):
     alt: str = ""             # shown when images are off; empty → persona.company
     link: str = ""            # optional https:// address the logo opens
     direction: str = "auto"   # "rtl" for Hebrew or Arabic email, "ltr", or "auto"
+    # Lines under the sender's name in every email ("Example Studio",
+    # "example.com", "Book a call: https://..."). Plain text; a web address
+    # in one counts as yours on autopilot.
+    lines: list[str] = []
+
+    @field_validator("lines", mode="before")
+    @classmethod
+    def _clean_lines(cls, v):
+        if not v:
+            return []
+        if isinstance(v, str):
+            v = v.splitlines()
+        return [" ".join(str(x).split())[:120] for x in v if str(x).strip()][:4]
 
     @field_validator("logo", "alt", "link", mode="before")
     @classmethod
@@ -252,6 +265,34 @@ class SignatureConfig(BaseModel):
         if v not in ("auto", "rtl", "ltr"):
             raise ValueError("signature.direction must be rtl, ltr or auto.")
         return v
+
+
+class LibraryItem(BaseModel):
+    """One picture or link Sellbird may share in a follow-up or a reply
+    (see sellbird/media.py)."""
+
+    id: str
+    kind: str = "link"        # "picture" or "link"
+    title: str = ""           # what it is: "3D configurator demo"
+    when: str = ""            # when it helps: "they ask what the result looks like"
+    file: str = ""            # a picture: relative to the project folder
+    url: str = ""             # a link: https://...
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _known_kind(cls, v):
+        v = str(v or "link").strip().lower()
+        if v not in ("picture", "link"):
+            raise ValueError("a library item is a picture or a link.")
+        return v
+
+
+class LibraryConfig(BaseModel):
+    """Pictures and links for later emails. Never in a first email."""
+
+    replies: bool = True       # replies to people who wrote back may use them
+    follow_ups: bool = False   # follow-ups (email 2 on) may use them
+    items: list[LibraryItem] = []
 
 
 class EmailChannelConfig(BaseModel):
@@ -302,6 +343,13 @@ class EmailChannelConfig(BaseModel):
     send_window: SendWindowConfig | None = None
     # A logo under every email (see SignatureConfig). Native providers only.
     signature: SignatureConfig = SignatureConfig()
+    # Pictures and links follow-ups and replies may share (see LibraryConfig).
+    library: LibraryConfig = LibraryConfig()
+
+    @field_validator("library", mode="before")
+    @classmethod
+    def _blank_library(cls, v):
+        return LibraryConfig() if v is None else v
 
     @field_validator("warmup", mode="before")
     @classmethod
@@ -780,6 +828,28 @@ class WriterConfig(BaseModel):
     # the length, follow-ups to someone stop the moment they reply, book a
     # meeting or opt out. 1 means a first email and no follow-ups.
     sequence_length: int = Field(default=3, ge=1)
+    # Days to wait before each follow-up: [before email 2, before email 3, ...].
+    # The last number repeats for any later email. Empty = Sellbird's own
+    # 3 days, then 4.
+    follow_up_days: list[int] = []
+
+    @field_validator("follow_up_days", mode="before")
+    @classmethod
+    def _valid_follow_up_days(cls, v):
+        if v in (None, ""):
+            return []
+        if isinstance(v, (int, str)) and not isinstance(v, bool):
+            v = [x for x in str(v).replace(",", " ").split()]
+        out = []
+        for x in v:
+            try:
+                n = int(x)
+            except (TypeError, ValueError):
+                raise ValueError(f"follow_up_days: '{x}' isn't a whole number of days")
+            if not 1 <= n <= 90:
+                raise ValueError("follow_up_days: each gap must be 1 to 90 days")
+            out.append(n)
+        return out[:20]
 
     @field_validator("email_rules", mode="before")
     @classmethod
@@ -933,6 +1003,7 @@ class EnvConfig(BaseModel):
     linkedin_email: str = ""
     linkedin_password: str = ""
     hunter_api_key: str = ""
+    apollo_api_key: str = ""
     serper_api_key: str = ""
     scavio_api_key: str = ""
     tinyfish_api_key: str = ""
@@ -1079,6 +1150,7 @@ def load_env() -> EnvConfig:
         linkedin_email=os.getenv("LINKEDIN_EMAIL", "").strip(),
         linkedin_password=os.getenv("LINKEDIN_PASSWORD", "").strip(),
         hunter_api_key=os.getenv("HUNTER_API_KEY", "").strip(),
+        apollo_api_key=os.getenv("APOLLO_API_KEY", "").strip(),
         serper_api_key=os.getenv("SERPER_API_KEY", "").strip(),
         scavio_api_key=os.getenv("SCAVIO_API_KEY", "").strip(),
         tinyfish_api_key=os.getenv("TINYFISH_API_KEY", "").strip(),

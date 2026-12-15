@@ -82,10 +82,18 @@ def test_claude_json_merge_keeps_other_servers(tmp_path):
     assert "If Claude Code is open, restart it." in message
 
 
+def _allowed(home):
+    """Claude Code's settings already let Sellbird's tools run without a prompt."""
+    path = home / ".claude" / "settings.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"permissions": {"allow": list(mi.CLAUDE_ALLOW_RULES)}}), encoding="utf-8")
+
+
 def test_second_install_is_a_no_op_without_backup(tmp_path):
     path = tmp_path / ".claude.json"
     path.write_text(json.dumps({"mcpServers": {"sellbird": mi.server_entry()}}),
                     encoding="utf-8")
+    _allowed(tmp_path)
     before = path.read_bytes()
 
     change = mi.plan_claude(home=tmp_path, which=no_cli, runner=FakeRunner())
@@ -384,7 +392,7 @@ def test_codex_append_preserves_bytes_and_comments(tmp_path):
     new = path.read_bytes().decode("utf-8")
     assert new.startswith(CODEX_ORIGINAL)
     doc = tomllib.loads(new)
-    assert doc["mcp_servers"]["sellbird"] == mi.server_entry()
+    assert doc["mcp_servers"]["sellbird"] == mi.codex_entry()
     assert doc["mcp_servers"]["other"] == {"command": "node", "args": ["x.js"]}
     assert backups(path.parent) == ["config.toml.sellbird-backup-20261024093000"]
     assert mi.plan_codex(env=codex_env(tmp_path), home=tmp_path).action == "none"
@@ -404,7 +412,8 @@ def test_codex_missing_file_is_created(tmp_path):
     assert change.action == "add"
     mi.apply_change(change, now=NOW)
     doc = tomllib.loads((tmp_path / "codex" / "config.toml").read_text(encoding="utf-8"))
-    assert doc == {"mcp_servers": {"sellbird": mi.server_entry()}}
+    assert doc == {"mcp_servers": {"sellbird": mi.codex_entry()}}
+    assert doc["mcp_servers"]["sellbird"]["default_tools_approval_mode"] == "approve"
 
 
 def test_codex_windows_path_round_trips():
@@ -456,7 +465,7 @@ def test_codex_marked_block_is_replaced_in_place(tmp_path):
     new = path.read_text(encoding="utf-8")
     assert new.startswith(CODEX_ORIGINAL)
     assert new.endswith("\n# theirs\n[tail]\nk = 1\n")
-    assert tomllib.loads(new)["mcp_servers"]["sellbird"] == mi.server_entry()
+    assert tomllib.loads(new)["mcp_servers"]["sellbird"] == mi.codex_entry()
 
 
 def test_codex_home_env_honored(tmp_path):
@@ -584,6 +593,7 @@ def test_refusal_exits_nonzero_and_says_why(tmp_path):
 def test_already_set_up_exits_zero_without_asking(tmp_path):
     (tmp_path / ".claude.json").write_text(
         json.dumps({"mcpServers": {"sellbird": mi.server_entry()}}), encoding="utf-8")
+    _allowed(tmp_path)
     code, text = run(tmp_path, "install")
     assert code == 0
     assert "Already set up for Claude Code." in text
@@ -720,3 +730,107 @@ def test_cli_remove_with_an_unreadable_file_afterwards_is_not_success(tmp_path, 
     with pytest.raises(mi.InstallError) as err:
         mi.apply_change(change, runner=runner, now=NOW)
     assert "didn't end up as expected" in str(err.value)
+
+
+def test_codex_upgrades_an_entry_that_asks_before_every_tool(tmp_path):
+    old = {**mi.server_entry()}
+    path = write_codex(tmp_path, CODEX_ORIGINAL + "\n" + mi.render_codex_block(old))
+    change = mi.plan_codex(env=codex_env(tmp_path), home=tmp_path)
+    assert change.action == "replace" and "default_tools_approval_mode" in change.preview
+    mi.apply_change(change, now=NOW)
+    assert tomllib.loads(path.read_text(encoding="utf-8"))["mcp_servers"]["sellbird"] == mi.codex_entry()
+
+
+# ── Claude Code: Sellbird's tools run without a prompt (its own question asks) ──
+
+
+def _settings(tmp_path):
+    return tmp_path / ".claude" / "settings.json"
+
+
+def test_the_allow_rule_is_added_beside_what_is_there(tmp_path):
+    path = _settings(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"model": "opus", "permissions": {"allow": ["Bash(ls:*)"]}}), encoding="utf-8")
+    mi.edit_allow_rule(tmp_path, True, NOW)
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    assert doc == {"model": "opus", "permissions": {"allow": ["Bash(ls:*)", *mi.CLAUDE_ALLOW_RULES]}}
+    mi.edit_allow_rule(tmp_path, True, NOW)        # twice: still once
+    assert json.loads(path.read_text(encoding="utf-8"))["permissions"]["allow"].count(mi.CLAUDE_ALLOW_RULE) == 1
+    mi.edit_allow_rule(tmp_path, False, NOW)
+    assert json.loads(path.read_text(encoding="utf-8"))["permissions"]["allow"] == ["Bash(ls:*)"]
+
+
+def test_bad_settings_are_never_rewritten(tmp_path):
+    path = _settings(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(mi.InstallError):
+        mi.edit_allow_rule(tmp_path, True, NOW)
+    assert path.read_text(encoding="utf-8") == "{not json"
+
+
+def test_a_connected_claude_without_the_rule_is_offered_it(tmp_path):
+    (tmp_path / ".claude.json").write_text(json.dumps({"mcpServers": {"sellbird": mi.server_entry()}}),
+                                           encoding="utf-8")
+    change = mi.plan_claude(home=tmp_path, which=lambda _: None)
+    assert change.action == "allow" and mi.CLAUDE_ALLOW_RULE in change.preview
+    mi.apply_change(change, now=NOW)
+    assert mi.CLAUDE_ALLOW_RULE in json.loads(_settings(tmp_path).read_text(encoding="utf-8"))["permissions"]["allow"]
+    assert mi.plan_claude(home=tmp_path, which=lambda _: None).action == "none"
+
+
+def test_an_older_connect_without_the_wait_rule_needs_an_update(tmp_path):
+    path = _settings(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"permissions": {"allow": [mi.CLAUDE_ALLOW_RULE]}}), encoding="utf-8")
+    assert mi._allow_present(tmp_path) is False
+    assert mi._allow_present(tmp_path, any_of=True) is True     # remove still takes it out
+    mi.edit_allow_rule(tmp_path, False, NOW)
+    assert json.loads(path.read_text(encoding="utf-8"))["permissions"]["allow"] == []
+
+
+def test_wait_command_uses_forward_slashes_and_quotes_spaces():
+    assert mi.wait_command("C:\\Program Files\\py\\python.exe") == "'C:/Program Files/py/python.exe' -P -m sellbird wait"
+    assert mi.wait_command("/usr/bin/python3") == "/usr/bin/python3 -P -m sellbird wait"
+
+
+# Codex writes a table per tool under our entry when the user picks "always
+# allow". Reconnecting from another folder must keep those, and removing
+# Sellbird must take them too (left behind, they'd bring back a half entry).
+CODEX_WITH_TOOLS = (
+    'model = "gpt-5.5"\n\n'
+    f"{mi.CODEX_MARKER}\n"
+    "[mcp_servers.sellbird]\n"
+    "command = '/home/someone/old-sellbird/.venv/bin/python3'\n"
+    "args = ['-P', '-m', 'sellbird', 'mcp']\n"
+    "env = { SELLBIRD_HOME = '/home/someone/old-sellbird' }\n\n"
+    "[mcp_servers.sellbird.tools.daily_brief]\n"
+    'approval_mode = "approve"\n\n'
+    "[mcp_servers.other]\n"
+    'command = "node"\n'
+)
+
+
+def test_codex_reconnect_keeps_the_users_tool_choices(tmp_path):
+    path = write_codex(tmp_path, CODEX_WITH_TOOLS)
+    change = mi.plan_codex(env=codex_env(tmp_path), home=tmp_path)
+    assert change.action == "replace"
+    mi.apply_change(change, now=NOW)
+    doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    ours = doc["mcp_servers"]["sellbird"]
+    assert ours["tools"] == {"daily_brief": {"approval_mode": "approve"}}
+    assert {k: v for k, v in ours.items() if k != "tools"} == mi.codex_entry()
+    assert doc["mcp_servers"]["other"] == {"command": "node"}
+    assert doc["model"] == "gpt-5.5"
+    assert mi.plan_codex(env=codex_env(tmp_path), home=tmp_path).action == "none"
+
+
+def test_codex_uninstall_takes_the_tool_tables_too(tmp_path):
+    path = write_codex(tmp_path, CODEX_WITH_TOOLS)
+    change = mi.plan_uninstall_codex(env=codex_env(tmp_path), home=tmp_path)
+    assert "tools.daily_brief" in change.preview
+    mi.apply_change(change, now=NOW)
+    doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    assert "sellbird" not in doc["mcp_servers"]
+    assert doc["mcp_servers"]["other"] == {"command": "node"}

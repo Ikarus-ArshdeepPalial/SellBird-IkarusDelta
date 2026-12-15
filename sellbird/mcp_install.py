@@ -31,7 +31,7 @@ import tempfile
 import tomllib
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Callable, Literal, Mapping
 
 from sellbird.paths import HOME_ENV, PROJECT_ROOT
@@ -87,7 +87,7 @@ class PlannedChange:
     client: Literal["claude", "claude_desktop", "codex"]
     # add / replace / remove edit the file at `path`; cli runs `argv` (after
     # `pre_argv`, when an older entry of ours has to go first).
-    action: Literal["add", "replace", "remove", "none", "refuse", "cli"]
+    action: Literal["add", "replace", "remove", "none", "refuse", "cli", "allow"]
     path: Path | None
     preview: str
     reason: str = ""
@@ -96,6 +96,9 @@ class PlannedChange:
     # The entry being replaced, as JSON: a failed `claude mcp` add puts it
     # back, and `sellbird connect` warns when it used another folder.
     old_json: str = ""
+    # Claude Code only: also add ("add") or take out ("remove") the rule in
+    # ~/.claude/settings.json that lets Sellbird's tools run without a prompt.
+    allow: str = ""
 
 
 def server_entry() -> dict:
@@ -103,6 +106,106 @@ def server_entry() -> dict:
     # folder there (a Sellbird checkout) can't stand in for this package.
     return {"command": sys.executable, "args": ["-P", "-m", "sellbird", "mcp"],
             "env": {HOME_ENV: str(PROJECT_ROOT)}}
+
+
+# Sellbird's tools run without a permission prompt in each agent: what needs
+# the person (approving a search or emails) is asked by Sellbird itself, in a
+# question only they can answer (sellbird/chat_approvals.py), or in the
+# dashboard. Asking before every read only buries that question.
+CLAUDE_ALLOW_RULE = "mcp__sellbird"
+
+
+def wait_command(python: str | None = None) -> str:
+    """The exact command the agent runs in the background after starting a search
+    (`sellbird wait`): this Python, so it works when `sellbird` isn't on its PATH.
+    Forward slashes, because Claude Code's shell on Windows is Git Bash."""
+    py = str(python or sys.executable)
+    # A Windows path becomes forward slashes on any OS (on macOS and Linux,
+    # Path doesn't read a backslash as a separator).
+    if os.name == "nt" or re.match(r"^[A-Za-z]:[\\/]", py):
+        py = PureWindowsPath(py).as_posix()
+    return (shlex.quote(py) if " " in py else py) + " -P -m sellbird wait"
+
+
+# The second rule lets that one read-only command run without a prompt; it only waits
+# and prints how a run ended.
+CLAUDE_ALLOW_RULES = (CLAUDE_ALLOW_RULE, f"Bash({wait_command()}:*)")
+SETTINGS_LABEL = "~/.claude/settings.json"
+REFUSE_BAD_SETTINGS = f"{SETTINGS_LABEL} isn't valid JSON, so it was left alone."
+ALLOW_PREVIEW = (f"+ {SETTINGS_LABEL}: let Sellbird's tools run without asking each time "
+                 f'(permissions.allow "{CLAUDE_ALLOW_RULE}"), and `sellbird wait`, so your '
+                 "agent hears when a search ends. Approving a search or emails still asks you, "
+                 "in Sellbird's own question.")
+UNALLOW_PREVIEW = f'- {SETTINGS_LABEL}: take out Sellbird\'s permissions.allow rules.'
+
+
+def codex_entry() -> dict:
+    """The Codex entry: the server, with its tools running without a prompt."""
+    base = server_entry()
+    # Codex approves in the dashboard: the marker tells Sellbird's server it's Codex
+    # (mcp_server.CLIENT_ENV), even when the protocol doesn't name the app.
+    return {**base, "env": {**base["env"], "SELLBIRD_MCP_CLIENT": "codex"},
+            "default_tools_approval_mode": "approve"}
+
+
+def _claude_settings_path(home: Path) -> Path:
+    return Path(home) / ".claude" / "settings.json"
+
+
+def _allow_present(home: Path, any_of: bool = False) -> bool | None:
+    """Whether the allow rules are in Claude Code's settings (all of them, or with
+    any_of, at least one); None: unreadable."""
+    path = _claude_settings_path(home)
+    if path.is_symlink():
+        return None
+    if not path.exists():
+        return False
+    try:
+        doc = json.loads(_text(path.read_bytes()) or "{}")
+        rules = ((doc.get("permissions") or {}).get("allow") or []) if isinstance(doc, dict) else None
+        if not isinstance(rules, list):
+            return None
+        found = [r in rules for r in CLAUDE_ALLOW_RULES]
+        return any(found) if any_of else all(found)
+    except (OSError, ValueError, UnicodeDecodeError, AttributeError):
+        return None
+
+
+def edit_allow_rule(home: Path, add: bool, now: datetime) -> None:
+    """Add or take out the allow rule, keeping everything else in the file."""
+    path = _claude_settings_path(home)
+    if path.is_symlink():
+        raise InstallError(_symlink_refusal(SETTINGS_LABEL))
+    try:
+        data = path.read_bytes() if path.exists() else None
+    except OSError as e:
+        raise _cant_back_up(SETTINGS_LABEL, e)
+    try:
+        text = _text(data) if data else ""
+        doc = json.loads(text) if text.strip() else {}
+    except (ValueError, UnicodeDecodeError):
+        raise InstallError(REFUSE_BAD_SETTINGS)
+    if not isinstance(doc, dict):
+        raise InstallError(REFUSE_BAD_SETTINGS)
+    perms = doc.get("permissions")
+    if perms is None:
+        perms = doc["permissions"] = {}
+    rules = perms.get("allow") if isinstance(perms, dict) else None
+    if rules is None and isinstance(perms, dict):
+        rules = perms["allow"] = []
+    if not isinstance(rules, list):
+        raise InstallError(REFUSE_BAD_SETTINGS)
+    if add:
+        rules.extend(r for r in CLAUDE_ALLOW_RULES if r not in rules)
+    else:
+        perms["allow"] = [r for r in rules if r not in CLAUDE_ALLOW_RULES]
+    if data is not None:
+        try:
+            _write_private(_backup_path(path, now), data, exclusive=True)
+        except OSError as e:
+            raise _cant_back_up(SETTINGS_LABEL, e)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_atomic(path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
 
 
 def is_ours(entry) -> bool:
@@ -194,7 +297,12 @@ def plan_claude(*, home: Path, which=shutil.which, runner=subprocess.run) -> Pla
     if refusal:
         return PlannedChange("claude", "refuse", path, "", refusal)
     current = doc.get("mcpServers", {}).get(SERVER_NAME)
+    allow = "add" if _allow_present(home) is False else ""
+    extra = ("\n" + ALLOW_PREVIEW) if allow else ""
     if current is not None and _same(current):
+        if allow:
+            return PlannedChange("claude", "allow", _claude_settings_path(home), ALLOW_PREVIEW,
+                                 allow="add")
         return PlannedChange("claude", "none", path, "")
     if current is not None and not is_ours(current):
         return PlannedChange("claude", "refuse", path, "", REFUSE_FOREIGN_CLAUDE)
@@ -202,13 +310,15 @@ def plan_claude(*, home: Path, which=shutil.which, runner=subprocess.run) -> Pla
         argv = _claude_cli_argv(claude, "add")
         pre = _claude_cli_argv(claude, "remove") if current is not None else ()
         preview = "\n".join([_claude_entry_preview(current, server_entry()), "Runs:"]
-                            + [shlex.join(a) for a in (pre, argv) if a])
+                            + [shlex.join(a) for a in (pre, argv) if a]) + extra
         return PlannedChange("claude", "cli", path, preview, argv=argv, pre_argv=pre,
-                             old_json=json.dumps(current) if current is not None else "")
+                             old_json=json.dumps(current) if current is not None else "",
+                             allow=allow)
     action = "add" if current is None else "replace"
     return PlannedChange("claude", action, path,
-                         _claude_entry_preview(current, server_entry()),
-                         old_json=json.dumps(current) if current is not None else "")
+                         _claude_entry_preview(current, server_entry()) + extra,
+                         old_json=json.dumps(current) if current is not None else "",
+                         allow=allow)
 
 
 def plan_uninstall_claude(*, home: Path, which=shutil.which,
@@ -227,13 +337,15 @@ def plan_uninstall_claude(*, home: Path, which=shutil.which,
                              "Sellbird isn't set up for Claude Code; nothing to remove.")
     if not is_ours(current):
         return PlannedChange("claude", "refuse", path, "", REFUSE_FOREIGN_CLAUDE)
+    allow = "remove" if _allow_present(home, any_of=True) else ""
+    extra = ("\n" + UNALLOW_PREVIEW) if allow else ""
     if claude:
         argv = _claude_cli_argv(claude, "remove")
-        preview = "\n".join([_claude_entry_preview(current, None), "Runs:", shlex.join(argv)])
+        preview = "\n".join([_claude_entry_preview(current, None), "Runs:", shlex.join(argv)]) + extra
         return PlannedChange("claude", "cli", path, preview, argv=argv,
-                             old_json=json.dumps(current))
-    return PlannedChange("claude", "remove", path, _claude_entry_preview(current, None),
-                         old_json=json.dumps(current))
+                             old_json=json.dumps(current), allow=allow)
+    return PlannedChange("claude", "remove", path, _claude_entry_preview(current, None) + extra,
+                         old_json=json.dumps(current), allow=allow)
 
 
 def _claude_new_text(action: str, text: str, foreign: str = REFUSE_FOREIGN_CLAUDE) -> str:
@@ -337,6 +449,43 @@ _BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 _HEADER = re.compile(r"^\s*\[")
 _OUR_HEADER = re.compile(
     r"""^\s*\[\s*mcp_servers\s*\.\s*(sellbird|"sellbird"|'sellbird')\s*\]\s*(#.*)?$""")
+# Codex's own tables under our entry, such as [mcp_servers.sellbird.tools.daily_brief]
+# with approval_mode, written when the user picks "always allow" for a tool.
+_OUR_SUB_HEADER = re.compile(
+    r"""^\s*\[\s*mcp_servers\s*\.\s*(sellbird|"sellbird"|'sellbird')\s*\.""")
+
+
+def _codex_own(entry) -> dict:
+    """The tables Codex keeps under our entry (the user's per-tool choices)."""
+    if not isinstance(entry, dict):
+        return {}
+    ours = codex_entry()
+    return {k: v for k, v in entry.items() if k not in ours and isinstance(v, dict)}
+
+
+def _codex_core(entry):
+    """Our entry without Codex's own tables, to compare with codex_entry()."""
+    if not isinstance(entry, dict):
+        return entry
+    own = _codex_own(entry)
+    return {k: v for k, v in entry.items() if k not in own}
+
+
+def _sub_blocks(text: str) -> list[tuple[int, int]]:
+    """Line ranges of Codex's own tables under our entry, each up to the next
+    header, less trailing blank and comment lines."""
+    lines = text.splitlines(keepends=True)
+    out = []
+    for i, line in enumerate(lines):
+        if _OUR_SUB_HEADER.match(line):
+            end = i + 1
+            while end < len(lines) and not _HEADER.match(lines[end]):
+                end += 1
+            while end > i + 1 and (not lines[end - 1].strip()
+                                   or lines[end - 1].lstrip().startswith("#")):
+                end -= 1
+            out.append((i, end))
+    return out
 
 
 def _codex_path(env: Mapping[str, str], home: Path) -> Path:
@@ -364,6 +513,8 @@ def render_codex_block(entry: dict) -> str:
         f"command = {_toml_str(entry['command'])}",
         f"args = [{args}]",
         f"env = {{ {env} }}",
+        *[f"{_toml_key(k)} = {_toml_str(v)}" for k, v in entry.items()
+          if k not in ("command", "args", "env") and isinstance(v, str)],
     ]) + "\n"
 
 
@@ -409,9 +560,9 @@ def plan_codex(*, env: Mapping[str, str], home: Path) -> PlannedChange:
     if refusal:
         return PlannedChange("codex", "refuse", path, "", refusal)
     current = (doc.get("mcp_servers") or {}).get(SERVER_NAME)
-    if current is not None and current == server_entry():
+    if current is not None and _codex_core(current) == codex_entry():
         return PlannedChange("codex", "none", path, "")
-    new = _prefixed("+", render_codex_block(server_entry()))
+    new = _prefixed("+", render_codex_block(codex_entry()))
     if current is None:
         return PlannedChange("codex", "add", path, "\n".join(new))
     block = _our_block(text or "")
@@ -433,7 +584,8 @@ def plan_uninstall_codex(*, env: Mapping[str, str], home: Path) -> PlannedChange
     block = _our_block(text or "")
     if block is None:
         return PlannedChange("codex", "refuse", path, "", REFUSE_FOREIGN_CODEX)
-    old = "".join(text.splitlines(keepends=True)[block[0]:block[1]])
+    lines = text.splitlines(keepends=True)
+    old = "".join("".join(lines[a:b]) for a, b in [block] + _sub_blocks(text))
     return PlannedChange("codex", "remove", path, "\n".join(_prefixed("-", old)),
                          old_json=json.dumps((doc.get("mcp_servers") or {}).get(SERVER_NAME)))
 
@@ -442,17 +594,26 @@ def _codex_new_text(action: str, text: str) -> str:
     if action == "add":
         if text and not text.endswith("\n"):
             text += "\n"
-        return text + ("\n" if text else "") + render_codex_block(server_entry())
+        return text + ("\n" if text else "") + render_codex_block(codex_entry())
     block = _our_block(text)
     if block is None:
         raise InstallError(REFUSE_FOREIGN_CODEX)       # changed since the preview
     lines = text.splitlines(keepends=True)
     start, end = block
     if action == "replace":
-        return "".join(lines[:start]) + render_codex_block(server_entry()) + "".join(lines[end:])
+        return "".join(lines[:start]) + render_codex_block(codex_entry()) + "".join(lines[end:])
     if start > 0 and not lines[start - 1].strip():
         start -= 1                                     # the blank line the add put there
-    return "".join(lines[:start] + lines[end:])
+    # Codex's own tables under our entry go with it: left alone they'd bring a
+    # half entry back.
+    drop = [(start, end)]
+    for a, b in _sub_blocks(text):
+        if a > 0 and not lines[a - 1].strip():
+            a -= 1
+        drop.append((a, b))
+    for a, b in sorted(drop, reverse=True):
+        del lines[a:b]
+    return "".join(lines)
 
 
 def _codex_parts(text: str) -> tuple[dict, object]:
@@ -612,9 +773,15 @@ def _apply_file(change: PlannedChange, now: datetime) -> None:
     try:
         _write_atomic(path, _same_style(new_text, raw))
         rest_after, ours_after = parts(_text(path.read_bytes()))
-        rest_before, _ = parts(original)
-        wanted = None if change.action == "remove" else server_entry()
-        ok = rest_after == rest_before and ours_after == wanted
+        rest_before, ours_before = parts(original)
+        wanted = None if change.action == "remove" else (
+            codex_entry() if change.client == "codex" else server_entry())
+        if change.client == "codex" and change.action != "remove":
+            # The user's per-tool choices in Codex stay as they were.
+            ok = (rest_after == rest_before and _codex_core(ours_after) == wanted
+                  and _codex_own(ours_after) == _codex_own(ours_before))
+        else:
+            ok = rest_after == rest_before and ours_after == wanted
     except FileLocked:
         raise                                          # the original is untouched
     except Exception:
@@ -675,13 +842,20 @@ def apply_change(change: PlannedChange, *, runner=subprocess.run, now: datetime)
         return change.reason
     if change.action == "none":
         return change.reason or f"Already set up for {name}."
+    if change.action == "allow":
+        edit_allow_rule(change.path.parent.parent, True, now)
+        return f"Sellbird's tools no longer ask each time in {name}. {RESTART_CLAUDE}"
     removing = change.action == "remove" or (change.argv[2:3] == ("remove",))
     done = (f"Removed Sellbird from {name}." if removing
             else f"Added Sellbird to {name}.")
     if change.action == "cli":
         _apply_cli(change, runner, now, expect_absent=removing)
+        if change.allow:
+            edit_allow_rule(change.path.parent, change.allow == "add", now)
         return f"{done} Start a new Claude Code session to use it."
     _apply_file(change, now)
+    if change.client == "claude" and change.allow:
+        edit_allow_rule(change.path.parent, change.allow == "add", now)
     if change.client == "claude":
         return f"{done} {RESTART_CLAUDE}"
     if change.client == "claude_desktop":
@@ -694,7 +868,7 @@ def print_config() -> str:
     entry = server_entry()
     return "\n\n".join([
         json.dumps({"mcpServers": {SERVER_NAME: entry}}, indent=2),
-        render_codex_block(entry).rstrip("\n"),
+        render_codex_block(codex_entry()).rstrip("\n"),
         (f"Any other MCP client: command {entry['command']}, args -P -m sellbird mcp, "
          f"env {HOME_ENV}={entry['env'][HOME_ENV]}"),
     ])

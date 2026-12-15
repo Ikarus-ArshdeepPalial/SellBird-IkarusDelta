@@ -113,3 +113,20 @@ async def test_contacts_for_company(state):
 
     contacts = await state.get_contacts_for_company(cid)
     assert len(contacts) == 2
+
+
+def test_several_upgrades_at_once_queue_instead_of_failing_locked(tmp_path):
+    """The dashboard's keeper and a request (or two processes) can open a new
+    database at the same moment: each upgrade waits its turn, none fails."""
+    import asyncio
+
+    from sellbird.state import MIGRATIONS, StateManager
+    path = str(tmp_path / "fresh.db")
+
+    async def go():
+        await asyncio.gather(*(StateManager(path).init_db() for _ in range(6)))
+        import aiosqlite
+        async with aiosqlite.connect(path) as db:
+            async with db.execute("PRAGMA user_version") as cursor:
+                return (await cursor.fetchone())[0]
+    assert asyncio.run(go()) == len(MIGRATIONS)

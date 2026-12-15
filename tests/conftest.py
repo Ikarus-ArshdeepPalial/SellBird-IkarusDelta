@@ -67,3 +67,12 @@ def _no_home_seeding(monkeypatch):
     import sellbird.home
 
     monkeypatch.setattr(sellbird.home, "seed_home", lambda home, source: [])
+
+
+@pytest.fixture(autouse=True)
+def _companies_dont_wait_for_a_pick(monkeypatch):
+    """New companies wait for the user to pick them by default. Tests written
+    before that expect them worked on at once, so the default is off here;
+    tests/test_pick_companies.py turns waiting on where it tests it."""
+    import sellbird.state as state_mod
+    monkeypatch.setattr(state_mod, "PICK_WAIT_DEFAULT", False)
