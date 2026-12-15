@@ -692,7 +692,23 @@ MIGRATIONS: list[str] = [
       total INTEGER DEFAULT 0, note TEXT DEFAULT '', pid INTEGER DEFAULT 0,
       resume_json TEXT DEFAULT '{}', updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
     """,
+    # ── v25: you pick which companies Sellbird works on ──
+    # '' (before this, and with waiting turned off): worked on as always.
+    # 'waiting': found, nothing more until you pick it. 'picked': yours to
+    # work on. 'skipped': nothing more, and its unsent emails are cancelled.
+    """
+    ALTER TABLE companies ADD COLUMN pick_status TEXT DEFAULT '';
+    CREATE INDEX IF NOT EXISTS idx_companies_pick_status ON companies(pick_status);
+    """,
 ]
+
+# Companies a search finds wait for the user to pick them (a setting, on by
+# default). These two are the statuses that hold a company back.
+PICK_WAIT_SETTING = "companies_wait_for_pick"
+PICK_WAIT_DEFAULT = True
+PICK_HELD = ("waiting", "skipped")
+PICK_SKIP_REASON = "company_skipped"
+_NOT_HELD = "COALESCE(c.pick_status, '') NOT IN ('waiting', 'skipped')"
 
 _ADD_COLUMN = re.compile(r"^\s*ALTER\s+TABLE\s+(\w+)\s+ADD\s+(?:COLUMN\s+)?(\w+)", re.I)
 
@@ -878,14 +894,17 @@ class StateManager:
         if not company.id:
             company.id = _new_id()
         company.domain = _norm(company.domain)
+        # A new company waits for the user to pick it, unless they turned
+        # that off or the caller already knows (one they added themselves).
+        pick = company.pick_status or ("waiting" if await self.companies_wait_for_pick() else "")
         async with self._connect() as db:
             cursor = await db.execute(
                 """INSERT OR IGNORE INTO companies
                    (id, name, domain, website, description, industry,
                     company_size, location, phone, source, source_url,
                     external_id, notes, tech_stack_json, signals_json,
-                    created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    created_at, updated_at, pick_status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     company.id, company.name, company.domain, company.website,
                     company.description, company.industry, company.company_size,
@@ -893,7 +912,7 @@ class StateManager:
                     company.source_url, company.external_id, company.notes,
                     json.dumps(company.tech_stack), json.dumps(company.signals),
                     company.created_at.isoformat(),
-                    company.updated_at.isoformat(),
+                    company.updated_at.isoformat(), pick,
                 ),
             )
             await db.commit()
@@ -911,6 +930,71 @@ class StateManager:
                             company.id = row[0]
                             break
         return company.id
+
+    # ── You pick which companies Sellbird works on ──
+
+    async def companies_wait_for_pick(self) -> bool:
+        raw = str(await self.get_setting(PICK_WAIT_SETTING, "") or "").strip().lower()
+        if not raw:
+            return PICK_WAIT_DEFAULT
+        return raw in ("1", "true", "yes", "on")
+
+    async def set_companies_wait_for_pick(self, on: bool) -> None:
+        await self.set_setting(PICK_WAIT_SETTING, "1" if on else "0")
+
+    async def held_company_ids(self) -> set[str]:
+        """Companies waiting for the user, or skipped: nothing is written to them."""
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT id FROM companies WHERE pick_status IN ('waiting', 'skipped')"
+            ) as cursor:
+                return {r[0] for r in await cursor.fetchall()}
+
+    async def count_companies_waiting(self) -> int:
+        async with self._connect() as db:
+            async with db.execute("SELECT COUNT(*) FROM companies WHERE pick_status = 'waiting'") as cursor:
+                return (await cursor.fetchone())[0]
+
+    async def set_company_pick(self, company_ids, action: str) -> dict:
+        """Pick, skip or put back to waiting. Skipping cancels every email to
+        people there that hasn't gone out (approved ones too); picking a
+        skipped company again brings those back, to wait for approval.
+        Returns {"changed", "drafts_cancelled", "drafts_back"}."""
+        status = {"pick": "picked", "skip": "skipped", "wait": "waiting"}.get(action)
+        if status is None:
+            raise ValueError("action must be pick, skip or wait")
+        ids = [str(i) for i in dict.fromkeys(company_ids or []) if i][:5000]
+        out = {"changed": 0, "drafts_cancelled": 0, "drafts_back": 0}
+        if not ids:
+            return out
+        now = _utcnow().isoformat()
+        marks = ",".join("?" * len(ids))
+        async with self._connect() as db:
+            async with db.execute(
+                f"SELECT id, COALESCE(pick_status, '') FROM companies WHERE id IN ({marks})", ids
+            ) as cursor:
+                before = dict(await cursor.fetchall())
+            cursor = await db.execute(
+                f"UPDATE companies SET pick_status = ?, updated_at = ? "
+                f"WHERE id IN ({marks}) AND COALESCE(pick_status, '') != ?", (status, now, *ids, status))
+            out["changed"] = cursor.rowcount or 0
+            if status == "skipped":
+                cursor = await db.execute(
+                    f"UPDATE outbox SET status = 'cancelled', error = ?, updated_at = ? "
+                    f"WHERE status IN ('pending_review', 'approved') AND prospect_id IN "
+                    f"(SELECT id FROM prospects WHERE company_id IN ({marks}))",
+                    (PICK_SKIP_REASON, now, *ids))
+                out["drafts_cancelled"] = cursor.rowcount or 0
+            await db.commit()
+            unskipped = [i for i in ids if before.get(i) == "skipped" and status != "skipped"]
+            people = []
+            if unskipped:
+                m = ",".join("?" * len(unskipped))
+                async with db.execute(f"SELECT id FROM prospects WHERE company_id IN ({m})", unskipped) as cursor:
+                    people = [r[0] for r in await cursor.fetchall()]
+        for pid in people:
+            out["drafts_back"] += await self.restore_hand_cancelled_outbox(pid, PICK_SKIP_REASON)
+        return out
 
     async def update_company_signals(
         self,
@@ -1976,6 +2060,24 @@ class StateManager:
                 ),
             )
             await db.commit()
+
+    async def set_prospect_source(self, prospect_id: str, source: str):
+        """Where this person's details came from (the user, for an address they gave)."""
+        async with self._connect() as db:
+            await db.execute("UPDATE prospects SET source = ?, updated_at = ? WHERE id = ?",
+                             (source, _utcnow().isoformat(), prospect_id))
+            await db.commit()
+
+    async def retarget_unsent_outbox(self, prospect_id: str, email: str) -> int:
+        """Point this person's unsent emails at a new address. An approved one
+        goes back to waiting: it was approved for the old address."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                """UPDATE outbox SET to_email = ?, status = 'pending_review', updated_at = ?
+                   WHERE prospect_id = ? AND status IN ('pending_review', 'approved')""",
+                (_norm(email), _utcnow().isoformat(), prospect_id))
+            await db.commit()
+            return cursor.rowcount or 0
 
     # ── Email pattern cache (per-domain) ──
 
@@ -3083,7 +3185,7 @@ class StateManager:
                 f"""SELECT c.id, c.name, c.domain
                    FROM companies c
                    {_LAST_PROFILED_JOIN}
-                   WHERE c.domain != ''
+                   WHERE c.domain != '' AND {_NOT_HELD}
                      AND ({_LAST_PROFILED} IS NULL
                           OR {_LAST_PROFILED} < datetime('now', ?))
                    ORDER BY {_LAST_PROFILED} IS NOT NULL, {_LAST_PROFILED}
@@ -3097,7 +3199,7 @@ class StateManager:
             async with db.execute(
                 f"""SELECT COUNT(*) FROM companies c
                    {_LAST_PROFILED_JOIN}
-                   WHERE c.domain != ''
+                   WHERE c.domain != '' AND {_NOT_HELD}
                      AND ({_LAST_PROFILED} IS NULL
                           OR {_LAST_PROFILED} < datetime('now', ?))""",
                 (f"-{int(stale_days)} days",),
@@ -3149,10 +3251,10 @@ class StateManager:
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
-                """SELECT c.id, c.name, c.domain, c.industry
+                f"""SELECT c.id, c.name, c.domain, c.industry
                    FROM companies c
                    LEFT JOIN prospects p ON p.company_id = c.id
-                   WHERE c.domain != ''
+                   WHERE c.domain != '' AND {_NOT_HELD}
                      AND (c.prospects_checked_at IS NULL
                           OR c.prospects_checked_at < datetime('now', ?))
                    GROUP BY c.id

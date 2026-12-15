@@ -378,6 +378,8 @@ const GUIDE = [
     ['', 'How much would it cost to find [200] more [type of business] in [city]?'],
     ['', 'Show me which kinds of businesses reply the most.'],
     ['', 'Why was [company] picked? Show me what Sellbird found about them.'],
+    ['', 'Add [name], the [job title] at [company], email [address]. I got it from [where].'],
+    ['', 'Work on only the [type of business] with a fit above [70], and skip the rest of the new ones.'],
   ]},
   {h: 'When something seems wrong', items: [
     ['', "Nothing is happening. Check if Sellbird is running and tell me why."],
@@ -429,7 +431,8 @@ function meterHtml(pct, segments) {
 
 const SOURCE_LABELS = {
   company_website: 'Team page', known_company_backfill: 'Team page',
-  scraped_mailto: 'Published address', hunter_domain_search: 'Hunter', linkedin_search: 'LinkedIn',
+  scraped_mailto: 'Published address', hunter_domain_search: 'Hunter', apollo: 'Apollo', linkedin_search: 'LinkedIn',
+  added_by_you: 'Added by you', added_by_you_unchecked: 'Added by you, not checked',
   job_board: 'Job board', web_search: 'Web search', company_inbox: 'Company inbox',
   osm: 'OpenStreetMap', dataforseo_listings: 'DataForSEO', dataforseo_serp: 'DataForSEO SERP', dataforseo_maps: 'DataForSEO Maps',
   serper: 'Serper', tinyfish: 'TinyFish', scavio_maps: 'Scavio Maps', scavio_search: 'Scavio Search',
@@ -2171,6 +2174,39 @@ async function loadSettings() {
   tag('reoon-status', data.reoon_api_key_set, 'set');
   tag('zerobounce-status', data.zerobounce_api_key_set, 'set');
   tag('hunter-status', data.hunter_api_key_set, 'set');
+  renderApollo(data.apollo || {}, savedPh, tag);
+}
+
+function renderApollo(a, savedPh, tag) {
+  savedPh('apollo-key', a.key_set, 'Master API key');
+  const st = document.getElementById('apollo-status');
+  if (st) {
+    if (a.key_rejected) { st.className = 'email-tag invalid'; st.textContent = 'key rejected'; }
+    else tag('apollo-status', a.key_set, 'set');
+  }
+  const c = document.getElementById('apollo-credits');
+  const p = document.getElementById('apollo-people');
+  if (c) c.value = a.monthly_credits != null ? a.monthly_credits : 100;
+  if (p) { p.value = a.people_per_company || 3; if (a.max_people) p.max = a.max_people; }
+  const u = document.getElementById('apollo-usage');
+  if (u) {
+    const used = a.credits_used || 0, cap = a.monthly_credits != null ? a.monthly_credits : 100;
+    u.textContent = a.key_set ? `This month: ${used} of ${cap} credits used${used >= cap ? '. Sellbird stops using Apollo until next month or a higher cap.' : '.'}` : '';
+  }
+}
+
+async function saveApollo() {
+  const key = document.getElementById('apollo-key').value.trim();
+  const credits = document.getElementById('apollo-credits').value.trim();
+  const people = document.getElementById('apollo-people').value.trim();
+  const data = await api('/api/apollo/settings', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({monthly_credits: credits, people_per_company: people})
+  });
+  if (!data || !data.success) { showToast((data && data.message) || 'Save failed. Is the dashboard still running?', 'error'); return; }
+  if (key) await saveEnv({APOLLO_API_KEY: key}, 'Apollo saved.');
+  else showToast('Apollo settings saved.', 'success');
+  loadSettings();
 }
 
 function saveGmail() {
@@ -2622,6 +2658,9 @@ const CONTACT_SOURCES = {
   scraped_mailto: 'address published on their site',
   linkedin_search: 'LinkedIn search',
   hunter_domain_search: 'Hunter domain search',
+  apollo: 'Apollo',
+  added_by_you: 'added by you',
+  added_by_you_unchecked: 'added by you, address not checked',
   job_board: 'job board',
   web_search: 'web search',
 };
@@ -3111,48 +3150,263 @@ let _companiesPage = 0;
 async function loadCompanies() {
   companyDrill = false;
   const el = document.getElementById('companies-list');
-  const data = await api('/api/companies');
+  const [data, pick] = await Promise.all([api('/api/companies'), api('/api/companies/pick-setting')]);
   if (!data) { el.innerHTML = offlineState(); return; }
   _companies = data;
+  if (pick) _coWait = !!pick.wait;
+  const known = new Set(data.map(c => c.id));
+  for (const id of [..._coSel]) if (!known.has(id)) _coSel.delete(id);
   const reachable = data.filter(c => (c.contact_count || 0) > 0).length;
-  setStatus('companies', toneBadge(data.length ? 'info' : '', plural(data.length, 'company', 'companies')),
+  const waiting = data.filter(c => c.pick_status === 'waiting').length;
+  setStatus('companies', toneBadge(data.length ? (waiting ? 'warn' : 'info') : '', plural(data.length, 'company', 'companies')),
     data.length
       ? plural(data.length, 'company', 'companies') + ', best fit first. ' +
+        (waiting ? waiting + (waiting === 1 ? ' is' : ' are') + ' waiting for you to pick. ' : '') +
         (reachable ? reachable + (reachable === 1 ? ' has' : ' have') + ' people to contact.' : 'None has people to contact yet.')
       : agentName() + ' hasn\'t found any businesses yet.');
+  const tools = document.getElementById('companies-tools');
   if (!data.length) {
+    if (tools) tools.hidden = true;
     el.innerHTML = emptyState(icon('companies'), 'No companies yet',
       'Confirm your <b>Signals</b>, then <b>Find businesses</b>, both under Set up. ' +
       'OpenStreetMap is free and needs no account.');
     return;
   }
+  renderCompanyTools();
   renderCompaniesPage(_companiesPage);
 }
 
+// ── Picking companies: filters, a checkbox per row, and what to do with them ──
+
+let _coSel = new Set();          // ids of the selected companies, kept across pages and refreshes
+let _coFilter = {status: '', fitMin: '', fitMax: '', industry: '', people: '', q: ''};
+let _coLast = -1;                // last row clicked, for shift-click ranges
+let _coSkipArmed = false;
+let _coWait = true;
+
+function coFiltered() {
+  const f = _coFilter, q = f.q.trim().toLowerCase();
+  const lo = f.fitMin === '' ? -1 : Number(f.fitMin), hi = f.fitMax === '' ? 101 : Number(f.fitMax);
+  return (_companies || []).filter(c => {
+    if (f.status && (c.register_status || '') !== f.status) return false;
+    if (f.industry && (c.industry || '') !== f.industry) return false;
+    const fit = typeof c.fit === 'number' ? c.fit : 0;
+    if (fit < lo || fit > hi) return false;
+    if (f.people === 'yes' && !(c.contact_count > 0)) return false;
+    if (f.people === 'no' && c.contact_count > 0) return false;
+    if (q && !((c.name || '') + ' ' + (c.domain || '') + ' ' + (c.location || '')).toLowerCase().includes(q)) return false;
+    return true;
+  });
+}
+
+function renderCompanyTools() {
+  const box = document.getElementById('companies-tools');
+  if (!box) return;
+  box.hidden = false;
+  const count = key => {
+    const m = new Map();
+    for (const c of _companies) { const k = c[key] || ''; if (k) m.set(k, (m.get(k) || 0) + 1); }
+    return [...m.entries()].sort((a, b) => b[1] - a[1]);
+  };
+  const opts = (pairs, cur, all) => '<option value="">' + all + '</option>' + pairs.map(([k, n]) =>
+    '<option value="' + escHtml(k) + '"' + (k === cur ? ' selected' : '') + '>' + escHtml(k) + ' (' + n + ')</option>').join('');
+  if (!document.getElementById('co-q')) {
+    box.innerHTML =
+      '<div class="toolbar co-bar">' +
+        '<label class="search co-search">' + icon('discover') +
+          '<input class="form-input" id="co-q" type="search" placeholder="Search name, website, place" aria-label="Search companies" ' +
+          'oninput="_coFilter.q=this.value;coRefilter()"></label>' +
+        '<button type="button" class="icon-btn co-filter-btn" id="co-filter-btn" aria-label="Filters" aria-expanded="false" ' +
+          'aria-controls="co-filters" title="Filters" onclick="coToggleFilters()">' + icon('filter') +
+          '<span class="co-filter-n" id="co-filter-n" hidden></span></button>' +
+      '</div>' +
+      '<div class="co-filters" id="co-filters" hidden>' +
+        '<div class="co-filter-grid">' +
+          '<label class="form-group"><span class="form-label">Status</span>' +
+            '<select class="form-input" id="co-status" onchange="_coFilter.status=this.value;coRefilter()"></select></label>' +
+          '<div class="form-group"><span class="form-label">Fit</span><span class="co-fit">' +
+            '<input class="form-input" id="co-fit-min" type="number" min="0" max="100" placeholder="0" aria-label="Fit from" oninput="_coFilter.fitMin=this.value;coRefilter()">' +
+            '<span class="muted">to</span>' +
+            '<input class="form-input" id="co-fit-max" type="number" min="0" max="100" placeholder="100" aria-label="Fit to" oninput="_coFilter.fitMax=this.value;coRefilter()"></span></div>' +
+          '<label class="form-group"><span class="form-label">Industry</span>' +
+            '<select class="form-input" id="co-industry" onchange="_coFilter.industry=this.value;coRefilter()"></select></label>' +
+          '<label class="form-group"><span class="form-label">People</span>' +
+            '<select class="form-input" id="co-people" onchange="_coFilter.people=this.value;coRefilter()">' +
+            '<option value="">With or without people</option><option value="yes">Has people</option><option value="no">No people yet</option></select></label>' +
+        '</div>' +
+        '<div class="co-filter-foot">' +
+          '<label class="check-line" title="New companies from a search wait here until you pick them">' +
+            '<input type="checkbox" id="co-wait" onchange="setPickWait(this.checked)"> New companies wait for me to pick them</label>' +
+          '<button type="button" class="btn btn-ghost btn-sm" id="co-clear" onclick="coClearFilters()">Clear filters</button>' +
+        '</div>' +
+      '</div><div id="co-actions"></div>';
+    document.getElementById('co-q').value = _coFilter.q;
+    document.getElementById('co-fit-min').value = _coFilter.fitMin;
+    document.getElementById('co-fit-max').value = _coFilter.fitMax;
+    document.getElementById('co-people').value = _coFilter.people;
+    if (_coFiltersOpen) coToggleFilters(true);
+  }
+  document.getElementById('co-status').innerHTML = opts(count('register_status'), _coFilter.status, 'Any status');
+  document.getElementById('co-industry').innerHTML = opts(count('industry'), _coFilter.industry, 'Any industry');
+  document.getElementById('co-wait').checked = _coWait;
+  coFilterBadge();
+  renderCoActions();
+}
+
+let _coFiltersOpen = false;
+
+function coToggleFilters(open) {
+  const panel = document.getElementById('co-filters');
+  const btn = document.getElementById('co-filter-btn');
+  if (!panel || !btn) return;
+  _coFiltersOpen = open === undefined ? panel.hidden : open;
+  panel.hidden = !_coFiltersOpen;
+  btn.setAttribute('aria-expanded', String(_coFiltersOpen));
+  btn.classList.toggle('on', _coFiltersOpen);
+}
+
+// How many filters (search aside) are on, shown on the filter button.
+function coFilterBadge() {
+  const f = _coFilter;
+  const n = [f.status, f.industry, f.people, f.fitMin !== '' || f.fitMax !== ''].filter(Boolean).length;
+  const badge = document.getElementById('co-filter-n');
+  if (badge) { badge.hidden = !n; badge.textContent = n; }
+  const clear = document.getElementById('co-clear');
+  if (clear) clear.hidden = !n && !f.q.trim();
+}
+
+function coRefilter() {
+  _companiesPage = 0;
+  coFilterBadge();
+  renderCompaniesPage(0);
+}
+
+function coClearFilters() {
+  _coFilter = {status: '', fitMin: '', fitMax: '', industry: '', people: '', q: ''};
+  const box = document.getElementById('companies-tools');
+  if (box) box.innerHTML = '';
+  renderCompanyTools();
+  coRefilter();
+}
+
+function renderCoActions() {
+  const el = document.getElementById('co-actions');
+  if (!el) return;
+  const n = _coSel.size;
+  if (!n) { el.innerHTML = ''; _coSkipArmed = false; return; }
+  const chosen = _companies.filter(c => _coSel.has(c.id));
+  const drafts = chosen.filter(c => /^(Draft waiting|Approved)$/.test(c.register_status || '')).length;
+  el.innerHTML = '<div class="co-actions" role="region" aria-label="Selected companies">' +
+    '<b>' + plural(n, 'company', 'companies') + ' selected</b>' +
+    (_coSkipArmed
+      ? '<span class="co-warn">Skip ' + plural(n, 'company', 'companies') + '? Sellbird does nothing more there' +
+          (drafts ? ', and cancels every unsent email to people there' : '') +
+          '. You can pick them again later.</span>' +
+        '<button type="button" class="btn btn-danger btn-sm" onclick="coAct(\'skip\')">Yes, skip</button>' +
+        '<button type="button" class="btn btn-ghost btn-sm" onclick="_coSkipArmed=false;renderCoActions()">Cancel</button>'
+      : '<button type="button" class="btn btn-primary btn-sm" onclick="coAct(\'pick\')">Work on these</button>' +
+        '<button type="button" class="btn btn-secondary btn-sm" onclick="_coSkipArmed=true;renderCoActions()">Skip</button>' +
+        '<button type="button" class="btn btn-ghost btn-sm" onclick="coAct(\'wait\')" title="Back to waiting for you">Back to waiting</button>' +
+        '<button type="button" class="btn btn-ghost btn-sm" onclick="coSelectNone()">Clear selection</button>') +
+    '</div>';
+}
+
+async function coAct(action) {
+  const ids = [..._coSel];
+  if (!ids.length) return;
+  const data = await api('/api/companies/pick', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ids, action})});
+  _coSkipArmed = false;
+  if (!data || !data.success) { showToast((data && data.message) || 'Couldn\'t change them. Is the dashboard still running?', 'error'); renderCoActions(); return; }
+  showToast(data.message, 'success');
+  _coSel.clear();
+  loadCompanies();
+}
+
+async function setPickWait(on) {
+  const data = await api('/api/companies/pick-setting', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({wait: on})});
+  if (!data || !data.success) { showToast('Couldn\'t save that. Is the dashboard still running?', 'error'); return; }
+  _coWait = on;
+  showToast(on ? 'New companies from a search will wait here for you to pick them.'
+               : 'New companies will be worked on as soon as they are found.', 'success');
+}
+
+function coToggle(id, i, ev) {
+  const rows = coFiltered();
+  const on = !_coSel.has(id);
+  if (ev && ev.shiftKey && _coLast >= 0 && _coLast < rows.length) {
+    const [a, b] = [Math.min(_coLast, i), Math.max(_coLast, i)];
+    for (let k = a; k <= b; k++) on ? _coSel.add(rows[k].id) : _coSel.delete(rows[k].id);
+  } else {
+    on ? _coSel.add(id) : _coSel.delete(id);
+  }
+  _coLast = i;
+  _coSkipArmed = false;
+  renderCompaniesPage(_companiesPage);
+}
+
+function coTogglePage(on) {
+  const rows = coFiltered();
+  const start = _companiesPage * COMPANIES_PER_PAGE;
+  for (const c of rows.slice(start, start + COMPANIES_PER_PAGE)) on ? _coSel.add(c.id) : _coSel.delete(c.id);
+  _coSkipArmed = false;
+  renderCompaniesPage(_companiesPage);
+}
+
+function coSelectAllMatching() { for (const c of coFiltered()) _coSel.add(c.id); renderCompaniesPage(_companiesPage); }
+function coSelectNone() { _coSel.clear(); _coSkipArmed = false; renderCompaniesPage(_companiesPage); }
+
 function renderCompaniesPage(page) {
   const el = document.getElementById('companies-list');
-  const data = _companies;
+  const data = coFiltered();
   const pages = Math.max(1, Math.ceil(data.length / COMPANIES_PER_PAGE));
   _companiesPage = Math.min(Math.max(0, page), pages - 1);
   const start = _companiesPage * COMPANIES_PER_PAGE;
-  let html = '<div class="table-card"><table class="nowrap"><thead><tr><th>Company</th>' +
+  const shown = data.slice(start, start + COMPANIES_PER_PAGE);
+  const onPage = shown.filter(c => _coSel.has(c.id)).length;
+  const allPage = shown.length > 0 && onPage === shown.length;
+  const allMatching = data.length > 0 && data.every(c => _coSel.has(c.id));
+  let banner = '';
+  if (allPage && data.length > shown.length && !allMatching) {
+    banner = '<div class="co-banner">All ' + shown.length + ' on this page are selected. ' +
+      '<button type="button" class="link-btn" onclick="coSelectAllMatching()">Select all ' + data.length + ' that match</button></div>';
+  } else if (allMatching && data.length > shown.length) {
+    banner = '<div class="co-banner">All ' + data.length + ' that match are selected. ' +
+      '<button type="button" class="link-btn" onclick="coSelectNone()">Clear selection</button></div>';
+  }
+  if (!data.length) {
+    el.innerHTML = '<div class="empty"><div class="copy">No company matches these filters. ' +
+      '<button type="button" class="link-btn" onclick="coClearFilters()">Clear filters</button></div></div>';
+    renderCoActions();
+    return;
+  }
+  let html = banner + '<div class="table-card"><table class="nowrap co-table"><thead><tr>' +
+    '<th class="co-check"><input type="checkbox" id="co-all" aria-label="Select all on this page"' + (allPage ? ' checked' : '') +
+      ' onchange="coTogglePage(this.checked)"></th><th>Company</th>' +
     '<th title="Company fit, 0-100: sector, decision maker, reachability, buying signal. Hover a score for why.">Fit</th>' +
     '<th title="Hover a status for why the company was or wasn\'t contacted">Status</th>' +
     '<th>Industry</th><th>Location</th><th class="num">Contacts</th><th>Added</th></tr></thead><tbody>';
-  data.slice(start, start + COMPANIES_PER_PAGE).forEach((c, j) => {
-    const i = start + j;
+  shown.forEach((c, j) => {
+    const i = _companies.indexOf(c);
+    const k = start + j;
+    const sel = _coSel.has(c.id);
     const website = c.website || (c.domain ? 'https://' + c.domain : '');
     const domain = safeHref(website)
       ? '<a href="' + safeHref(website) + '" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">' +
         escHtml(c.domain || website.replace(/^https?:\/\//i, '')) + '</a>'
       : escHtml(c.domain);
-    html += '<tr class="rowlink">' +
+    const st = c.register_status || '';
+    const tone = st === 'Waiting for you' ? ' co-st-wait' : st === 'Skipped' ? ' co-st-skip' : '';
+    html += '<tr class="rowlink' + (sel ? ' selected' : '') + (c.pick_status === 'skipped' ? ' co-skipped' : '') + '">' +
+      '<td class="co-check"><input type="checkbox" aria-label="Select ' + escHtml(c.name || c.domain || 'company') + '"' +
+        (sel ? ' checked' : '') + ' onclick="coToggle(' + jsq(c.id) + ',' + k + ',event)"></td>' +
       '<td><div class="cell-stack"><span class="cell-main"><a class="rowmain" href="#companies" onclick="showCompanyContacts(' + i +
         ');return false">' + escHtml(c.name || c.domain || 'Unnamed') + '</a></span>' +
         '<span class="cell-sub">' + domain + '</span></div></td>' +
       '<td title="' + escHtml((c.fit_reasons || []).join(' · ')) + '">' +
         (typeof c.fit === 'number' ? meterHtml(c.fit) : '') + '</td>' +
-      '<td title="' + escHtml(c.register_why || '') + '">' + escHtml(c.register_status || '') + '</td>' +
+      '<td class="' + tone.trim() + '" title="' + escHtml(c.register_why || '') + '">' + escHtml(st) + '</td>' +
       '<td>' + (c.industry ? '<span class="tag">' + escHtml(c.industry) + '</span>' : '') + '</td>' +
       '<td>' + escHtml(c.location) + '</td>' +
       '<td class="num">' + (c.contact_count || 0) + '</td>' +
@@ -3165,9 +3419,13 @@ function renderCompaniesPage(page) {
       ' <button class="btn btn-ghost btn-sm" ' + (_companiesPage >= pages - 1 ? 'disabled ' : '') +
         'onclick="renderCompaniesPage(' + (_companiesPage + 1) + ')">Next &rarr;</button>'
     : '';
+  const total = (_companies || []).length;
   el.innerHTML = html + '</tbody></table></div>' +
     '<div class="table-foot">' + (start + 1) + '–' + Math.min(start + COMPANIES_PER_PAGE, data.length) +
-    ' of ' + data.length + ' compan' + (data.length === 1 ? 'y' : 'ies') + pager + '</div>';
+    ' of ' + data.length + (data.length < total ? ' matching (' + total + ' in all)' : ' compan' + (data.length === 1 ? 'y' : 'ies')) + pager + '</div>';
+  const all = document.getElementById('co-all');
+  if (all) all.indeterminate = onPage > 0 && !allPage;
+  renderCoActions();
 }
 
 // Basic facts about one company, above its contacts: where it came from,
@@ -3216,10 +3474,15 @@ function companyInfoCard(company, profile) {
   return html;
 }
 
+let _companyIndex = -1;
+
 async function showCompanyContacts(index) {
   const company = _companies[index];
   if (!company) return;
   companyDrill = true;
+  _companyIndex = index;
+  const tools = document.getElementById('companies-tools');
+  if (tools) tools.hidden = true;
   const el = document.getElementById('companies-list');
   const [data, profile] = await Promise.all([
     api('/api/companies/' + encodeURIComponent(company.id) + '/contacts'),
@@ -3228,9 +3491,12 @@ async function showCompanyContacts(index) {
   let html = '<button class="btn btn-ghost btn-sm" onclick="loadCompanies()" style="margin-bottom:12px">' +
     '&larr; All companies</button>' + companyInfoCard(company, profile) +
     '<div class="card flush"><div class="card-head"><h3>Contacts</h3>' +
-    '<span class="meta">' + escHtml([company.industry, company.location].filter(Boolean).join(' · ')) + '</span></div>';
+    '<button type="button" class="btn btn-secondary btn-sm" onclick="toggleContactForm(\'cc\')">' +
+      '<svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Add contact</button></div>' +
+    '<div id="cc-form" class="contact-form" hidden>' + contactFormHtml('cc', {companyId: company.id}) + '</div>';
   if (!data || !data.length) {
-    html += '<div class="empty"><div class="copy">No contacts found at this company yet.</div></div></div>';
+    html += '<div class="empty"><div class="copy">No one found at this company yet. ' +
+      'Know someone there? Add them with <b>Add contact</b>.</div></div></div>';
   } else {
     html += '<table><thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>LinkedIn</th><th>Status</th><th>Source</th></tr></thead><tbody>';
     for (const p of data) {
@@ -3238,14 +3504,129 @@ async function showCompanyContacts(index) {
       html += '<tr><td><div class="cell-row"><span class="avatar">' + initials(p.first_name, p.last_name) + '</span>' +
           '<div class="cell-stack"><span class="cell-main">' + escHtml(p.first_name) + ' ' + escHtml(p.last_name) + '</span>' +
           '<span class="cell-sub">' + escHtml(p.title) + '</span></div></div></td>' +
-        '<td>' + escHtml(p.email) + emailTag(p) + '</td>' +
+        '<td>' + escHtml(p.email) + emailTag(p) +
+          (p.id ? '<div><button type="button" class="link-btn" onclick="toggleEmailForm(\'' + escHtml(p.id) + '\')">Change email</button></div>' : '') + '</td>' +
         '<td>' + escHtml(p.phone) + phoneIcon + '</td>' +
         '<td>' + (safeHref(p.linkedin_url) ? '<a href="' + safeHref(p.linkedin_url) + '" target="_blank" rel="noopener noreferrer">Profile</a>' : '') + '</td>' +
-        '<td>' + badge(p.status) + '</td><td class="muted">' + sourceLabel(p.source) + '</td></tr>';
+        '<td>' + badge(p.status) + '</td><td class="muted">' + sourceLabel(p.source) + '</td></tr>' +
+        (p.id ? '<tr id="ce-' + escHtml(p.id) + '" class="email-change-row" hidden><td colspan="6">' + emailFormHtml(p) + '</td></tr>' : '');
     }
     html += '</tbody></table></div>';
   }
   el.innerHTML = html;
+}
+
+// ── Adding a contact yourself, and changing someone's email ──
+
+const CHECK_LABEL = 'Check this email before sending';
+const CHECK_HINT = 'Leave it ticked unless you know the address works. Unticked, Sellbird uses it without checking.';
+
+function contactFormHtml(prefix, opts) {
+  opts = opts || {};
+  const f = (id, label, type, extra) => '<div class="form-group"><label class="form-label" for="' + prefix + '-' + id + '">' + label +
+    '</label><input class="form-input" id="' + prefix + '-' + id + '" type="' + (type || 'text') + '" ' + (extra || '') + '></div>';
+  const company = opts.companyId ? '<input type="hidden" id="' + prefix + '-company-id" value="' + escHtml(opts.companyId) + '">'
+    : '<div class="form-row">' + f('company', 'Company', 'text',
+        'list="' + prefix + '-companies" placeholder="Pick one, or type a new name" autocomplete="off"') +
+      '<datalist id="' + prefix + '-companies"></datalist></div>';
+  return '<form onsubmit="submitContact(\'' + prefix + '\');return false" novalidate>' + company +
+    '<div class="form-row">' + f('first', 'First name', 'text', 'autocomplete="off" required') +
+      f('last', 'Last name', 'text', 'autocomplete="off" required') + '</div>' +
+    '<div class="form-row">' + f('email', 'Email', 'email', 'autocomplete="off" required') +
+      f('title', 'Job title', 'text', 'placeholder="Owner, Founder, Head of sales…" required') + '</div>' +
+    '<div class="form-row">' + f('phone', 'Phone <span class="muted">(optional)</span>', 'tel') +
+      f('linkedin', 'LinkedIn <span class="muted">(optional)</span>', 'url', 'placeholder="https://www.linkedin.com/in/…"') + '</div>' +
+    f('note', 'How you got it <span class="muted">(optional, only you see it)</span>', 'text', 'placeholder="From a friend, an event, another tool…" maxlength="500"') +
+    checkBoxHtml(prefix + '-check') +
+    '<div class="form-actions"><button type="submit" class="btn btn-primary btn-sm" id="' + prefix + '-save">Add contact</button>' +
+    '<button type="button" class="btn btn-ghost btn-sm" onclick="toggleContactForm(\'' + prefix + '\', false)">Cancel</button></div>' +
+    '<p class="form-note">Sellbird writes to them like anyone it found; every email waits for your approval.</p></form>';
+}
+
+function checkBoxHtml(id) {
+  return '<label class="check-line"><input type="checkbox" id="' + id + '" checked> <span>' + CHECK_LABEL +
+    '<span class="check-hint">' + CHECK_HINT + '</span></span></label>';
+}
+
+async function toggleContactForm(prefix, show) {
+  const box = document.getElementById(prefix + '-form');
+  if (!box) return;
+  const open = show === undefined ? box.hidden : show;
+  box.hidden = !open;
+  if (!open || !box.innerHTML.trim()) {
+    box.innerHTML = contactFormHtml(prefix, {companyId: (document.getElementById(prefix + '-company-id') || {}).value});
+    if (!open) return;
+  }
+  const list = document.getElementById(prefix + '-companies');
+  if (list && !list.options.length) {
+    const companies = Array.isArray(_companies) && _companies.length ? _companies : await api('/api/companies');
+    if (Array.isArray(companies)) {
+      if (!_companies || !_companies.length) _companies = companies;
+      list.innerHTML = companies.filter(c => c.name || c.domain).map(c =>
+        '<option value="' + escHtml(c.name || c.domain) + '">' + escHtml(c.domain || '') + '</option>').join('');
+    }
+  }
+  const first = document.getElementById(prefix + '-' + (list ? 'company' : 'first'));
+  if (first) first.focus();
+}
+
+async function submitContact(prefix) {
+  const v = id => ((document.getElementById(prefix + '-' + id) || {}).value || '').trim();
+  const payload = {first_name: v('first'), last_name: v('last'), email: v('email'), title: v('title'),
+    phone: v('phone'), linkedin_url: v('linkedin'), note: v('note'),
+    check: !!(document.getElementById(prefix + '-check') || {}).checked};
+  const fixedId = v('company-id');
+  if (fixedId) payload.company_id = fixedId;
+  else {
+    const typed = v('company');
+    const match = (_companies || []).find(c => typed && (c.name || c.domain || '').toLowerCase() === typed.toLowerCase());
+    if (match) payload.company_id = match.id; else payload.company = typed;
+  }
+  if (!payload.first_name || !payload.last_name || !payload.email || !payload.title) {
+    showToast('Fill in first name, last name, email and job title.', 'error'); return;
+  }
+  const btn = document.getElementById(prefix + '-save');
+  if (btn) { btn.disabled = true; btn.textContent = payload.check ? 'Checking…' : 'Adding…'; }
+  const data = await api('/api/contacts', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)});
+  if (btn) { btn.disabled = false; btn.textContent = 'Add contact'; }
+  if (!data || !data.success) { showToast((data && data.message) || 'Couldn\'t add them. Is the dashboard still running?', 'error'); return; }
+  showToast(data.message, data.email_status === 'guess' ? 'info' : 'success');
+  if (prefix === 'cc' && _companyIndex >= 0) showCompanyContacts(_companyIndex);
+  else { toggleContactForm(prefix, false); loadProspects(); }
+}
+
+function emailFormHtml(p) {
+  const id = escHtml(p.id);
+  return '<form class="email-change" onsubmit="submitEmailChange(\'' + id + '\');return false" novalidate>' +
+    '<div class="form-row"><div class="form-group"><label class="form-label" for="ce-email-' + id + '">New email for ' +
+      escHtml([p.first_name, p.last_name].filter(Boolean).join(' ') || 'this person') + '</label>' +
+    '<input class="form-input" type="email" id="ce-email-' + id + '" autocomplete="off" placeholder="' + escHtml(p.email || '') + '"></div></div>' +
+    checkBoxHtml('ce-check-' + id) +
+    '<div class="form-actions"><button type="submit" class="btn btn-primary btn-sm" id="ce-save-' + id + '">Save email</button>' +
+    '<button type="button" class="btn btn-ghost btn-sm" onclick="toggleEmailForm(\'' + id + '\', false)">Cancel</button></div>' +
+    '<p class="form-note">Emails to them that haven\'t gone out yet switch to the new address and wait for your approval again.</p></form>';
+}
+
+function toggleEmailForm(id, show) {
+  const row = document.getElementById('ce-' + id);
+  if (!row) return;
+  row.hidden = show === undefined ? !row.hidden : !show;
+  if (!row.hidden) { const input = document.getElementById('ce-email-' + id); if (input) input.focus(); }
+}
+
+async function submitEmailChange(id) {
+  const email = ((document.getElementById('ce-email-' + id) || {}).value || '').trim();
+  if (!email) { showToast('Type the new email first.', 'error'); return; }
+  const check = !!(document.getElementById('ce-check-' + id) || {}).checked;
+  const btn = document.getElementById('ce-save-' + id);
+  if (btn) { btn.disabled = true; btn.textContent = check ? 'Checking…' : 'Saving…'; }
+  const data = await api('/api/prospects/' + encodeURIComponent(id) + '/email', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({email, check})});
+  if (btn) { btn.disabled = false; btn.textContent = 'Save email'; }
+  if (!data || !data.success) { showToast((data && data.message) || 'Couldn\'t change it. Is the dashboard still running?', 'error'); return; }
+  showToast(data.message, data.email_status === 'guess' ? 'info' : 'success');
+  if (_companyIndex >= 0 && companyDrill) showCompanyContacts(_companyIndex);
 }
 
 async function submitFeedback(entityType, entityId, promptText) {

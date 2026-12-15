@@ -50,6 +50,11 @@ def company_status(company: dict, prospects: list[dict], outbox: list[dict],
     if listed and len(listed) == len([p for p in prospects if p.get("email")]):
         return "Excluded", "Every contact here is on your do-not-contact list"
     prospects = [p for p in prospects if p not in listed]
+    pick = company.get("pick_status") or ""
+    if pick == "skipped":
+        return "Skipped", "You skipped it: Sellbird does nothing more here, and its unsent emails were cancelled"
+    if pick == "waiting":
+        return "Waiting for you", "Found by search. Pick it to have Sellbird read its site, find people and write"
     if any(p.get("status") == "opted_out" for p in prospects):
         return "Opted out", "A contact here asked not to be emailed"
 

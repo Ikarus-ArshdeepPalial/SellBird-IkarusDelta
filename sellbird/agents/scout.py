@@ -106,6 +106,13 @@ MAX_PROSPECTS_PER_CYCLE = 25
 # 15 minutes would spend a free-tier month in a few hours otherwise.
 HUNTER_DOMAINS_PER_CYCLE = 1
 
+# Companies Apollo looks at per heartbeat. Its search is free; enrichment is
+# capped by the user's monthly credits (integrations/apollo.py), so this only
+# paces the work.
+APOLLO_COMPANIES_PER_CYCLE = 5
+# A settings row per company Apollo had nobody for, so it isn't asked again.
+APOLLO_TRIED_PREFIX = "apollo_tried:"
+
 # Rotate a small pool of realistic desktop user-agents. Scrapers that always
 # send one UA are trivially fingerprinted and blocked.
 USER_AGENTS = [
@@ -172,7 +179,11 @@ class Scout:
 
         # Each strategy is isolated so one failing does not abort the cycle.
         strategies = []
-        # Hunter first, if configured: real named people with a real
+        # Apollo first, if configured: named people with a work email, for
+        # companies on file with nobody yet. Credits are capped monthly by
+        # the user (Set up, Sending and keys); it self-skips once spent.
+        strategies.append(("apollo", self._prospect_via_apollo))
+        # Hunter next, if configured: real named people with a real
         # verification verdict beats a scrape guess, but the free tier's
         # monthly budget (HUNTER_MONTHLY_SEARCHES, 25 by default) is small —
         # self-skips once it's spent.
@@ -688,6 +699,141 @@ class Scout:
                     return count
 
         return count
+
+    # ── Strategy -2: Apollo named contacts (credit-capped) ──
+
+    async def _prospect_via_apollo(self) -> int:
+        """Apollo's people at companies on file with nobody yet.
+
+        Search first (no credits) and keep the people whose titles match the
+        ICP, best decision maker first, up to the user's people-per-company
+        setting. Only those are enriched, which is what spends credits. An
+        email Apollo marks verified is taken as verified, as Hunter's "valid"
+        is; any other is checked by Sellbird's own verifiers, so a guess is
+        never sent.
+
+        A company Apollo had nobody for is remembered and left to the other
+        strategies, instead of marked checked: the team-page backfill still
+        gets its turn.
+        """
+        from sellbird.integrations import apollo
+
+        key = (apollo.api_key() or getattr(self.env, "apollo_api_key", "") or "").strip()
+        if not key or apollo.key_rejected(key):
+            return 0
+        if await apollo.credits_remaining(self.state) <= 0:
+            return 0
+        per_company = await apollo.people_per_company(self.state)
+
+        try:
+            pool = await self.state.companies_needing_prospects(limit=APOLLO_COMPANIES_PER_CYCLE * 4)
+        except Exception as e:
+            logger.debug(f"companies_needing_prospects failed: {e}")
+            return 0
+        companies = []
+        for company in pool:
+            if await self.state.get_setting(f"{APOLLO_TRIED_PREFIX}{company['id']}", ""):
+                continue
+            companies.append(company)
+            if len(companies) >= APOLLO_COMPANIES_PER_CYCLE:
+                break
+        if not companies:
+            return 0
+
+        default_industry = self.config.icp.industries[0] if self.config.icp.industries else ""
+        wants_owner = self._icp_wants_owner()
+        count = 0
+        async with httpx.AsyncClient(timeout=apollo.API_TIMEOUT) as client:
+            for company in companies:
+                domain = apollo.clean_domain(company.get("domain") or "")
+                if not domain or await self._skip_listed_company(company, domain):
+                    continue
+                remaining = await apollo.credits_remaining(self.state)
+                if remaining <= 0:
+                    break
+                try:
+                    found = await apollo.search_people(domain, key, client=client)
+                    picked = [p for p in found if p["has_email"] and self._title_matches_icp(p["title"])]
+                    picked.sort(key=lambda p: -people_mod.owner_rank(p["title"], owner=wants_owner))
+                    picked = picked[:min(per_company, remaining, apollo.BULK_MAX)]
+                    enriched = apollo.Enriched()
+                    if picked:
+                        # Counted before the call, so one that dies mid-flight
+                        # still counts; corrected once Apollo says what it spent.
+                        await apollo.record_credits(self.state, len(picked))
+                        try:
+                            enriched = await apollo.enrich_people([p["id"] for p in picked], key, client=client)
+                        except apollo.ApolloKeyRejected:
+                            await apollo.record_credits(self.state, -len(picked))
+                            raise
+                        await apollo.record_credits(
+                            self.state, apollo.spent(enriched, len(picked)) - len(picked))
+                except apollo.ApolloKeyRejected as e:
+                    logger.warning(f"Scout: {e}")
+                    return count
+                except apollo.ApolloUnavailable as e:
+                    logger.info(f"Scout: Apollo unavailable ({e}); trying again next cycle.")
+                    return count
+
+                added = 0
+                for person in enriched.people:
+                    prospect = await self._apollo_prospect(person, company, domain, default_industry)
+                    if prospect is None or await self._is_duplicate_prospect(prospect):
+                        continue
+                    await self.state.add_prospect(prospect)
+                    self._remember_prospect(prospect)
+                    added += 1
+                    logger.info(f"Scout: Added {prospect.full_name()} ({prospect.title}) "
+                                f"at {prospect.company} [apollo]")
+                if added:
+                    try:
+                        await self.state.mark_prospects_checked(company["id"])
+                    except Exception as e:
+                        logger.debug(f"mark_prospects_checked failed for {domain}: {e}")
+                else:
+                    await self.state.set_setting(f"{APOLLO_TRIED_PREFIX}{company['id']}",
+                                                 datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+                count += added
+                if count >= MAX_PROSPECTS_PER_CYCLE:
+                    break
+        return count
+
+    async def _apollo_prospect(self, person: dict, company: dict, domain: str,
+                               default_industry: str) -> Prospect | None:
+        """One enriched Apollo record as a Prospect, or None when it isn't
+        someone Sellbird should keep: no work email, an address at another
+        company, or a title outside the ICP."""
+        email = str(person.get("email") or "").strip().lower()
+        title = str(person.get("title") or "").strip()
+        if not email or "@" not in email or not self._title_matches_icp(title):
+            return None
+        # Only an address at this company's own domain: an Apollo record can
+        # be stale, and a person who moved on has an address somewhere else.
+        email_domain = email.rsplit("@", 1)[1]
+        if not (email_domain == domain or email_domain.endswith("." + domain)):
+            return None
+        if str(person.get("email_status") or "").lower() == "verified":
+            status = "verified"
+        else:
+            status = await verify_published_address(email, env=self.env)
+            if status == "invalid":
+                return None
+        prospect = Prospect(
+            first_name=str(person.get("first_name") or ""),
+            last_name=str(person.get("last_name") or ""),
+            email=email,
+            email_status=status,
+            email_verified=(status == "verified"),
+            linkedin_url=str(person.get("linkedin_url") or ""),
+            company=company.get("name") or self._domain_to_name(domain),
+            company_id=company["id"],
+            title=title,
+            seniority=str(person.get("seniority") or "") or self._infer_seniority(title),
+            industry=company.get("industry") or default_industry,
+            source="apollo",
+            source_url=f"https://{domain}",
+        )
+        return prospect if prospect.is_valid() else None
 
     # ── Strategy 0: Known companies with zero prospects ──
 

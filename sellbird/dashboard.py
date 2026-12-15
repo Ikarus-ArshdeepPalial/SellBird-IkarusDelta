@@ -443,7 +443,8 @@ async def get_setup_status():
         finding = await state.get_setting(FINDING_CHOICE_KEY)
     except Exception:
         finding = ""
-    paid_finding = _has("DATAFORSEO_LOGIN", "DATAFORSEO_PASSWORD") or _has("HUNTER_API_KEY")
+    paid_finding = (_has("DATAFORSEO_LOGIN", "DATAFORSEO_PASSWORD") or _has("HUNTER_API_KEY")
+                    or _has("APOLLO_API_KEY"))
     checks.append({
         "id": "find_sources",
         "label": "Choose how to find businesses and people",
@@ -666,7 +667,7 @@ async def get_settings():
         "SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD",
         "IMAP_HOST", "IMAP_PORT", "IMAP_USERNAME", "IMAP_PASSWORD",
         "M365_CLIENT_ID", "M365_TENANT_ID",
-        "REOON_API_KEY", "ZEROBOUNCE_API_KEY", "HUNTER_API_KEY",
+        "REOON_API_KEY", "ZEROBOUNCE_API_KEY", "HUNTER_API_KEY", "APOLLO_API_KEY",
     ]
     for key in all_keys:
         if key not in env_vars:
@@ -706,7 +707,39 @@ async def get_settings():
         "reoon_api_key_set": is_set("REOON_API_KEY"),
         "zerobounce_api_key_set": is_set("ZEROBOUNCE_API_KEY"),
         "hunter_api_key_set": is_set("HUNTER_API_KEY"),
+        "apollo": await _apollo_view(is_set("APOLLO_API_KEY")),
     }
+
+
+async def _apollo_view(key_set: bool) -> dict:
+    from sellbird.integrations import apollo
+    try:
+        state = _state()
+        await state.init_db()
+        view = await apollo.view(state)
+    except Exception:
+        view = {"monthly_credits": apollo.DEFAULT_MONTHLY_CREDITS,
+                "people_per_company": apollo.DEFAULT_PEOPLE_PER_COMPANY, "credits_used": 0,
+                "key_rejected": False}
+    view["key_set"] = key_set
+    view["max_people"] = apollo.MAX_PEOPLE_PER_COMPANY
+    return view
+
+
+@app.post("/api/apollo/settings")
+async def apollo_settings_route(request: Request):
+    """The Apollo monthly credit cap and how many people per company."""
+    from sellbird.integrations import apollo
+    body = await _json_body(request)
+    try:
+        state = _state()
+        await state.init_db()
+        view = await apollo.save_settings(state, body.get("monthly_credits"), body.get("people_per_company"))
+    except ValueError as e:
+        return JSONResponse({"success": False, "message": f"{e}."}, status_code=400)
+    except Exception as e:
+        return JSONResponse({"success": False, "message": f"Couldn't save: {e}"}, status_code=500)
+    return {"success": True, "apollo": view}
 
 
 @app.post("/api/settings/env")
@@ -726,7 +759,7 @@ async def save_env_settings(request: Request):
                      "SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD",
                      "IMAP_HOST", "IMAP_PORT", "IMAP_USERNAME", "IMAP_PASSWORD",
                      "M365_CLIENT_ID", "M365_TENANT_ID",
-                     "REOON_API_KEY", "ZEROBOUNCE_API_KEY", "HUNTER_API_KEY"]:
+                     "REOON_API_KEY", "ZEROBOUNCE_API_KEY", "HUNTER_API_KEY", "APOLLO_API_KEY"]:
             if key in data and data[key] is not None:
                 value = data[key]
                 if isinstance(value, bool) or not isinstance(value, (str, int, float)):
@@ -750,9 +783,13 @@ async def save_env_settings(request: Request):
                 return {"success": False, "message": "Could not write .env file."}
             # The sign-in clients take effect now, so the Inboxes tab can sign in
             # without a restart (load_dotenv never overwrites a value already set).
-            for key in ("GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET", "M365_CLIENT_ID", "M365_TENANT_ID"):
+            for key in ("GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET", "M365_CLIENT_ID", "M365_TENANT_ID",
+                        "APOLLO_API_KEY"):
                 if key in updates:
                     os.environ[key] = updates[key]
+            if updates.get("APOLLO_API_KEY"):
+                from sellbird.integrations import apollo
+                apollo.forget_rejected(updates["APOLLO_API_KEY"])
     return {"success": True}
 
 
@@ -1198,6 +1235,61 @@ async def get_companies():
         # A config that won't load must not take the Companies tab down with it.
         logger.warning(f"Company fit unavailable: {e}")
     return rows[:COMPANIES_TAB_LIMIT]
+
+
+@app.post("/api/companies/pick")
+async def pick_companies_route(request: Request):
+    """{"ids": [...], "action": "pick" | "skip" | "wait"}. Pick: Sellbird works
+    on them. Skip: nothing more, and every email to people there that hasn't
+    gone out is cancelled. Picking a skipped one brings those back, to wait
+    for approval. Sends nothing."""
+    body = await _json_body(request)
+    ids = body.get("ids")
+    action = str(body.get("action") or "")
+    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+        return JSONResponse({"success": False, "message": "Choose at least one company."}, status_code=400)
+    state = _state()
+    await state.init_db()
+    try:
+        result = await state.set_company_pick(ids, action)
+    except ValueError as e:
+        return JSONResponse({"success": False, "message": f"{e}."}, status_code=400)
+    await state.log_action("companies_" + {"pick": "picked", "skip": "skipped", "wait": "set_waiting"}[action],
+                           _who(request), {"ids": ids[:200], "count": len(ids), **result})
+    n = result["changed"]
+    word = "company" if n == 1 else "companies"
+    if action == "pick":
+        msg = f"Picked {n} {word}. Sellbird reads their sites, finds people and writes on its next cycles."
+    elif action == "skip":
+        msg = f"Skipped {n} {word}."
+    else:
+        msg = f"{n} {word} back to waiting for you."
+    if result["drafts_cancelled"]:
+        k = result["drafts_cancelled"]
+        msg += f" {k} unsent email{'s' if k != 1 else ''} to them cancelled."
+    if result["drafts_back"]:
+        k = result["drafts_back"]
+        msg += f" {k} email{'s' if k != 1 else ''} back in Waiting for you to approve."
+    return {"success": True, "message": msg, **result}
+
+
+@app.get("/api/companies/pick-setting")
+async def get_pick_setting():
+    state = _state()
+    await state.init_db()
+    return {"wait": await state.companies_wait_for_pick(), "waiting": await state.count_companies_waiting()}
+
+
+@app.post("/api/companies/pick-setting")
+async def set_pick_setting(request: Request):
+    """{"wait": true | false}: whether new companies wait for you to pick them."""
+    body = await _json_body(request)
+    if not isinstance(body.get("wait"), bool):
+        return JSONResponse({"success": False, "message": "Say true or false."}, status_code=400)
+    state = _state()
+    await state.init_db()
+    await state.set_companies_wait_for_pick(body["wait"])
+    return {"success": True, "wait": body["wait"]}
 
 
 @app.get("/api/export/companies.csv")
@@ -1891,6 +1983,63 @@ async def add_lead_route(request: Request):
             subject=str(body.get("answer_subject") or ""), by=_who(request))
     _deliver_events_soon(state)
     return result
+
+
+def _contact_env():
+    from sellbird.config import load_env
+    try:
+        return load_env()
+    except Exception:
+        return None
+
+
+def _flag(value, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() not in ("false", "0", "no", "off", "")
+
+
+@app.post("/api/contacts")
+async def add_contact_route(request: Request):
+    """Add a person you found yourself: {"first_name", "last_name", "email",
+    "title", "company_id" or "company", "phone", "linkedin_url", "note",
+    "check"}. "check" (default true) grades the address before Sellbird uses
+    it; false takes it as working. Emails nobody: the sequence it gets waits
+    for approval."""
+    from sellbird import contacts
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    try:
+        result = await contacts.add_contact(
+            state, _contact_env(), _events_config(),
+            company_id=str(body.get("company_id") or ""), company_name=str(body.get("company") or ""),
+            first_name=str(body.get("first_name") or ""), last_name=str(body.get("last_name") or ""),
+            email=str(body.get("email") or ""), title=str(body.get("title") or ""),
+            phone=str(body.get("phone") or ""), linkedin_url=str(body.get("linkedin_url") or ""),
+            note=str(body.get("note") or ""), check=_flag(body.get("check")), by=_who(request))
+    except contacts.ContactError as e:
+        return JSONResponse({"success": False, "message": f"{e}."}, status_code=400)
+    return {"success": True, **result}
+
+
+@app.post("/api/prospects/{prospect_id}/email")
+async def change_contact_email(prospect_id: str, request: Request):
+    """Give someone a new address: {"email", "check"}. Unsent emails move to it
+    and wait for approval again."""
+    from sellbird import contacts
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    try:
+        result = await contacts.change_email(
+            state, _contact_env(), _events_config(), prospect_id=prospect_id,
+            email=str(body.get("email") or ""), check=_flag(body.get("check")), by=_who(request))
+    except contacts.ContactError as e:
+        return JSONResponse({"success": False, "message": f"{e}."}, status_code=400)
+    return {"success": True, **result}
 
 
 @app.post("/api/leads/{lead_id}/answer")
@@ -3996,6 +4145,14 @@ async def get_brief(hours: int = 24):
         lines.append("Waiting for you: " + " and ".join(what) + ".")
     else:
         lines.append("Nothing is waiting for you.")
+    try:
+        to_pick = await state.count_companies_waiting()
+    except Exception:
+        to_pick = 0
+    waiting["companies_to_pick"] = to_pick
+    if to_pick:
+        lines.append(_plural(to_pick, "new company waits", "new companies wait")
+                     + " for you to pick (Companies): Sellbird does nothing with them until then.")
     if jobs["running"] or jobs["stopped"]:
         lines.append(jobs["summary"])
     return {"hours": hours, "done": done, "waiting": waiting,
@@ -5598,6 +5755,18 @@ async def get_today():
                 "detail": ("Signals are confirmed but nothing has been collected. "
                            "Discovery is free to try. No account needed."),
                 "action": "Find businesses", "tab": "discover",
+            })
+
+        waiting_pick = await state.count_companies_waiting()
+        stats["companies_waiting"] = waiting_pick
+        if waiting_pick:
+            items.append({
+                "key": "pick-companies", "tone": "warn",
+                "title": ("1 new company is waiting for you to pick it" if waiting_pick == 1
+                          else f"{waiting_pick} new companies are waiting for you to pick them"),
+                "detail": ("Sellbird reads a company's site, finds people and writes only after you "
+                           "pick it. Skip the ones you don't want."),
+                "action": "Pick companies", "tab": "companies",
             })
 
         unprofiled = unprofiled_count

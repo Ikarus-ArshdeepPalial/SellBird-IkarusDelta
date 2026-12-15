@@ -260,6 +260,11 @@ class Writer:
             p for p in new_prospects
             if p.email and (p.email_status or "guess") in WRITABLE_EMAIL_STATUSES
         ]
+        # Companies waiting for the user to pick them, or skipped: nothing is
+        # written to anyone there.
+        held = await self.state.held_company_ids()
+        if held:
+            prospects_with_email = [p for p in prospects_with_email if p.company_id not in held]
         # Someone at their company already replied: no cold email to write.
         prospects_with_email = [
             p for p in prospects_with_email
