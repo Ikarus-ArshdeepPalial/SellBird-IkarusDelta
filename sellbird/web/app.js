@@ -5943,6 +5943,7 @@ async function loadLimits() {
   if (!d) { el.innerHTML = offlineState(); return; }
   if (d.error) { el.innerHTML = emptyState(icon('alert'), 'Couldn\'t read the limits', escHtml(d.error)); return; }
   // The same grid (and gap) as the cards limitsHtml lays out below.
+  _limits = d;
   el.innerHTML = '<div class="secs one secs-stack">' + chatApprovalHtml(chat) + approverHtml(ap, mine) +
     (so && !so.error ? ordersHtml(so) : '') + '</div>' + limitsHtml(d);
 }
@@ -6109,28 +6110,144 @@ function limitsHtml(d) {
       '<p class="w-f">' + (auto ? 'Turning autopilot off works at once.' : 'Autopilot is turned on under <b>Sending and keys</b>, by typing its name.') +
       ' There is no other rule that sends without you.</p></div></section>' +
     '<section class="sec"><h2>Email limits</h2><div class="w">' +
-      r('Emails a day', 'Across every inbox. <code>channels.email.max_daily_sends</code>', escHtml(String(d.max_daily_sends))) +
-      r('Per inbox, a day', 'A new inbox ramps up to this. <code>channels.email.per_inbox_daily_cap</code>', escHtml(String(d.per_inbox_daily_cap))) +
-      r('Bounce limit', 'Past this share of bounces, all sending pauses by itself. <code>channels.email.max_bounce_rate</code>',
+      le('max_daily_sends', 'Emails a day', 'Across every inbox. <code>channels.email.max_daily_sends</code>', escHtml(String(d.max_daily_sends))) +
+      le('per_inbox_daily_cap', 'Per inbox, a day', 'A new inbox ramps up to this. <code>channels.email.per_inbox_daily_cap</code>', escHtml(String(d.per_inbox_daily_cap))) +
+      le('max_bounce_rate', 'Bounce limit', 'Past this share of bounces, all sending pauses by itself. <code>channels.email.max_bounce_rate</code>',
         escHtml(String(Math.round(d.max_bounce_rate * 1000) / 10)) + '%') +
-      r('Sending hours', w ? 'Their local time' + (w.weekdays_only ? ', weekdays only' : '') + '. <code>channels.email.send_window</code>'
+      le('send_window', 'Sending hours', w ? 'Their local time' + (w.weekdays_only ? ', weekdays only' : '') + '. <code>channels.email.send_window</code>'
                           : 'No window set. <code>channels.email.send_window</code>',
         w ? escHtml(w.start) + ' to ' + escHtml(w.end) : 'Any time') +
-      r('Quiet hours', 'Sellbird does nothing in these hours, ' + escHtml(q.timezone || '') + '. <code>usage.quiet_hours</code>',
+      le('quiet_hours', 'Quiet hours', 'Sellbird does nothing in these hours, ' + escHtml(q.timezone || '') + '. <code>usage.quiet_hours</code>',
         escHtml(q.start || '') + ' to ' + escHtml(q.end || '')) +
-      r('Follow-ups', 'They stop on a reply, a booked meeting or an opt-out. <code>writer.sequence_length</code>',
-        d.follow_ups ? escHtml(String(d.sequence_length)) + ' emails' : 'Off') +
-      r('Catch-all addresses', 'Addresses that cannot be confirmed either way. <code>channels.email.send_to_risky</code>',
+      le('follow_ups', 'Follow-ups', 'They stop on a reply, a booked meeting or an opt-out. ' +
+          (d.follow_ups && d.sequence_length > 1 ? 'Days before each follow-up: ' + escHtml((d.follow_up_days || []).join(', ')) + '. ' : '') +
+          '<code>writer.sequence_length</code> <code>writer.follow_up_days</code>',
+        d.follow_ups && d.sequence_length > 1 ? escHtml(String(d.sequence_length)) + ' emails' : 'Off') +
+      le('send_to_risky', 'Catch-all addresses', 'Addresses that cannot be confirmed either way. <code>channels.email.send_to_risky</code>',
         d.send_to_risky ? 'Sent to' : 'Not sent to') +
-      '<p class="w-f">Change these in ' + file + '. A running Sellbird picks them up on its next cycle.</p></div></section>' +
+      '<p class="w-f">Press <b>Edit</b> to change one. Sellbird saves it to ' + file + ' (keeping a backup) and uses it from its next cycle. ' +
+      'Only you can change these: your agent can\'t.</p></div></section>' +
     (t ? '<section class="sec"><h2>Text limits</h2><div class="w">' +
       r('Texting', t.enabled ? 'Approved texts go out each cycle.' : 'Nothing sends while it is off.', t.enabled ? 'On' : 'Off', t.enabled ? 'good' : '') +
-      r('Quiet hours', 'Their local time when Sellbird knows it, else yours. <code>texting.quiet_hours</code>',
+      le('text_quiet_hours', 'Quiet hours', 'Their local time when Sellbird knows it, else yours. <code>texting.quiet_hours</code>',
         escHtml(t.quiet_start) + ' to ' + escHtml(t.quiet_end)) +
-      r('Replies to people who text you first', 'Their message counts as the record. A reply still waits for you. <code>texting.reply_to_inbound</code>',
+      le('reply_to_inbound', 'Replies to people who text you first', 'Their message counts as the record. A reply still waits for you. <code>texting.reply_to_inbound</code>',
         t.reply_to_inbound ? 'Allowed' : 'Needs a recorded yes') +
-      '<p class="w-f">The consent rules themselves are under <b>Texting and consent</b> and cannot be turned off.</p></div></section>' : '') +
+      '<p class="w-f">Texting itself is turned on under <b>Texting and consent</b>. The consent rules cannot be turned off.</p></div></section>' : '') +
     '</div>';
+}
+
+// ── Changing a limit (sellbird/limits.py) ──
+
+let _limits = null;
+
+function le(key, t, sub, value) {
+  return '<div class="row lim-row" id="lim-' + key + '"><div class="grow"><p class="t">' + t + '</p><p class="s">' + sub + '</p></div>' +
+    '<span class="tag">' + value + '</span>' +
+    '<button type="button" class="btn btn-ghost btn-sm lim-edit-btn" onclick="limitEdit(\'' + key + '\')" aria-label="Edit ' + escHtml(t) + '">Edit</button></div>' +
+    '<div class="lim-edit" id="lim-ed-' + key + '" hidden></div>';
+}
+
+function limField(id, label, type, value, extra) {
+  return '<label class="form-group"><span class="form-label">' + label + '</span><input class="form-input" id="' + id +
+    '" type="' + type + '" value="' + escHtml(value == null ? '' : String(value)) + '" ' + (extra || '') + '></label>';
+}
+
+function limCheck(id, label, on, hint) {
+  return '<label class="check-line"><input type="checkbox" id="' + id + '"' + (on ? ' checked' : '') + '> <span>' + label +
+    (hint ? '<span class="check-hint">' + hint + '</span>' : '') + '</span></label>';
+}
+
+function limGaps(n, days) {
+  let html = '';
+  for (let step = 2; step <= n; step++) {
+    const v = days[step - 2] != null ? days[step - 2] : (days.length ? days[days.length - 1] : (step === 2 ? 3 : 4));
+    html += limField('lim-gap-' + step, 'Days before email ' + step, 'number', v, 'min="1" max="90" step="1" inputmode="numeric"');
+  }
+  return html || '<p class="s">One email and no follow-ups.</p>';
+}
+
+function limitEditor(key) {
+  const d = _limits || {}, q = d.quiet_hours || {}, w = d.send_window, t = d.texting || {};
+  const num = (label, v, min, max, unit) => limField('lim-v', label, 'number', v, 'min="' + min + '" max="' + max + '" step="1" inputmode="numeric"') +
+    (unit ? '<span class="s">' + unit + '</span>' : '');
+  switch (key) {
+    case 'max_daily_sends': return '<div class="lim-grid">' + num('Emails a day, across every inbox', d.max_daily_sends, 1, 2000) + '</div>' +
+      '<p class="s">New inboxes: keep it low (20 to 30 a day) for the first weeks.</p>';
+    case 'per_inbox_daily_cap': return '<div class="lim-grid">' + num('Most one inbox sends a day', d.per_inbox_daily_cap, 1, 500) + '</div>' +
+      '<p class="s">Around 30 to 50 per inbox keeps it out of spam.</p>';
+    case 'max_bounce_rate': return '<div class="lim-grid">' + num('Pause all sending past this many bounces, in %', Math.round(d.max_bounce_rate * 100), 1, 20) + '</div>' +
+      '<p class="s">5% is a safe line. Above 2% means the address checks need attention.</p>';
+    case 'send_window': return limCheck('lim-on', 'Only send cold email in these hours', !!w, 'In each person\'s own time when Sellbird knows it. Replies are never held.') +
+      '<div class="lim-grid">' + limField('lim-start', 'From', 'time', w ? w.start : '08:00') + limField('lim-end', 'To', 'time', w ? w.end : '17:00') + '</div>' +
+      limCheck('lim-weekdays', 'Weekdays only', w ? !!w.weekdays_only : true);
+    case 'quiet_hours': return '<div class="lim-grid">' + limField('lim-start', 'From', 'time', q.start) + limField('lim-end', 'To', 'time', q.end) +
+      limField('lim-tz', 'Time zone', 'text', q.timezone, 'list="lim-tzs" autocomplete="off"') + '</div>' +
+      '<datalist id="lim-tzs">' + (typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone').map(z => '<option value="' + z + '">').join('') : '') + '</datalist>' +
+      '<p class="s">Sellbird does nothing in these hours: no reading sites, writing or sending.</p>';
+    case 'follow_ups': {
+      const n = d.follow_ups ? d.sequence_length : 1;
+      return '<div class="lim-grid">' + limField('lim-len', 'Emails in a sequence (first email included)', 'number', n,
+          'min="1" max="10" step="1" inputmode="numeric" oninput="limGapsRedraw()"') + '</div>' +
+        '<div class="lim-grid" id="lim-gaps">' + limGaps(n, d.follow_up_days || []) + '</div>' +
+        '<p class="s">1 means a first email only. New sequences use these; emails already waiting keep their dates until you use <b>Write all again</b> in Outbound.</p>';
+    }
+    case 'send_to_risky': return limCheck('lim-on', 'Send to catch-all addresses', !!d.send_to_risky,
+      'These companies accept mail to any address, so it can\'t be confirmed. More of them bounce.');
+    case 'text_quiet_hours': return '<div class="lim-grid">' + limField('lim-start', 'From', 'time', t.quiet_start) + limField('lim-end', 'To', 'time', t.quiet_end) + '</div>';
+    case 'reply_to_inbound': return limCheck('lim-on', 'Allow replies to people who text you first', !!t.reply_to_inbound,
+      'Off: a yes has to be recorded by hand before any reply goes out.');
+  }
+  return '';
+}
+
+function limGapsRedraw() {
+  const n = Math.max(1, Math.min(10, parseInt((document.getElementById('lim-len') || {}).value, 10) || 1));
+  const kept = [];
+  for (let step = 2; step <= 10; step++) {
+    const el = document.getElementById('lim-gap-' + step);
+    if (el) kept.push(parseInt(el.value, 10) || 3);
+  }
+  const box = document.getElementById('lim-gaps');
+  if (box) box.innerHTML = limGaps(n, kept.length ? kept : (_limits.follow_up_days || []));
+}
+
+function limitEdit(key) {
+  document.querySelectorAll('.lim-edit').forEach(el => { if (el.id !== 'lim-ed-' + key) { el.hidden = true; el.innerHTML = ''; } });
+  const box = document.getElementById('lim-ed-' + key);
+  if (!box) return;
+  if (!box.hidden) { box.hidden = true; box.innerHTML = ''; return; }
+  box.innerHTML = '<form onsubmit="limitSave(\'' + key + '\');return false" novalidate>' + limitEditor(key) +
+    '<div class="form-actions"><button type="submit" class="btn btn-primary btn-sm" id="lim-save">Save</button>' +
+    '<button type="button" class="btn btn-ghost btn-sm" onclick="limitEdit(\'' + key + '\')">Cancel</button></div></form>';
+  box.hidden = false;
+  const first = box.querySelector('input');
+  if (first) first.focus();
+}
+
+async function limitSave(key) {
+  const v = id => ((document.getElementById(id) || {}).value || '').trim();
+  const on = id => !!(document.getElementById(id) || {}).checked;
+  let value;
+  if (['max_daily_sends', 'per_inbox_daily_cap', 'max_bounce_rate'].includes(key)) value = v('lim-v');
+  else if (key === 'send_window') value = {on: on('lim-on'), start: v('lim-start'), end: v('lim-end'), weekdays_only: on('lim-weekdays')};
+  else if (key === 'quiet_hours') value = {start: v('lim-start'), end: v('lim-end'), timezone: v('lim-tz')};
+  else if (key === 'text_quiet_hours') value = {start: v('lim-start'), end: v('lim-end')};
+  else if (key === 'send_to_risky' || key === 'reply_to_inbound') value = on('lim-on');
+  else if (key === 'follow_ups') {
+    const n = parseInt(v('lim-len'), 10) || 1;
+    const days = [];
+    for (let step = 2; step <= n; step++) days.push(v('lim-gap-' + step));
+    value = {sequence_length: String(n), follow_up_days: days};
+  }
+  const btn = document.getElementById('lim-save');
+  if (btn) btn.disabled = true;
+  const res = await api('/api/limits', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({key, value})});
+  if (btn) btn.disabled = false;
+  if (!res || !res.success) { showToast(failMsg(res, 'Couldn\'t save that.'), 'error'); return; }
+  showToast(res.message, 'success');
+  loadLimits();
 }
 
 async function limitsToggle(action) {

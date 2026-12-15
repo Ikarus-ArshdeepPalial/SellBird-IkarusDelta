@@ -2990,6 +2990,8 @@ async def get_limits():
         "send_to_risky": bool(email.send_to_risky),
         "follow_ups": bool(email.follow_ups),
         "sequence_length": config.writer.sequence_length,
+        "follow_up_days": [_fud(config.writer.follow_up_days, n) for n in range(2, config.writer.sequence_length + 1)],
+        "follow_up_days_set": bool(config.writer.follow_up_days),
         "quiet_hours": {"start": usage.quiet_hours.start, "end": usage.quiet_hours.end,
                         "timezone": usage.quiet_hours.timezone},
         "send_window": ({"start": window.start, "end": window.end,
@@ -2998,6 +3000,32 @@ async def get_limits():
                      "quiet_end": texting.quiet_hours.end,
                      "reply_to_inbound": bool(texting.reply_to_inbound)} if texting else None),
     }
+
+
+def _fud(days, step: int) -> int:
+    from sellbird.agents.writer import follow_up_delay
+    return follow_up_delay(step, days)
+
+
+@app.post("/api/limits")
+async def save_limit_route(request: Request):
+    """Change one limit: {"key": ..., "value": ...}. Written to the config
+    file Sellbird reads, with a .bak first; a running Sellbird picks it up on
+    its next cycle. Yours only: the agent can't."""
+    from sellbird import limits
+    body = await _json_body(request)
+    key = str(body.get("key") or "")
+    path = _resolve_config_file()
+    try:
+        limits.save_limit(path, key, body.get("value"))
+    except limits.LimitError as e:
+        return JSONResponse({"success": False, "message": f"Not saved: {e}."}, status_code=400)
+    except Exception as e:
+        return JSONResponse({"success": False, "message": f"Couldn't save: {e}"}, status_code=500)
+    state = _state()
+    await state.init_db()
+    await state.log_action("limit_changed", _who(request), {"key": key})
+    return {"success": True, "message": "Saved. Sellbird uses it from its next cycle.", "limits": await get_limits()}
 
 
 @app.get("/api/prospects/{prospect_id}")

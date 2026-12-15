@@ -828,6 +828,28 @@ class WriterConfig(BaseModel):
     # the length, follow-ups to someone stop the moment they reply, book a
     # meeting or opt out. 1 means a first email and no follow-ups.
     sequence_length: int = Field(default=3, ge=1)
+    # Days to wait before each follow-up: [before email 2, before email 3, ...].
+    # The last number repeats for any later email. Empty = Sellbird's own
+    # 3 days, then 4.
+    follow_up_days: list[int] = []
+
+    @field_validator("follow_up_days", mode="before")
+    @classmethod
+    def _valid_follow_up_days(cls, v):
+        if v in (None, ""):
+            return []
+        if isinstance(v, (int, str)) and not isinstance(v, bool):
+            v = [x for x in str(v).replace(",", " ").split()]
+        out = []
+        for x in v:
+            try:
+                n = int(x)
+            except (TypeError, ValueError):
+                raise ValueError(f"follow_up_days: '{x}' isn't a whole number of days")
+            if not 1 <= n <= 90:
+                raise ValueError("follow_up_days: each gap must be 1 to 90 days")
+            out.append(n)
+        return out[:20]
 
     @field_validator("email_rules", mode="before")
     @classmethod
