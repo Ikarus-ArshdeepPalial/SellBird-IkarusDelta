@@ -431,3 +431,32 @@ Outbound, Approvals and the approval link show, under each email, what Sellbird 
 ## Fixed: reconnecting Codex failed with "The change didn't check out"
 
 When Codex already had a Sellbird entry with per-tool "always allow" choices (`[mcp_servers.sellbird.tools.*]`), `sellbird connect` refused and restored the file. Reconnecting now keeps those choices, uninstalling removes them with the entry, and an entry with them counts as connected.
+
+## Built: Apollo connector
+
+Finds the decision makers at companies Sellbird already has, with their work email.
+
+- Add a master API key under Set up → Sending and keys → **Finding people** (or `APOLLO_API_KEY` in `.env`). There, too: **Credits a month, at most** (default 100) and **People per company** (default 3, up to 10). This month's use shows beside them.
+- How it works (`integrations/apollo.py`, Scout's first strategy): for each company with nobody named yet, a free Apollo search by its domain; the people whose titles match your ICP are ranked owner first and only the top ones are looked up (about one credit each). Phones and personal emails are never asked for.
+- An email Apollo marks verified is kept as verified; any other is checked by your Reoon / ZeroBounce / Hunter key, so a guess is never sent. Only addresses at the company's own domain are kept (an old record can point to a past job).
+- Credits are counted before each lookup and corrected to what Apollo says it spent; at the cap, Apollo stops until next month. A company Apollo has nobody for is left to the team-page search. A rejected key isn't sent again until you save a new one. People found show the source "Apollo".
+- The agent can't change the key or the cap. Tests: `tests/test_apollo.py`.
+
+## Built: add your own contacts, and change an email
+
+For an address Sellbird didn't find: from a friend, another tool, an event.
+
+- **Add contact** on a company's Contacts card (the company is filled in; the card now shows even when nobody was found yet), and at the top of People (pick a company, or type a new name; with no match Sellbird adds the company from the email's domain, and a personal address like gmail needs the name). Name, email and job title are needed; phone, LinkedIn and "How you got it" (kept as a private note on the person) are optional.
+- **Check this email before sending**, ticked by default. Ticked: graded like a found address; one that doesn't exist is refused, and one the check can't confirm is kept but never sent. Unticked: taken as working, and the source reads "Added by you, not checked".
+- **Change email** under each address on the Contacts card, with the same box. Emails to them that haven't gone out move to the new address and wait for approval again (an approved one too). Refused for someone who opted out.
+- Either way the never-email list and do-not-contact list win, a duplicate address is refused, and the person gets the normal sequence, which waits for approval.
+- Your agent: `prospect_add` (`POST /api/contacts`), checking unless the user said not to. Changing an email is the user's only. A prompt for it is on the "What to say to your agent" page. Code: `sellbird/contacts.py`; tests: `tests/test_contacts_added.py`.
+
+## Built: you pick which companies Sellbird works on
+
+- New companies from a search now **wait for you** (status "Waiting for you"). Until you pick one, Sellbird doesn't read its site, look for people (Apollo included) or write to anyone there. The **New companies wait for me** switch on Companies turns this off (then every new company is worked on at once, as before). Companies found before this keep working as they were.
+- Companies page: a filter bar (search, status, fit from-to, industry, has people or not), a checkbox column with **select all** in its header (this page; then "Select all N that match"; shift-click for a range), and an action bar once something is selected: **Work on these**, **Skip** (asks first), **Back to waiting**, **Clear selection**. The selection survives paging and the 15-second refresh.
+- **Skip** cancels every email to people at that company that hasn't gone out, approved ones too, and Sellbird does nothing more there; a search finding it again doesn't bring it back. Picking it again puts those emails back in Waiting for you, to approve again.
+- Adding a contact yourself to a waiting company picks it; adding one to a skipped company asks you to pick it first.
+- Today says how many companies wait for you, and so does the agent's daily brief. Your agent: `companies_pick` (`POST /api/companies/pick`), when you tell it which to work on or skip; it can't change the switch. Migration v25 (`companies.pick_status`). Tests: `tests/test_pick_companies.py`.
+

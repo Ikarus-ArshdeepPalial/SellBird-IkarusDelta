@@ -180,8 +180,8 @@ def test_the_live_panel_shows_the_stopped_run_with_resume(client):  # noqa: F811
 def test_progress_lives_in_its_own_table(tmp_path):
     """Safe to run twice, unlike an ALTER that half-applied."""
     from sellbird.state import MIGRATIONS
-    script = MIGRATIONS[-1]
-    assert "CREATE TABLE IF NOT EXISTS run_progress" in script and "ALTER" not in script
+    script = next(m for m in MIGRATIONS if "CREATE TABLE IF NOT EXISTS run_progress" in m)
+    assert "ALTER" not in script
     db = sqlite3.connect(tmp_path / "x.db")
     try:
         db.executescript(script)

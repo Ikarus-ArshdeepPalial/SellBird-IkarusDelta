@@ -981,6 +981,7 @@ class EnvConfig(BaseModel):
     linkedin_email: str = ""
     linkedin_password: str = ""
     hunter_api_key: str = ""
+    apollo_api_key: str = ""
     serper_api_key: str = ""
     scavio_api_key: str = ""
     tinyfish_api_key: str = ""
@@ -1127,6 +1128,7 @@ def load_env() -> EnvConfig:
         linkedin_email=os.getenv("LINKEDIN_EMAIL", "").strip(),
         linkedin_password=os.getenv("LINKEDIN_PASSWORD", "").strip(),
         hunter_api_key=os.getenv("HUNTER_API_KEY", "").strip(),
+        apollo_api_key=os.getenv("APOLLO_API_KEY", "").strip(),
         serper_api_key=os.getenv("SERPER_API_KEY", "").strip(),
         scavio_api_key=os.getenv("SCAVIO_API_KEY", "").strip(),
         tinyfish_api_key=os.getenv("TINYFISH_API_KEY", "").strip(),

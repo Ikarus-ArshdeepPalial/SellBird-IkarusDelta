@@ -2421,3 +2421,46 @@ th.num .sortbtn { flex-direction: row-reverse; }
 .ed-sign-lines { margin: 0; white-space: normal; }
 .ed-sign-logo { display: block; height: auto; max-width: 100%; margin-top: 10px; }
 .ed-sign-foot { margin: 10px 0 0; font-size: 12px; color: var(--fg3); }
+
+/* Adding a contact yourself, and changing someone's email. */
+.contact-form { padding: var(--sp-4) var(--sp-5); border-bottom: 1px solid var(--line); background: var(--surface-2); }
+.contact-form form, .email-change { max-width: 760px; }
+.contact-form .form-group, .email-change .form-group { margin-bottom: var(--sp-3); }
+.contact-form .check-line, .email-change .check-line { align-items: flex-start; margin: var(--sp-1) 0 var(--sp-3); }
+.check-line input { margin-top: 3px; }
+.check-hint { display: block; font-size: var(--fs-caption); color: var(--text-3); margin-top: 2px; }
+.form-actions { display: flex; gap: var(--sp-2); align-items: center; }
+.form-note { margin: var(--sp-3) 0 0; font-size: var(--fs-caption); color: var(--text-3); }
+.link-btn { background: none; border: 0; padding: 0; margin-top: 4px; font: inherit; font-size: var(--fs-caption); color: var(--text-3); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.link-btn:hover, .link-btn:focus-visible { color: var(--text); }
+.email-change-row > td { white-space: normal; background: var(--surface-2); padding: var(--sp-4) var(--sp-5); }
+#people-form { margin-bottom: var(--sp-4); border: 1px solid var(--line); border-radius: var(--r-md); }
+
+/* Companies: filters, a checkbox per row, and what to do with the selected. */
+.co-bar { flex-wrap: nowrap; }
+.co-bar .co-search { max-width: 560px; }
+.co-filter-btn { position: relative; height: 38px; width: 38px; padding: 0; justify-content: center; flex: none; }
+.co-filter-btn .icon { width: 18px; height: 18px; }
+.co-filter-btn.on { color: var(--text); background: var(--surface-2); }
+.co-filter-n { position: absolute; top: -5px; right: -5px; min-width: 17px; height: 17px; padding: 0 4px; border-radius: 9px;
+  background: var(--accent); color: var(--bg); font: 600 11px/17px var(--sans); text-align: center; }
+.co-filters { max-width: 1000px; padding: var(--sp-4); margin-bottom: var(--sp-3); border: 1px solid var(--line);
+  border-radius: var(--r-md); background: var(--surface-2); }
+.co-filter-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: var(--sp-3); }
+.co-filter-grid .form-group { margin: 0; display: flex; flex-direction: column; gap: 6px; }
+.co-fit { display: flex; align-items: center; gap: 6px; font-size: var(--fs-ui); }
+.co-fit input { width: 100%; min-width: 0; }
+.co-filter-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3);
+  margin-top: var(--sp-3); padding-top: var(--sp-3); border-top: 1px solid var(--line); flex-wrap: wrap; }
+.co-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3);
+  margin-bottom: var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-2); font-size: var(--fs-ui); }
+.co-actions b { margin-right: var(--sp-2); }
+.co-warn { color: var(--text-2); flex: 1 1 320px; }
+.co-banner { font-size: var(--fs-ui); color: var(--text-2); margin-bottom: var(--sp-2); }
+.co-banner .link-btn { font-size: var(--fs-ui); margin-top: 0; }
+th.co-check, td.co-check { width: 36px; padding-right: 0; }
+.co-check input { width: 16px; height: 16px; cursor: pointer; vertical-align: middle; }
+.co-table tr.selected > td { background: var(--surface-2); }
+.co-table tr.co-skipped .cell-main, .co-table tr.co-skipped .cell-sub { opacity: .6; }
+td.co-st-wait { color: var(--wait); font-weight: 600; }
+td.co-st-skip { color: var(--text-3); }

@@ -40,6 +40,7 @@
     <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 2.4 17.5A2 2 0 0 0 4.1 20.5h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></symbol>
     <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
     <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H11v16H5.5A1.5 1.5 0 0 1 4 18.5z"/><path d="M20 5.5A1.5 1.5 0 0 0 18.5 4H13v16h5.5a1.5 1.5 0 0 0 1.5-1.5z"/></symbol>
+    <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4 6h16M7 11h11M10 16h7M12 21h4"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.6 4.5L20 16M20 20v-4h-4"/></symbol>
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></symbol>
     <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
@@ -429,6 +430,7 @@
 <div id="companies" class="section">
   <div class="section-head"><div><h1 tabindex="-1">Companies</h1><p>Organizations Sellbird has researched, best fit first. Open one to see its people.</p></div>
     <div><button class="btn btn-secondary btn-sm" onclick="downloadCsv('/api/export/companies.csv', 'company-register.csv', this)"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Export register</button></div></div>
+  <div id="companies-tools" hidden></div>
   <div id="companies-list"></div>
 </div>
 
@@ -438,10 +440,12 @@
     <div><h1 tabindex="-1">People</h1><p>Everyone Sellbird has found, how sure it is of their address, and where each one stands.</p></div>
     <div class="page-actions">
       <a class="lookfor" id="people-signals" href="#signals" onclick="goTab('signals');return false"><span>Looking for</span><svg class="icon chev" aria-hidden="true"><use href="#i-chevron"/></svg></a>
+      <button class="btn btn-primary btn-sm" onclick="toggleContactForm('people')"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Add contact</button>
       <button class="btn btn-secondary btn-sm" onclick="downloadCsv('/api/export/prospects.csv', 'prospects.csv', this)"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Export deliverable</button>
       <button class="btn btn-ghost btn-sm" onclick="downloadCsv('/api/export/prospects.csv?all=true', 'prospects-all.csv', this)">Export all</button>
     </div>
   </div>
+  <div id="people-form" class="contact-form" hidden></div>
   <div id="prospects-table"></div>
 </div>
 
@@ -609,6 +613,26 @@
         <div class="form-group"><label class="form-label" for="hunter-key">Hunter API key <span id="hunter-status" class="email-tag"></span></label>
           <input type="password" class="form-input" id="hunter-key" placeholder="50 free/mo + email-pattern lookup" autocomplete="off"></div>
         <button class="btn btn-primary btn-sm" onclick="saveVerifiers()">Save verification keys</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="subhead">Finding people <span class="hint">Optional, paid</span></div>
+  <div class="card">
+    <div class="settings-row">
+      <div>
+        <h3>Apollo</h3>
+        <p class="desc">Finds the decision makers at companies Sellbird already has, with their work email. Searching is free; each person Sellbird looks up costs about one Apollo credit. Needs a master API key (Apollo, Settings, Integrations, API) on a plan with API access.</p>
+        <p class="desc" id="apollo-usage"></p>
+      </div>
+      <div class="fields">
+        <div class="form-group"><label class="form-label" for="apollo-key">Apollo API key <span id="apollo-status" class="email-tag"></span></label>
+          <input type="password" class="form-input" id="apollo-key" placeholder="Master API key" autocomplete="off"></div>
+        <div class="form-group"><label class="form-label" for="apollo-credits">Credits a month, at most</label>
+          <input type="number" class="form-input" id="apollo-credits" min="0" step="1" inputmode="numeric"></div>
+        <div class="form-group"><label class="form-label" for="apollo-people">People per company</label>
+          <input type="number" class="form-input" id="apollo-people" min="1" max="10" step="1" inputmode="numeric"></div>
+        <button class="btn btn-primary btn-sm" onclick="saveApollo()">Save Apollo</button>
       </div>
     </div>
   </div>

@@ -152,6 +152,12 @@ def test_the_allowlist_is_reads_estimates_pause_and_offer_proposals_only():
                      "/api/prospects/[^/]+/deal",
                      # A lead is a person and a record; its answer is a draft the user approves.
                      "/api/leads", "/api/leads/[^/]+/answer",
+                     # A person the user named; their emails wait for approval
+                     # (tests/test_contacts_added.py). Changing an email stays the user's.
+                     "/api/contacts",
+                     # Picking or skipping companies, when the user says which; every
+                     # email still waits for approval (tests/test_pick_companies.py).
+                     "/api/companies/pick",
                      # Mentions: a proposed term stays off, a check only searches free
                      # sources, a reply is a draft to copy. Nothing is posted or sent.
                      "/api/mentions/watches", "/api/mentions/check",

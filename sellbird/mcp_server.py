@@ -52,7 +52,10 @@ offer_set once the user agrees; rewrite an email that hasn't gone out with draft
 (read it with outbox_list first; end it with the user's first name, never a signature:
 Sellbird adds that when it sends); after the offer, rules or signature change, have the
 waiting ones written again with drafts_write_again. A rewritten or rewritten-again email
-always waits for the user's approval: sending and approving stay theirs. You can find more businesses with discover_run, inside the
+always waits for the user's approval: sending and approving stay theirs. A person the user
+found themselves (from a friend, another tool) goes in with prospect_add; keep check true
+unless they said not to check the address. New companies wait for the user to pick them;
+when they say which to work on or skip, use companies_pick. You can find more businesses with discover_run, inside the
 auto-search limits the user set (auto_search shows them): a search outside them waits for
 the user. Asked "anything for me?" or what happened today, call daily_brief and answer with
 its summary. When a search or emails wait, don't ask "should I?" yourself: call
@@ -645,8 +648,22 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
 
     @server.tool()
     async def companies_list() -> dict:
-        """The companies Sellbird has found, with their fit."""
+        """The companies Sellbird has found, with their fit, status (register_status) and
+        pick_status: "waiting" (found, nothing done until the user picks it), "picked",
+        "skipped", or "" (worked on as always)."""
         return await read("/api/companies")
+
+    @server.tool()
+    async def companies_pick(company_ids: list[str], action: str = "pick") -> dict:
+        """Pick or skip companies, when the user tells you which ("only the furniture
+        makers above 70", "skip the ones in Texas"): read companies_list, choose the ids
+        that match what they said, and confirm the list with them if it's ambiguous.
+        action "pick": Sellbird reads their sites, finds people and writes; every email
+        still waits for the user's approval. "skip": nothing more there, and every email
+        to people there that hasn't gone out is cancelled (picking it again brings them
+        back for approval). "wait": back to waiting for the user."""
+        return await guarded(lambda c: c.post("/api/companies/pick",
+                                              {"ids": list(company_ids), "action": action}))
 
     @server.tool()
     async def company_contacts(company_id: str) -> dict:
@@ -911,6 +928,23 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
             "email": email, "phone": phone, "name": name, "company": company, "title": title,
             "message": message, "form_name": form_name, "source": source,
             "answer": answer, "answer_subject": answer_subject}))
+
+    @server.tool()
+    async def prospect_add(first_name: str, last_name: str, email: str, title: str,
+                           company: str = "", company_id: str = "", phone: str = "",
+                           linkedin_url: str = "", note: str = "", check: bool = True) -> dict:
+        """Add a person the user found themselves (from a friend, another tool, a card) as a
+        cold-outreach contact. Not for someone who contacted the user: that's lead_add.
+        Give `company_id` from companies_list, or `company` (Sellbird matches the email's
+        domain, or adds the company). `note` is how the user got it, kept private.
+        `check` must stay true unless the user said in so many words not to check this
+        address: true grades it first (one that doesn't exist is refused), false takes it
+        as working. The never-email list always wins. Emails nobody: the sequence
+        Sellbird writes for them waits for the user's approval."""
+        return await guarded(lambda c: c.post("/api/contacts", {
+            "first_name": first_name, "last_name": last_name, "email": email, "title": title,
+            "company": company, "company_id": company_id, "phone": phone,
+            "linkedin_url": linkedin_url, "note": note, "check": check}))
 
     @server.tool()
     async def lead_answer_draft(lead_id: str, body: str, subject: str = "") -> dict:

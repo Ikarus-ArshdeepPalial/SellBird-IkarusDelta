@@ -78,6 +78,9 @@ AGENT_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", r"/api/offer"),                         # set the offer every new first email ends with
     ("POST", r"/api/outbox/[^/]+/rewrite"),          # rewrite one unsent email
     ("POST", r"/api/outbox/redraft"),                # write drafts again with current settings
+    ("POST", r"/api/contacts"),                      # add a person the user names; emails nobody
+    ("POST", r"/api/companies/pick"),                # pick or skip companies; emails still wait for you
+    ("GET", r"/api/companies/pick-setting"),
     ("POST", r"/api/inboxes/[^/]+/pause"), # one inbox; resuming is yours too
     ("GET", r"/api/calendar"),
     ("GET", r"/api/numbers"),
@@ -161,6 +164,9 @@ ROUTE_WORDS: tuple[tuple[str, str], ...] = (
     (r"/api/offer", "Set the offer every new first email ends with"),
     (r"/api/outbox/[^/]+/rewrite", "Rewrite an email waiting to go out (it waits for you again)"),
     (r"/api/outbox/redraft", "Write waiting emails again with your current settings"),
+    (r"/api/contacts", "Add a person you named (their emails wait for your approval)"),
+    (r"/api/companies/pick", "Pick or skip companies (skipping cancels their unsent emails)"),
+    (r"/api/companies/pick-setting", "Read whether new companies wait for you"),
     (r"/api/inboxes/[^/]+/pause", "Pause one inbox"),
     (r"/api/calendar", "Read the calendar"),
     (r"/api/numbers", "Read the numbers"),

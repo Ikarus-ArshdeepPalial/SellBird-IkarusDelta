@@ -27,6 +27,8 @@ class Company(BaseModel):
     # best prospects for anyone selling one.
     external_id: str = ""
     notes: str = ""
+    # '' / waiting / picked / skipped: whether the user picked it to work on.
+    pick_status: str = ""
     # Buying signals: detected tools on their site, and timely triggers
     # (hiring, funding, ...) as [{"type": ..., "detail": ..., "found_at": ...}]
     tech_stack: list[str] = Field(default_factory=list)
