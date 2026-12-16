@@ -1815,7 +1815,11 @@ async def get_usage():
 
 @app.get("/api/prospects")
 async def get_prospects():
-    rows = await query_db("SELECT * FROM prospects ORDER BY created_at DESC LIMIT 200")
+    # People at a company you skipped come last (the list shows them under "Skipped").
+    rows = await query_db(
+        "SELECT p.*, CASE WHEN COALESCE(c.pick_status, '') = 'skipped' THEN 1 ELSE 0 END AS company_skipped "
+        "FROM prospects p LEFT JOIN companies c ON c.id = p.company_id "
+        "ORDER BY company_skipped, p.created_at DESC LIMIT 200")
     # Someone whose opt-out was undone keeps a way to see what happened.
     undone = {r["pid"] for r in await query_db(
         "SELECT DISTINCT json_extract(details_json, '$.prospect_id') AS pid FROM actions "

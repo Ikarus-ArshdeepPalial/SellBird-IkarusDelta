@@ -469,3 +469,12 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
   saves only if the whole file still loads (`sellbird/limits.py`). The agent can't call it.
 - New `writer.follow_up_days` (days before email 2, 3, ...; the last repeats). Empty keeps 3 then 4 days. The
   Writer uses the user's gaps whatever the model returns. Emails already waiting keep their dates.
+
+## Built: skipped at the bottom, and each company's LinkedIn
+
+- Companies and People: skipped companies (and the people there) sit below a "Skipped" divider, greyed.
+  `/api/prospects` returns `company_skipped` and lists them last.
+- Companies show "LinkedIn: ..." under the domain: the page the company's own homepage links (footer or
+  schema.org sameAs; never a person's profile or share button), "Doesn't exist" once the homepage was read and
+  links none, "Not found yet" before that. Migration v26 (`linkedin_url`, `linkedin_checked_at`);
+  `collectors/profile.company_linkedin`. Sellbird never opens LinkedIn itself.

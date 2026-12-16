@@ -2461,7 +2461,7 @@ th.num .sortbtn { flex-direction: row-reverse; }
 th.co-check, td.co-check { width: 36px; padding-right: 0; }
 .co-check input { width: 16px; height: 16px; cursor: pointer; vertical-align: middle; }
 .co-table tr.selected > td { background: var(--surface-2); }
-.co-table tr.co-skipped .cell-main, .co-table tr.co-skipped .cell-sub { opacity: .6; }
+
 td.co-st-wait { color: var(--wait); font-weight: 600; }
 td.co-st-skip { color: var(--text-3); }
 
@@ -2472,3 +2472,15 @@ td.co-st-skip { color: var(--text-3); }
 .lim-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: var(--sp-3); }
 .lim-grid .form-group { margin: 0; display: flex; flex-direction: column; gap: 6px; }
 .lim-edit .form-actions { display: flex; gap: var(--sp-2); }
+
+/* "Skipped" divider: skipped companies and their people sit below it, greyed */
+.skip-div { display: flex; align-items: center; gap: var(--sp-2); font: 600 var(--fs-caption)/1 var(--sans);
+  color: var(--text-3); text-transform: uppercase; letter-spacing: .06em; }
+.skip-div::before, .skip-div::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.skip-div b { font-weight: 600; padding: 2px 7px; border-radius: 9px; background: var(--surface-2); }
+.skip-div-wrap { margin: var(--sp-5) 0 var(--sp-3); }
+.co-table tr.skip-div-row td { padding: var(--sp-4) var(--sp-3) var(--sp-2); background: transparent; border-bottom: none; }
+.co-table tr.skip-div-row:hover td { background: transparent; }
+.co-table tr.co-skipped td:not(.co-check) { opacity: .55; }
+.skipped-list > .row { opacity: .55; }
+.skipped-list > .row:hover, .skipped-list > .row:focus-within { opacity: .85; }

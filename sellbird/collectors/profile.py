@@ -857,6 +857,8 @@ class ProfileCollector:
         self.stopped = False     # set by run() when the person stops it
         self._client: httpx.AsyncClient | None = None
         self.site_names: dict[str, str] = {}
+        # company id -> its LinkedIn page ("" = the homepage links none)
+        self.linkedin: dict[str, str] = {}
         # Hosts that answered with a bot challenge (SiteGround's 202,
         # Cloudflare's "Just a moment...") rather than a page.
         self.challenged: set[str] = set()
@@ -1158,6 +1160,7 @@ class ProfileCollector:
                 logger.info(f"profile: {domain} unreachable")
             return obs
         self.site_names[company_id] = site_name_from_html(home, domain)
+        self.__dict__.setdefault("linkedin", {})[company_id] = company_linkedin(home)
 
         # Ads (they are spending TODAY — the strongest budget signal here)
         add("RUNNING_GOOGLE_ADS", num=1 if self._any(home, GOOGLE_ADS) else 0)
@@ -1365,6 +1368,12 @@ class ProfileCollector:
             # forever instead of rotating through the rest of the backlog.
             await self._mark_checked(company["id"])
             await self._improve_name(company, domain)
+            found = self.__dict__.get("linkedin", {})
+            if company["id"] in found:
+                try:
+                    await self.state.set_company_linkedin(company["id"], found.pop(company["id"]))
+                except Exception as e:
+                    logger.debug(f"set_company_linkedin failed for {domain}: {e}")
             if obs:
                 total += await self.state.add_observations(obs, run_id=run_id)
                 logger.info(f"profile: {domain} → {len(obs)} observation(s)")
@@ -1372,6 +1381,24 @@ class ProfileCollector:
         if run_id and not self.stopped:
             await self.state.set_run_progress(run_id, len(companies), len(companies), "")
         return total
+
+
+_LINKEDIN_PAGE = re.compile(
+    r'linkedin\.com/(company|school|showcase)/([A-Za-z0-9%_.\-]{2,100})', re.I)
+
+
+def company_linkedin(html: str) -> str:
+    """The company's own LinkedIn page, as its homepage links it (a footer
+    icon, or schema.org sameAs), or "" when it links none. Never a person's
+    profile or a share button. The one linked most often wins."""
+    counts: dict[str, int] = {}
+    for kind, slug in _LINKEDIN_PAGE.findall(html or ""):
+        slug = slug.rstrip(".-")
+        if not slug or slug.lower() in {"linkedin", "share", "sharearticle"}:
+            continue
+        url = f"https://www.linkedin.com/{kind.lower()}/{slug}"
+        counts[url] = counts.get(url, 0) + 1
+    return max(counts, key=lambda u: counts[u]) if counts else ""
 
 
 async def profile_companies(state, companies: list[dict], config=None) -> tuple[int, str]:
