@@ -3313,10 +3313,13 @@ function renderCoActions() {
   const el = document.getElementById('co-actions');
   if (!el) return;
   const n = _coSel.size;
-  if (!n) { el.innerHTML = ''; _coSkipArmed = false; return; }
+  // Opens and closes by sliding (see #co-actions in app.css); the old bar
+  // stays inside while it closes, so it doesn't vanish mid-slide.
+  if (!n) { el.classList.remove('open'); _coSkipArmed = false; return; }
   const chosen = _companies.filter(c => _coSel.has(c.id));
   const drafts = chosen.filter(c => /^(Draft waiting|Approved)$/.test(c.register_status || '')).length;
-  el.innerHTML = '<div class="co-actions" role="region" aria-label="Selected companies">' +
+  const wasOpen = el.classList.contains('open');
+  el.innerHTML = '<div class="co-actions-clip"><div class="co-actions" role="region" aria-label="Selected companies">' +
     '<b>' + plural(n, 'company', 'companies') + ' selected</b>' +
     (_coSkipArmed
       ? '<span class="co-warn">Skip ' + plural(n, 'company', 'companies') + '? Sellbird does nothing more there' +
@@ -3328,7 +3331,8 @@ function renderCoActions() {
         '<button type="button" class="btn btn-secondary btn-sm" onclick="_coSkipArmed=true;renderCoActions()">Skip</button>' +
         '<button type="button" class="btn btn-ghost btn-sm" onclick="coAct(\'wait\')" title="Back to waiting for you">Back to waiting</button>' +
         '<button type="button" class="btn btn-ghost btn-sm" onclick="coSelectNone()">Clear selection</button>') +
-    '</div>';
+    '</div></div>';
+  if (!wasOpen) { void el.offsetHeight; el.classList.add('open'); }   // start closed, then slide open
 }
 
 async function coAct(action) {
@@ -3402,7 +3406,8 @@ function renderCompaniesPage(page) {
     return;
   }
   let html = banner + '<div class="table-card"><table class="nowrap co-table"><thead><tr>' +
-    '<th class="co-check"><input type="checkbox" id="co-all" aria-label="Select all on this page"' + (allPage ? ' checked' : '') +
+    '<th class="co-check row-hit" onclick="if(event.target.tagName!==\'INPUT\')coTogglePage(' + !allPage + ')">' +
+      '<input type="checkbox" id="co-all" aria-label="Select all on this page"' + (allPage ? ' checked' : '') +
       ' onchange="coTogglePage(this.checked)"></th><th>Company</th>' +
     '<th title="Company fit, 0-100: sector, decision maker, reachability, buying signal. Hover a score for why.">Fit</th>' +
     '<th title="Hover a status for why the company was or wasn\'t contacted">Status</th>' +
@@ -3422,8 +3427,8 @@ function renderCompaniesPage(page) {
     const st = c.register_status || '';
     const tone = st === 'Waiting for you' ? ' co-st-wait' : st === 'Skipped' ? ' co-st-skip' : '';
     html += '<tr class="rowlink' + (sel ? ' selected' : '') + (c.pick_status === 'skipped' ? ' co-skipped' : '') + '">' +
-      '<td class="co-check"><input type="checkbox" aria-label="Select ' + escHtml(c.name || c.domain || 'company') + '"' +
-        (sel ? ' checked' : '') + ' onclick="coToggle(' + jsq(c.id) + ',' + k + ',event)"></td>' +
+      '<td class="co-check row-hit" onclick="coToggle(' + jsq(c.id) + ',' + k + ',event)"><input type="checkbox" aria-label="Select ' +
+        escHtml(c.name || c.domain || 'company') + '"' + (sel ? ' checked' : '') + '></td>' +
       '<td><div class="cell-stack"><span class="cell-main"><a class="rowmain" href="#companies" onclick="showCompanyContacts(' + i +
         ');return false">' + escHtml(c.name || c.domain || 'Unnamed') + '</a></span>' +
         '<span class="cell-sub">' + domain + '</span>' + coLinkedIn(c) + '</div></td>' +
@@ -6852,7 +6857,7 @@ function drawChart(el, spec) {
 // ── Whole rows open what they are about ──
 // The row's own link (a.rowmain) stays the real link, for the keyboard and a
 // middle click. Anything else interactive inside the row keeps its own click.
-const ROW_INTERACTIVE = 'a, button, select, input, textarea, label, summary, details, [role="button"], [contenteditable]';
+const ROW_INTERACTIVE = 'a, button, select, input, textarea, label, summary, details, [role="button"], [contenteditable], .row-hit';
 document.addEventListener('click', e => {
   const row = e.target.closest('.rowlink');
   if (!row || e.target.closest(ROW_INTERACTIVE)) return;
