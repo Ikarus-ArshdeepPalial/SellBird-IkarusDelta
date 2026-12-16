@@ -3196,7 +3196,27 @@ function coFiltered() {
     if (f.people === 'no' && c.contact_count > 0) return false;
     if (q && !((c.name || '') + ' ' + (c.domain || '') + ' ' + (c.location || '')).toLowerCase().includes(q)) return false;
     return true;
-  });
+  }).sort((a, b) => (a.pick_status === 'skipped') - (b.pick_status === 'skipped'));   // skipped last, order kept
+}
+
+// LinkedIn: the company's page, as its own homepage links it.
+function coLinkedIn(c) {
+  const url = c.linkedin_url || '';
+  const href = url && safeHref(url);
+  const v = href
+    ? '<a href="' + href + '" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">' +
+      escHtml(url.replace(/^https?:\/\/(www\.)?linkedin\.com\//i, '')) + '</a>'
+    : c.linkedin_checked_at ? '<span class="muted">Doesn\'t exist</span>'
+    : '<span class="muted">Not found yet</span>';
+  const why = href ? 'Linked from their own website'
+    : c.linkedin_checked_at ? 'Their website links no LinkedIn page' : 'Sellbird hasn\'t read their website yet';
+  return '<span class="cell-sub co-li" title="' + why + '">LinkedIn: ' + v + '</span>';
+}
+
+// The line between the list and what you skipped.
+function skippedDivider(n, cols) {
+  const inner = '<span class="skip-div"><span>Skipped</span><b>' + n + '</b></span>';
+  return cols ? '<tr class="skip-div-row"><td colspan="' + cols + '">' + inner + '</td></tr>' : '<div class="skip-div-wrap">' + inner + '</div>';
 }
 
 function renderCompanyTools() {
@@ -3387,7 +3407,10 @@ function renderCompaniesPage(page) {
     '<th title="Company fit, 0-100: sector, decision maker, reachability, buying signal. Hover a score for why.">Fit</th>' +
     '<th title="Hover a status for why the company was or wasn\'t contacted">Status</th>' +
     '<th>Industry</th><th>Location</th><th class="num">Contacts</th><th>Added</th></tr></thead><tbody>';
+  const skippedTotal = data.filter(c => c.pick_status === 'skipped').length;
   shown.forEach((c, j) => {
+    if (c.pick_status === 'skipped' && (j === 0 ? start === 0 || data[start - 1].pick_status !== 'skipped' : shown[j - 1].pick_status !== 'skipped'))
+      html += skippedDivider(skippedTotal, 8);
     const i = _companies.indexOf(c);
     const k = start + j;
     const sel = _coSel.has(c.id);
@@ -3403,7 +3426,7 @@ function renderCompaniesPage(page) {
         (sel ? ' checked' : '') + ' onclick="coToggle(' + jsq(c.id) + ',' + k + ',event)"></td>' +
       '<td><div class="cell-stack"><span class="cell-main"><a class="rowmain" href="#companies" onclick="showCompanyContacts(' + i +
         ');return false">' + escHtml(c.name || c.domain || 'Unnamed') + '</a></span>' +
-        '<span class="cell-sub">' + domain + '</span></div></td>' +
+        '<span class="cell-sub">' + domain + '</span>' + coLinkedIn(c) + '</div></td>' +
       '<td title="' + escHtml((c.fit_reasons || []).join(' · ')) + '">' +
         (typeof c.fit === 'number' ? meterHtml(c.fit) : '') + '</td>' +
       '<td class="' + tone.trim() + '" title="' + escHtml(c.register_why || '') + '">' + escHtml(st) + '</td>' +
@@ -3820,7 +3843,14 @@ function renderContacts() {
       'Nothing matches that search and filter.') + '</div>';
     return;
   }
-  rowsEl.innerHTML = '<div class="w">' + rows.slice(0, CONTACTS_SHOWN).map(([p, i]) => contactRow(p, i)).join('') +
+  rows.sort((a, b) => (a[0].company_skipped ? 1 : 0) - (b[0].company_skipped ? 1 : 0));   // skipped last, order kept
+  const skippedTotal = rows.filter(([p]) => p.company_skipped).length;
+  let divided = false;
+  rowsEl.innerHTML = '<div class="w">' + rows.slice(0, CONTACTS_SHOWN).map(([p, i]) => {
+    let pre = '';
+    if (p.company_skipped && !divided) { divided = true; pre = '</div>' + skippedDivider(skippedTotal) + '<div class="w skipped-list">'; }
+    return pre + contactRow(p, i);
+  }).join('') +
     '<p class="w-f">' + (rows.length > CONTACTS_SHOWN ? 'Showing the first ' + CONTACTS_SHOWN + ' of ' : '') +
     rows.length + ' of ' + _prospects.length + ' people' +
     (rows.length > CONTACTS_SHOWN ? '. Search to narrow it down.' : '') + '</p></div>';

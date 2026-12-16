@@ -700,6 +700,13 @@ MIGRATIONS: list[str] = [
     ALTER TABLE companies ADD COLUMN pick_status TEXT DEFAULT '';
     CREATE INDEX IF NOT EXISTS idx_companies_pick_status ON companies(pick_status);
     """,
+    # v26: the company's LinkedIn page, as its own homepage links it.
+    # linkedin_checked_at NULL = its site hasn't been read yet; set with an
+    # empty linkedin_url = the site was read and links no LinkedIn page.
+    """
+    ALTER TABLE companies ADD COLUMN linkedin_url TEXT DEFAULT '';
+    ALTER TABLE companies ADD COLUMN linkedin_checked_at TIMESTAMP;
+    """,
 ]
 
 # Companies a search finds wait for the user to pick them (a setting, on by
@@ -3206,6 +3213,17 @@ class StateManager:
             ) as cursor:
                 row = await cursor.fetchone()
                 return row[0] if row else 0
+
+    async def set_company_linkedin(self, company_id: str, url: str):
+        """What the company's homepage says about its LinkedIn page: ``url``,
+        or "" for none. Only called once the homepage was actually read."""
+        async with self._connect() as db:
+            await db.execute(
+                """UPDATE companies SET linkedin_url = ?, linkedin_checked_at = CURRENT_TIMESTAMP
+                   WHERE id = ?""",
+                (url or "", company_id),
+            )
+            await db.commit()
 
     async def mark_company_profiled(self, company_id: str):
         """Record that a profile pass looked at this company, whether or
