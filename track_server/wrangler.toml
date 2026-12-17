@@ -1,0 +1,13 @@
+name = "sellbird-track"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+# Put the database_id that `npx wrangler d1 create sellbird-track` prints here.
+[[d1_databases]]
+binding = "DB"
+database_name = "sellbird-track"
+database_id = "fc17dfbe-0194-472c-801c-2c45ffdf1a4b"
+
+# Your own subdomain, e.g. t.example.com (its domain must be on Cloudflare).
+# Uncomment and set it, or leave it and use the workers.dev address.
+# routes = [{ pattern = "t.example.com", custom_domain = true }]

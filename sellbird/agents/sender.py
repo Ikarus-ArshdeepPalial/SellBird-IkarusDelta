@@ -22,7 +22,7 @@ from sellbird.config import (
     SellbirdConfig, EnvConfig, cold_daily_cap, compliance_footer_lines, compliance_notice,
     compliance_of, live_do_not_contact, operator_timezone, send_window_of,
 )
-from sellbird import extensions
+from sellbird import extensions, tracking
 from sellbird.gate import autopilot_review, do_not_contact_match, pre_send_check
 from sellbird.send_hooks import NO_HEADERS_HOLD, SendCheck, SendHookError, extra_headers, first_verdict
 from sellbird.send_window import in_window, next_send_time, recipient_country, recipient_zone
@@ -64,7 +64,7 @@ DOMAINS_FAILING_TO_PAUSE = 2
 CHECK_SECONDS_PER_CYCLE = 90
 
 # Prospect pipeline statuses that mean "stop emailing this person".
-STOP_STATUSES = {"replied", "opted_out", "lost", "meeting", "closed"}
+STOP_STATUSES = {"replied", "opted_out", "lost", "meeting", "closed", "removed"}
 
 KILL_SWITCH_KEY = "sending_paused"
 BOUNCE_COUNT_KEY = "bounce_count"
@@ -1217,6 +1217,11 @@ class Sender:
                                                     error=f"held: {NO_HEADERS_HOLD}")
                 continue
             extra = {"headers": headers} if headers else {}
+            # Open tracking (off by default): a 1x1 picture from your own server.
+            track_id = ""
+            if tracking.is_on(self.config):
+                track_id = tracking.new_track_id()
+                extra["pixel_url"] = tracking.pixel_url(self.config, track_id)
             subject, thread_ref, in_reply_to = await self._follow_up_thread(
                 item, provider, inbox.id if inbox is not None else "")
             try:
@@ -1266,6 +1271,7 @@ class Sender:
             note = {"error": ""} if (item.get("error") or "").startswith(MOVED_BACK_PREFIXES) else {}
             await self.state.update_outbox_item(
                 item["id"], status="sent", sent_at=now_iso, body=body, subject=subject,
+                track_id=track_id,
                 message_id=result.message_id, thread_ref=result.thread_ref, **note,
                 **note_inbox,
             )

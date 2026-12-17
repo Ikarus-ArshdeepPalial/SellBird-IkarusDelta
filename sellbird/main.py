@@ -520,6 +520,17 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             except Exception as e:
                 logger.warning(f"Texts: this cycle's pass failed: {type(e).__name__}")
 
+            # 6a1. Open tracking (sellbird.tracking): read new opens from your
+            # tracking server. Nothing happens until a server is set.
+            try:
+                from sellbird import tracking
+                if tracking.settings(config) and tracking.settings(config).url:
+                    opened = await asyncio.wait_for(tracking.pull_opens(state, config, env), timeout=60)
+                    if opened:
+                        logger.info(f"Tracking: {opened} new open(s).")
+            except Exception as e:
+                logger.warning(f"Tracking: this cycle's read failed: {type(e).__name__}")
+
             # 6a2. Brand mentions (sellbird.mentions): search for the watched
             # terms when a check is due. Nothing runs until a term is watched.
             try:

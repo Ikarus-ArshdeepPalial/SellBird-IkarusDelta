@@ -277,6 +277,7 @@ class MicrosoftProvider(MailProvider):
         thread_ref: str = "",
         in_reply_to: str = "",
         headers=(),
+        pixel_url: str = "",
     ) -> SendResult:
         """Draft, then send, so the RFC Message-ID is known (bounces and
         replies are matched on it). A reply is drafted with createReply on
@@ -290,7 +291,7 @@ class MicrosoftProvider(MailProvider):
             return SendResult(ok=False, error=f"signature: {e}"[:300])
         content = {
             "subject": subject,
-            "body": ({"contentType": "HTML", "content": render_html(body, sig)} if needs_html(body, sig)
+            "body": ({"contentType": "HTML", "content": render_html(body, sig, pixel_url)} if needs_html(body, sig, pixel_url)
                      else {"contentType": "Text", "content": plain_body(body, sig)}),
             "toRecipients": [{"emailAddress": {"address": to_email}}],
         }
@@ -311,7 +312,7 @@ class MicrosoftProvider(MailProvider):
                     draft = None
             if draft is None:
                 draft = await self._request("POST", "/me/messages", json=content)
-            for part in inline_parts(body, sig) if needs_html(body, sig) else []:
+            for part in inline_parts(body, sig) if needs_html(body, sig, pixel_url) else []:
                 await self._request("POST", f"/me/messages/{draft['id']}/attachments", json={
                     "@odata.type": "#microsoft.graph.fileAttachment",
                     "name": part.filename,

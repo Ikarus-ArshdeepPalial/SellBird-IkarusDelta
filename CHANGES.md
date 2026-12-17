@@ -486,3 +486,37 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
   time (`Sender._follow_up_thread`), so the Outbox still shows the subject the Writer wrote until it's sent; the
   sent record keeps the subject that went out. Microsoft 365 gets the subject and sends as a new message.
 - `tests/test_follow_up_thread.py`.
+
+## Built: open tracking (off by default)
+
+- `track_server/`: a Cloudflare Worker + D1 table. `GET /p/<id>.gif` returns a 1x1 picture and writes down the
+  id and the time (nothing else); `GET /opens?after=N` (Bearer `TRACK_SECRET`) is what Sellbird reads back.
+- `channels.email.tracking: {enabled, url}` (off by default), switched in Set up → Limits and rules → Track opens
+  (`limits.py` key `track_opens`). `TRACK_SECRET` in `.env`.
+- With it on, each sent email gets its own random `track_id` and the picture (`pixel_url` on every mail provider;
+  `signature.render_html(..., pixel)`), which makes it HTML. Each cycle `tracking.pull_opens` reads new opens
+  (cursor in settings) into the outbox. Migration v27: `outbox.track_id`, `open_count`, `first_opened_at`,
+  `last_opened_at`.
+- Shown in Recently sent (Opened column), on the person page, and as an Opens section on Numbers.
+- `tests/test_open_tracking.py`.
+
+## Built: Send again for failed emails
+
+- Outbound → Waiting for you → Didn't send: **Send again** on a failed email (not one that may have gone out).
+  It goes back to Waiting for you unchanged, at "as soon as allowed" or a time you pick; once approved it
+  sends inside the sending hours, daily limit and warmup ramp. Follow-ups cancelled because it wasn't sent
+  come back, timed from when it actually goes out (`Sender._follow_up_order`). A catch-all failure reminds
+  you to turn on Catch-all addresses first.
+- `POST /api/outbox/{id}/resend` (not open to the agent), `state.resend_outbox_item`.
+- `tests/test_outbox_resend.py`.
+
+## Built: remove a contact
+
+- **Remove** under each contact on a company's Contacts card, and on the person's page. The contact gets status
+  `removed` (migration v28: `removed_from`, `removed_at`), every unsent email to them is cancelled ("removed by
+  you"), and they drop out of Contacts, People, counts and exports. The row stays, so Sellbird never adds the
+  same address again. Optional **Never email this address** adds it to the never-email list.
+- A company's Contacts card lists them last, greyed under a **Removed** divider, with **Restore**: back to the status they had, and the emails the
+  removal cancelled wait for approval again. `removed` is a stop status at send time too.
+- `POST /api/prospects/{id}/remove` and `/restore` (not open to the agent), `state.remove_prospect`,
+  `state.restore_prospect`. `tests/test_remove_contact.py`.

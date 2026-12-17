@@ -707,6 +707,22 @@ MIGRATIONS: list[str] = [
     ALTER TABLE companies ADD COLUMN linkedin_url TEXT DEFAULT '';
     ALTER TABLE companies ADD COLUMN linkedin_checked_at TIMESTAMP;
     """,
+    # v27: open tracking (sellbird/tracking.py). track_id is the picture's
+    # name in a tracked email ('' = not tracked); the open columns are what
+    # your tracking server reported for it.
+    """
+    ALTER TABLE outbox ADD COLUMN track_id TEXT DEFAULT '';
+    ALTER TABLE outbox ADD COLUMN open_count INTEGER DEFAULT 0;
+    ALTER TABLE outbox ADD COLUMN first_opened_at TIMESTAMP;
+    ALTER TABLE outbox ADD COLUMN last_opened_at TIMESTAMP;
+    CREATE INDEX IF NOT EXISTS idx_outbox_track_id ON outbox(track_id);
+    """,
+    # v28: you removed a contact (status 'removed'). removed_from is the status
+    # they had, so Restore puts them back as they were.
+    """
+    ALTER TABLE prospects ADD COLUMN removed_from TEXT DEFAULT '';
+    ALTER TABLE prospects ADD COLUMN removed_at TIMESTAMP;
+    """,
 ]
 
 # Companies a search finds wait for the user to pick them (a setting, on by
@@ -1841,7 +1857,8 @@ class StateManager:
                 return None
             person = found[0]
             emails = await rows(
-                "SELECT id, campaign_id, step, kind, subject, body, status, send_at, sent_at, created_at"
+                "SELECT id, campaign_id, step, kind, subject, body, status, send_at, sent_at, created_at,"
+                " track_id, open_count, first_opened_at, last_opened_at"
                 " FROM outbox WHERE prospect_id = ? ORDER BY COALESCE(sent_at, send_at, created_at)",
                 (prospect_id,))
             conversations = await rows(
@@ -2329,7 +2346,7 @@ class StateManager:
 
     _OUTBOX_COLUMNS = frozenset({
         "status", "error", "message_id", "thread_ref", "sent_at",
-        "subject", "body", "send_at", "provider", "mailbox_id",
+        "subject", "body", "send_at", "provider", "mailbox_id", "track_id",
     })
 
     async def update_outbox_item(self, item_id: str, **kwargs):
@@ -2517,6 +2534,40 @@ class StateManager:
             await db.commit()
             return cursor.rowcount
 
+    async def resend_outbox_item(self, item_id: str, send_at: str) -> tuple[bool, str, int]:
+        """Put a failed email back to wait for your approval, to go out at
+        ``send_at`` (naive UTC ISO) or the next allowed time after it, and
+        bring back the follow-ups cancelled because it wasn't sent. Returns
+        (done, why not, follow-ups brought back). An email that may already
+        have gone out is never sent again."""
+        item = await self.get_outbox_item(item_id)
+        if not item:
+            return False, "That email isn't in the Outbox.", 0
+        if item.get("status") != "failed":
+            return False, "Only an email that failed can be sent again.", 0
+        if str(item.get("error") or "").startswith(MAYBE_SENT_PREFIX):
+            return False, ("It may already have reached them. Check your Sent folder; "
+                           "Sellbird never sends these twice."), 0
+        now = _utcnow().isoformat()
+        async with self._connect() as db:
+            cur = await db.execute(
+                "UPDATE outbox SET status = 'pending_review', approved_by = '', error = '', "
+                "send_at = ?, updated_at = ? WHERE id = ? AND status = 'failed'",
+                (send_at, now, item_id))
+            if cur.rowcount != 1:
+                await db.commit()
+                return False, "Only an email that failed can be sent again.", 0
+            revived = 0
+            if item.get("kind") == "sequence" and item.get("campaign_id"):
+                cur = await db.execute(
+                    "UPDATE outbox SET status = 'pending_review', approved_by = '', error = '', "
+                    "updated_at = ? WHERE prospect_id = ? AND campaign_id = ? AND kind = 'sequence' "
+                    "AND step > ? AND status = 'cancelled' AND error LIKE 'step % wasn''t sent%'",
+                    (now, item["prospect_id"], item["campaign_id"], int(item.get("step") or 1)))
+                revived = cur.rowcount
+            await db.commit()
+        return True, "", revived
+
     async def approve_outbox_exact(self, item_id: str, to_email: str, subject: str,
                                    body: str) -> int:
         """Approve one pending item only if it still says exactly what the
@@ -2580,6 +2631,56 @@ class StateManager:
                 (HELD_FOR_REVIEW + "%",),
             ) as cursor:
                 return (await cursor.fetchone())[0]
+
+    REMOVED_REASON = "removed by you"
+
+    async def remove_prospect(self, prospect_id: str, never_email: bool = False) -> tuple[bool, str, int]:
+        """Remove a contact: hidden from lists, every unsent email to them
+        cancelled, kept underneath so Sellbird never finds and adds them
+        again. ``never_email`` also puts the address on the never-email list.
+        Returns (done, why not, emails cancelled)."""
+        person = await self.get_prospect(prospect_id)
+        if person is None:
+            return False, "No such person.", 0
+        if person.status == "removed":
+            return False, "They're already removed.", 0
+        now = _utcnow().isoformat()
+        async with self._connect() as db:
+            await db.execute(
+                "UPDATE prospects SET removed_from = status, status = 'removed', removed_at = ?, "
+                "updated_at = ? WHERE id = ? AND status != 'removed'", (now, now, prospect_id))
+            cur = await db.execute(
+                "UPDATE outbox SET status = 'cancelled', error = ?, updated_at = ? "
+                "WHERE prospect_id = ? AND status IN ('pending_review', 'approved')",
+                (self.REMOVED_REASON, now, prospect_id))
+            cancelled = cur.rowcount
+            await db.commit()
+        if never_email and person.email:
+            await self.add_suppression("address", person.email, "manual", "removed contact")
+        return True, "", cancelled
+
+    async def restore_prospect(self, prospect_id: str) -> tuple[bool, str, int]:
+        """Undo a removal: back to the status they had, and the emails the
+        removal cancelled wait for your approval again. The never-email list
+        is left alone (remove them there yourself)."""
+        person = await self.get_prospect(prospect_id)
+        if person is None:
+            return False, "No such person.", 0
+        if person.status != "removed":
+            return False, "They aren't removed.", 0
+        now = _utcnow().isoformat()
+        async with self._connect() as db:
+            await db.execute(
+                "UPDATE prospects SET status = COALESCE(NULLIF(removed_from, ''), 'new'), "
+                "removed_from = '', removed_at = NULL, updated_at = ? WHERE id = ? AND status = 'removed'",
+                (now, prospect_id))
+            cur = await db.execute(
+                "UPDATE outbox SET status = 'pending_review', approved_by = '', error = '', updated_at = ? "
+                "WHERE prospect_id = ? AND status = 'cancelled' AND error = ?",
+                (now, prospect_id, self.REMOVED_REASON))
+            back = cur.rowcount
+            await db.commit()
+        return True, "", back
 
     async def cancel_pending_outbox_for_prospect(
         self, prospect_id: str, reason: str = "stop_on_reply"
@@ -2780,6 +2881,27 @@ class StateManager:
             ) as cursor:
                 row = await cursor.fetchone()
                 return dict(row) if row else None
+
+    async def record_opens(self, opens: list[tuple[str, str]]) -> int:
+        """Add opens your tracking server reported, as (track_id, ISO time).
+        Returns how many matched a sent email."""
+        matched = 0
+        async with self._connect() as db:
+            for track_id, at in opens:
+                if not track_id:
+                    continue
+                cur = await db.execute(
+                    "UPDATE outbox SET open_count = COALESCE(open_count, 0) + 1, "
+                    "first_opened_at = CASE WHEN first_opened_at IS NULL OR first_opened_at > ? "
+                    "THEN ? ELSE first_opened_at END, "
+                    "last_opened_at = CASE WHEN last_opened_at IS NULL OR last_opened_at < ? "
+                    "THEN ? ELSE last_opened_at END "
+                    "WHERE track_id = ?",
+                    (at, at, at, at, track_id),
+                )
+                matched += cur.rowcount
+            await db.commit()
+        return matched
 
     async def find_outbox_by_message_id(self, message_id: str) -> dict | None:
         if not message_id:

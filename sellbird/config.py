@@ -200,6 +200,20 @@ class SendWindowConfig(BaseModel):
         return self
 
 
+class TrackingConfig(BaseModel):
+    """Open tracking (channels.email.tracking). Off unless enabled and url set."""
+    enabled: bool = False
+    url: str = ""     # your tracking server, e.g. https://t.example.com
+
+    @field_validator("url")
+    @classmethod
+    def _https(cls, v: str) -> str:
+        v = (v or "").strip().rstrip("/")
+        if v and not v.lower().startswith("https://"):
+            raise ValueError("tracking.url must start with https://")
+        return v
+
+
 def send_window_of(config) -> "SendWindowConfig | None":
     """The configured send window, or None when there isn't one."""
     email = getattr(getattr(config, "channels", None), "email", None)
@@ -345,6 +359,14 @@ class EmailChannelConfig(BaseModel):
     signature: SignatureConfig = SignatureConfig()
     # Pictures and links follow-ups and replies may share (see LibraryConfig).
     library: LibraryConfig = LibraryConfig()
+    # Open tracking: a 1x1 picture from your own tracking server (track_server/).
+    # Off by default. It makes every email HTML. TRACK_SECRET in .env.
+    tracking: TrackingConfig = TrackingConfig()
+
+    @field_validator("tracking", mode="before")
+    @classmethod
+    def _blank_tracking(cls, v):
+        return TrackingConfig() if v is None else v
 
     @field_validator("library", mode="before")
     @classmethod
@@ -1009,6 +1031,7 @@ class EnvConfig(BaseModel):
     tinyfish_api_key: str = ""
     reoon_api_key: str = ""
     zerobounce_api_key: str = ""
+    track_secret: str = ""        # open tracking: the key the tracking server checks
     # Native mail providers (channels.email.provider: gmail | smtp)
     gmail_client_id: str = ""
     gmail_client_secret: str = ""
@@ -1156,6 +1179,7 @@ def load_env() -> EnvConfig:
         tinyfish_api_key=os.getenv("TINYFISH_API_KEY", "").strip(),
         reoon_api_key=os.getenv("REOON_API_KEY", "").strip(),
         zerobounce_api_key=os.getenv("ZEROBOUNCE_API_KEY", "").strip(),
+        track_secret=os.getenv("TRACK_SECRET", "").strip(),
         gmail_client_id=os.getenv("GMAIL_CLIENT_ID", "").strip(),
         gmail_client_secret=os.getenv("GMAIL_CLIENT_SECRET", "").strip(),
         smtp_host=os.getenv("SMTP_HOST", "").strip(),

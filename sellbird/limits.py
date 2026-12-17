@@ -116,6 +116,16 @@ def _apply(data: dict, key: str, value) -> None:
         q = _section(data, "texting", "quiet_hours")
         q["start"] = _clock(value.get("start"), "Start")
         q["end"] = _clock(value.get("end"), "End")
+    elif key == "track_opens":
+        if not isinstance(value, dict):
+            raise LimitError("open tracking needs on and the server address")
+        on = _flag(value.get("on"))
+        url = str(value.get("url") or "").strip().rstrip("/")
+        if url and not url.lower().startswith("https://"):
+            raise LimitError("the tracking server address starts with https://")
+        if on and not url:
+            raise LimitError("add your tracking server's address to turn tracking on")
+        email()["tracking"] = {"enabled": on, "url": url}
     elif key == "reply_to_inbound":
         _section(data, "texting")["reply_to_inbound"] = _flag(value)
     else:
@@ -123,7 +133,8 @@ def _apply(data: dict, key: str, value) -> None:
 
 
 EDITABLE = ("max_daily_sends", "per_inbox_daily_cap", "max_bounce_rate", "send_to_risky",
-            "send_window", "quiet_hours", "follow_ups", "text_quiet_hours", "reply_to_inbound")
+            "send_window", "quiet_hours", "follow_ups", "text_quiet_hours", "reply_to_inbound",
+            "track_opens")
 
 
 def save_limit(config_file: Path, key: str, value) -> None:

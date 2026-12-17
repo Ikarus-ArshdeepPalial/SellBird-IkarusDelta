@@ -203,9 +203,11 @@ class MailProvider(ABC):
         thread_ref: str = "",
         in_reply_to: str = "",
         headers: Sequence[tuple[str, str]] = (),
+        pixel_url: str = "",
     ) -> SendResult:
         """Send one plain-text email. Reply threading when refs are given.
-        ``headers`` are extra headers (only passed when ``carries_headers``)."""
+        ``headers`` are extra headers (only passed when ``carries_headers``).
+        ``pixel_url`` is an open-tracking picture (only passed when tracking is on)."""
 
     @abstractmethod
     async def get_replies(self, limit: int = 50) -> list[InboundMessage]:

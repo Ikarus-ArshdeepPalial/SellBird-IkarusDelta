@@ -215,10 +215,10 @@ def plain_body(body: str, sig: "Signature | None") -> str:
     return text + ("\n\n" + footer if footer else "")
 
 
-def needs_html(body: str, sig: "Signature | None") -> bool:
-    """Only a logo, a picture, or bold or a link you added makes an email
-    HTML; signature lines alone stay plain text."""
-    return bool((sig and (sig.has_logo or _used_pictures(body, sig)))
+def needs_html(body: str, sig: "Signature | None", pixel: str = "") -> bool:
+    """Only a logo, a picture, bold or a link you added, or an open-tracking
+    picture makes an email HTML; signature lines alone stay plain text."""
+    return bool(pixel or (sig and (sig.has_logo or _used_pictures(body, sig)))
                 or _BOLD_RE.search(body or "") or _LINK_RE.search(body or ""))
 
 
@@ -240,7 +240,7 @@ def signature_problem(config) -> str:
     return ""
 
 
-def render_html(body: str, sig: "Signature | None") -> str:
+def render_html(body: str, sig: "Signature | None", pixel: str = "") -> str:
     """The email as HTML: Sellbird's text, then the logo."""
     if sig is None:
         sig = Signature(data=b"", mime="", filename="", content_id="", width=0, height=0,
@@ -278,6 +278,9 @@ def render_html(body: str, sig: "Signature | None") -> str:
     if footer:
         img += ('<p style="margin:1.5em 0 0 0;color:#888888;font-size:12px">'
                 + _paragraph(footer) + "</p>\n")
+    if pixel:
+        img += (f'<img src="{html.escape(pixel)}" width="1" height="1" alt="" '
+                'style="display:block;border:0;width:1px;height:1px">\n')
     if sig.direction == "auto":
         direction = 'dir="auto"'
     else:
@@ -294,13 +297,13 @@ def render_html(body: str, sig: "Signature | None") -> str:
     )
 
 
-def set_body(msg: EmailMessage, body: str, sig: Signature | None):
+def set_body(msg: EmailMessage, body: str, sig: Signature | None, pixel: str = ""):
     """Plain text alone, or with a signature: plain text plus an HTML
     alternative that carries the logo as an inline image."""
     msg.set_content(plain_body(body, sig))
-    if not needs_html(body, sig):
+    if not needs_html(body, sig, pixel):
         return
-    msg.add_alternative(render_html(body, sig), subtype="html")
+    msg.add_alternative(render_html(body, sig, pixel), subtype="html")
     for part in inline_parts(body, sig):
         maintype, subtype = part.mime.split("/")
         msg.get_payload()[-1].add_related(

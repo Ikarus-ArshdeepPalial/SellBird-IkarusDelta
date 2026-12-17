@@ -125,6 +125,7 @@ const STATUS = {
   sent:           ['Sent', 'good'],
   awaiting_reply: ['Awaiting reply', 'active'],
   failed:         ['Failed', 'bad'],
+  removed:        ['Removed', 'idle'],
   rejected:       ['Rejected', 'idle'],
   cancelled:      ['Cancelled', 'idle'],
   // signals
@@ -2620,7 +2621,8 @@ async function loadOutbox() {
       '<div class="table-scroll flat"><table class="nowrap clip"><thead><tr>' +
       cols.map(c => '<th>' + c[0] + '</th>').join('') + '</tr></thead><tbody>';
     for (const r of rows) {
-      h += '<tr>' + cols.map(c => '<td' + (c[2] ? ' class="muted"' : '') + '>' +
+      // A row opens that person's page (the "To" cell is the link).
+      h += '<tr' + (r.prospect_id ? ' class="rowlink"' : '') + '>' + cols.map(c => '<td' + (c[2] ? ' class="muted"' : '') + '>' +
         (c[3] ? c[1](r) : escHtml(String(c[1](r) ?? ''))) + '</td>').join('') + '</tr>';
     }
     return h + '</tbody></table></div></section>';
@@ -2629,17 +2631,86 @@ async function loadOutbox() {
 
   list.innerHTML = '<div class="secs one">' +
     table('Approved and scheduled', data.approved, [
-      ['To', r => r.to_email], ['Step', r => r.step], ['Subject', r => r.subject],
+      ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Step', r => r.step], ['Subject', r => r.subject],
       ['Sends', r => r.status === 'sending' ? badge(r.status) : escHtml(formatDate(r.send_at)), true, true],
     ], go('See the calendar', "goTab('calendar')")) +
     table('Recently sent', data.sent, [
-      ['To', r => r.to_email], ['Step', r => r.step], ['Subject', r => r.subject],
+      ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Step', r => r.step], ['Subject', r => r.subject],
       ['Sent', r => formatDate(r.sent_at), true],
+      ['Opened', r => openedCell(r), true, true],
     ], go('Open the numbers', "openStat('sent')")) +
     table('Didn\'t send', data.failed, [
-      ['To', r => r.to_email], ['Status', r => badge(r.status), false, true],
+      ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Status', r => badge(r.status), false, true],
       ['Reason', r => r.error, true], ['Updated', r => formatDate(r.updated_at), true],
+      ['', r => canResend(r) ? '<button type="button" class="btn btn-secondary btn-sm" onclick="resendOpen(' +
+        jsq(r.id) + ')">Send again</button>' : '', false, true],
     ], go('Check your inboxes', "goTab('inboxes')")) + '</div>';
+  _failedRows = data.failed || [];
+}
+
+// ── Send again: a failed email goes back for approval (POST /api/outbox/{id}/resend) ──
+let _failedRows = [];
+const MAYBE_SENT = 'may have gone out: ';   // state.MAYBE_SENT_PREFIX: never sent twice
+function canResend(r) {
+  return r.status === 'failed' && !String(r.error || '').startsWith(MAYBE_SENT);
+}
+
+function resendOpen(id) {
+  const r = _failedRows.find(x => x.id === id);
+  if (!r) return;
+  const risky = /'risky'/.test(r.error || '');
+  const soon = new Date(Date.now() + 60 * 60 * 1000);
+  const local = new Date(soon.getTime() - soon.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  inboxDialog(inboxDialogHead('Send again', escHtml(r.to_email || '')) +
+    '<div class="modal-body"><form class="dlg-form" onsubmit="resendSave(' + jsq(id) + ');return false" novalidate>' +
+      '<p class="dlg-text">It goes back to <b>Waiting for you</b> unchanged. Once you approve it, Sellbird sends it ' +
+        'inside your sending hours and daily limit, and its follow-ups come back, timed from when it goes out.</p>' +
+      (risky ? '<div class="notice wait">It failed because the address is catch-all. Turn on <b>Catch-all addresses</b> ' +
+        'in Set up, Limits and rules first, or it fails again.</div>' : '') +
+      '<div class="dlg-option"><span class="form-label">When</span>' +
+        '<label class="check-line"><input type="radio" name="rs-when" value="now" checked onchange="resendWhen()"> ' +
+          '<span>As soon as allowed</span></label>' +
+        '<label class="check-line"><input type="radio" name="rs-when" value="at" onchange="resendWhen()"> ' +
+          '<span>At a time I pick</span></label></div>' +
+      '<div id="rs-at-box" hidden><label class="form-group"><span class="form-label">Send at (your time)</span>' +
+        '<input class="form-input" id="rs-at" type="datetime-local" value="' + local + '"></label></div>' +
+      '<div class="form-actions dlg-actions"><button type="submit" class="btn btn-primary btn-sm" id="rs-go">Send again</button>' +
+        '<button type="button" class="btn btn-ghost btn-sm" onclick="closeInboxDialog()">Cancel</button></div>' +
+    '</form></div>');
+}
+
+function resendWhen() {
+  const at = (document.querySelector('input[name="rs-when"]:checked') || {}).value === 'at';
+  const box = document.getElementById('rs-at-box');
+  if (box) box.hidden = !at;
+}
+
+async function resendSave(id) {
+  const at = (document.querySelector('input[name="rs-when"]:checked') || {}).value === 'at';
+  let sendAt = '';
+  if (at) {
+    const v = (document.getElementById('rs-at') || {}).value || '';
+    const d = new Date(v);
+    if (!v || isNaN(d)) { showToast('Pick a date and time.', 'error'); return; }
+    sendAt = d.toISOString();
+  }
+  const btn = document.getElementById('rs-go');
+  if (btn) btn.disabled = true;
+  const res = await api('/api/outbox/' + encodeURIComponent(id) + '/resend', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({send_at: sendAt})});
+  if (btn) btn.disabled = false;
+  if (!res || !res.success) { showToast(failMsg(res, 'Couldn\'t do that.'), 'error'); return; }
+  closeInboxDialog();
+  showToast(res.message, 'success');
+  loadOutbox();
+}
+
+// Opens a tracked email had (sellbird/tracking.py): "—" when it wasn't tracked.
+function openedCell(r) {
+  if (!r.track_id) return '<span title="Not tracked">—</span>';
+  const n = r.open_count || 0;
+  if (!n) return 'Not yet';
+  return escHtml(formatDate(r.last_opened_at || r.first_opened_at)) + (n > 1 ? ' · ' + n + ' times' : '');
 }
 
 // A short "What [agent] did here": the writing and sending lines of the log.
@@ -3214,8 +3285,8 @@ function coLinkedIn(c) {
 }
 
 // The line between the list and what you skipped.
-function skippedDivider(n, cols) {
-  const inner = '<span class="skip-div"><span>Skipped</span><b>' + n + '</b></span>';
+function skippedDivider(n, cols, label) {
+  const inner = '<span class="skip-div"><span>' + escHtml(label || 'Skipped') + '</span><b>' + n + '</b></span>';
   return cols ? '<tr class="skip-div-row"><td colspan="' + cols + '">' + inner + '</td></tr>' : '<div class="skip-div-wrap">' + inner + '</div>';
 }
 
@@ -3522,12 +3593,15 @@ async function showCompanyContacts(index) {
     '<button type="button" class="btn btn-secondary btn-sm" onclick="toggleContactForm(\'cc\')">' +
       '<svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Add contact</button></div>' +
     '<div id="cc-form" class="contact-form" hidden>' + contactFormHtml('cc', {companyId: company.id}) + '</div>';
-  if (!data || !data.length) {
+  const people = Array.isArray(data) ? data.filter(p => p.status !== 'removed') : [];
+  const gone = Array.isArray(data) ? data.filter(p => p.status === 'removed') : [];
+  if (!people.length && !gone.length) {
     html += '<div class="empty"><div class="copy">No one found at this company yet. ' +
       'Know someone there? Add them with <b>Add contact</b>.</div></div></div>';
   } else {
-    html += '<table><thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>LinkedIn</th><th>Status</th><th>Source</th></tr></thead><tbody>';
-    for (const p of data) {
+    html += '<table><thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>LinkedIn</th><th>Status</th><th>Source</th>' +
+      '<th class="cc-act"><span class="sr-only">Remove</span></th></tr></thead><tbody>';
+    for (const p of people) {
       const phoneIcon = p.phone_verified ? ' <span class="muted">&#10003;</span>' : '';
       html += '<tr><td><div class="cell-row"><span class="avatar">' + initials(p.first_name, p.last_name) + '</span>' +
           '<div class="cell-stack"><span class="cell-main">' + escHtml(p.first_name) + ' ' + escHtml(p.last_name) + '</span>' +
@@ -3536,8 +3610,26 @@ async function showCompanyContacts(index) {
           (p.id ? '<div><button type="button" class="link-btn" onclick="toggleEmailForm(\'' + escHtml(p.id) + '\')">Change email</button></div>' : '') + '</td>' +
         '<td>' + escHtml(p.phone) + phoneIcon + '</td>' +
         '<td>' + (safeHref(p.linkedin_url) ? '<a href="' + safeHref(p.linkedin_url) + '" target="_blank" rel="noopener noreferrer">Profile</a>' : '') + '</td>' +
-        '<td>' + badge(p.status) + '</td><td class="muted">' + sourceLabel(p.source) + '</td></tr>' +
-        (p.id ? '<tr id="ce-' + escHtml(p.id) + '" class="email-change-row" hidden><td colspan="6">' + emailFormHtml(p) + '</td></tr>' : '');
+        '<td>' + badge(p.status) + '</td><td class="muted">' + sourceLabel(p.source) + '</td>' +
+        '<td class="cc-act">' + (p.id ? '<button type="button" class="btn btn-ghost btn-sm btn-icon cc-remove" title="Remove contact" ' +
+          'aria-label="Remove ' + escHtml([p.first_name, p.last_name].filter(Boolean).join(' ') || p.email || 'contact') + '" ' +
+          'onclick="removeContactOpen(' + jsq(p.id) + ')">' + icon('trash') + '</button>' : '') + '</td></tr>' +
+        (p.id ? '<tr id="ce-' + escHtml(p.id) + '" class="email-change-row" hidden><td colspan="7">' + emailFormHtml(p) + '</td></tr>' : '');
+    }
+    if (!people.length) html += '<tr><td colspan="7" class="muted">Nobody here now. Removed contacts are below.</td></tr>';
+    // Contacts you removed: their own section at the end, like Skipped.
+    if (gone.length) {
+      html += skippedDivider(gone.length, 7);
+      for (const p of gone) {
+        html += '<tr class="cc-removed"><td><div class="cell-row"><span class="avatar">' + initials(p.first_name, p.last_name) + '</span>' +
+            '<div class="cell-stack"><span class="cell-main">' + escHtml(p.first_name) + ' ' + escHtml(p.last_name) + '</span>' +
+            '<span class="cell-sub">' + escHtml(p.title) + '</span></div></div></td>' +
+          '<td>' + escHtml(p.email) + '</td><td>' + escHtml(p.phone) + '</td><td></td>' +
+          '<td>' + badge('removed') + '</td>' +
+          '<td class="muted">' + (p.removed_at ? 'Removed ' + relTime(p.removed_at) : sourceLabel(p.source)) + '</td>' +
+          '<td class="cc-act"><button type="button" class="btn btn-ghost btn-sm cc-restore" title="Bring them back" ' +
+            'onclick="restoreContact(' + jsq(p.id) + ')">Restore</button></td></tr>';
+      }
     }
     html += '</tbody></table></div>';
   }
@@ -3859,6 +3951,51 @@ function renderContacts() {
     '<p class="w-f">' + (rows.length > CONTACTS_SHOWN ? 'Showing the first ' + CONTACTS_SHOWN + ' of ' : '') +
     rows.length + ' of ' + _prospects.length + ' people' +
     (rows.length > CONTACTS_SHOWN ? '. Search to narrow it down.' : '') + '</p></div>';
+}
+
+// ── Removing a contact (POST /api/prospects/{id}/remove), and bringing one back ──
+function removeContactOpen(id) {
+  inboxDialog(inboxDialogHead('Remove this contact?', '') +
+    '<div class="modal-body"><form class="dlg-form" onsubmit="removeContact(' + jsq(id) + ');return false" novalidate>' +
+      '<p class="dlg-text">They disappear from Contacts and People, and every email to them that hasn\'t gone out is cancelled. ' +
+        'Emails already sent stay in your history, and Sellbird won\'t add them again.</p>' +
+      '<p class="dlg-text">You can bring them back from the <b>Skipped</b> section at the end of this company\'s Contacts.</p>' +
+      '<div class="dlg-option"><label class="check-line"><input type="checkbox" id="rm-never"> <span>Never email this address</span></label>' +
+        '<p class="dlg-hint">Also adds it to your never-email list (Set up, Opt-outs and bounces). Good for a wrong or bad address.</p></div>' +
+      '<div class="form-actions dlg-actions"><button type="submit" class="btn btn-primary btn-sm" id="rm-go">Remove</button>' +
+        '<button type="button" class="btn btn-ghost btn-sm" onclick="closeInboxDialog()">Cancel</button></div>' +
+    '</form></div>');
+}
+
+async function removeContact(id) {
+  const btn = document.getElementById('rm-go');
+  if (btn) btn.disabled = true;
+  const res = await api('/api/prospects/' + encodeURIComponent(id) + '/remove', {method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({never_email: !!(document.getElementById('rm-never') || {}).checked})});
+  if (btn) btn.disabled = false;
+  if (!res || !res.success) { showToast(failMsg(res, 'Couldn\'t remove them.'), 'error'); return; }
+  closeInboxDialog();
+  showToast(res.message, 'success');
+  contactsChanged();
+}
+
+async function restoreContact(id) {
+  const res = await api('/api/prospects/' + encodeURIComponent(id) + '/restore', {method: 'POST'});
+  if (!res || !res.success) { showToast(failMsg(res, 'Couldn\'t bring them back.'), 'error'); return; }
+  showToast(res.message, 'success');
+  contactsChanged();
+}
+
+// Redraw whatever shows contacts now: a company's card, a person, or People.
+function contactsChanged() {
+  if (typeof companyDrill !== 'undefined' && companyDrill && _companyIndex >= 0 && currentTab === 'companies') {
+    showCompanyContacts(_companyIndex);
+  } else if (currentTab === 'person' && typeof loadPerson === 'function') {
+    loadPerson();
+  } else {
+    loadProspects();
+  }
 }
 
 // Why someone is opted out, and undoing it. Sellbird never moves anyone off
@@ -5048,6 +5185,9 @@ function numbersHtml(d) {
     '<div class="secs one">' +
       '<section class="sec"><h2>Over time <span class="h-right series-btns" id="num-series" role="group" aria-label="Series">' + numSeriesButtons() + '</span></h2>' +
         '<div class="chart-pad">' + chartHtml('num-chart', numChartSpec(d)) + '</div></section>' +
+      (d.opens && d.opens.tracked ? '<section class="sec"><h2>Opens <span class="h-right">Tracked emails sent in ' + rangeWords(d.range) + '</span></h2>' +
+        '<div class="pad"><p class="t"><b>' + Math.round(100 * d.opens.opened / d.opens.tracked) + '%</b> opened · ' +
+        num(d.opens.opened) + ' of ' + num(d.opens.tracked) + '</p><p class="cal-hint">A hint, not a fact: Apple Mail opens every email, Outlook often blocks the picture.</p></div></section>' : '') +
       '<section class="sec"><h2>From found to meeting <span class="h-right">The people found in ' + rangeWords(d.range) + '</span></h2>' +
         '<div class="pad">' + funnel + '</div></section>' +
       '<section class="sec"><h2>Breakdown <span class="h-right"><span class="seg" role="group" aria-label="Break down by">' +
@@ -6160,6 +6300,8 @@ function limitsHtml(d) {
         d.follow_ups && d.sequence_length > 1 ? escHtml(String(d.sequence_length)) + ' emails' : 'Off') +
       le('send_to_risky', 'Catch-all addresses', 'Addresses that cannot be confirmed either way. <code>channels.email.send_to_risky</code>',
         d.send_to_risky ? 'Sent to' : 'Not sent to') +
+      le('track_opens', 'Track opens', trackSub(d.tracking || {}),
+        (d.tracking || {}).enabled ? 'On' : 'Off') +
       '<p class="w-f">Press <b>Edit</b> to change one. Sellbird saves it to ' + file + ' (keeping a backup) and uses it from its next cycle. ' +
       'Only you can change these: your agent can\'t.</p></div></section>' +
     (t ? '<section class="sec"><h2>Text limits</h2><div class="w">' +
@@ -6170,6 +6312,16 @@ function limitsHtml(d) {
         t.reply_to_inbound ? 'Allowed' : 'Needs a recorded yes') +
       '<p class="w-f">Texting itself is turned on under <b>Texting and consent</b>. The consent rules cannot be turned off.</p></div></section>' : '') +
     '</div>';
+}
+
+// Open tracking (sellbird/tracking.py, track_server/): what the row says.
+function trackSub(tr) {
+  let s = 'A 1x1 picture from your own tracking server shows when an email was opened. A hint, not a fact: ' +
+    'Apple Mail opens everything, Outlook often blocks pictures. <code>channels.email.tracking</code>';
+  if (tr.url) s += '<br>Server: ' + escHtml(tr.url);
+  if (tr.enabled && !tr.secret_set) s += '<br><span class="t-waiting">TRACK_SECRET isn\'t in .env, so opens can\'t be read back.</span>';
+  else if (tr.problem) s += '<br><span class="t-waiting">' + escHtml(tr.problem) + '</span>';
+  return s;
 }
 
 // ── Changing a limit (sellbird/limits.py) ──
@@ -6229,6 +6381,14 @@ function limitEditor(key) {
     }
     case 'send_to_risky': return limCheck('lim-on', 'Send to catch-all addresses', !!d.send_to_risky,
       'These companies accept mail to any address, so it can\'t be confirmed. More of them bounce.');
+    case 'track_opens': {
+      const tr = d.tracking || {};
+      return limCheck('lim-on', 'Track opens', !!tr.enabled,
+          'Every email Sellbird sends carries the picture, which makes it HTML. Best turned on after warmup.') +
+        '<div class="lim-grid">' + limField('lim-url', 'Tracking server address', 'url', tr.url || '',
+          'placeholder="https://t.example.com" spellcheck="false"') + '</div>' +
+        '<p class="s">Set up the server from the <code>track_server</code> folder (its README), and put TRACK_SECRET in .env.</p>';
+    }
     case 'text_quiet_hours': return '<div class="lim-grid">' + limField('lim-start', 'From', 'time', t.quiet_start) + limField('lim-end', 'To', 'time', t.quiet_end) + '</div>';
     case 'reply_to_inbound': return limCheck('lim-on', 'Allow replies to people who text you first', !!t.reply_to_inbound,
       'Off: a yes has to be recorded by hand before any reply goes out.');
@@ -6269,6 +6429,7 @@ async function limitSave(key) {
   else if (key === 'quiet_hours') value = {start: v('lim-start'), end: v('lim-end'), timezone: v('lim-tz')};
   else if (key === 'text_quiet_hours') value = {start: v('lim-start'), end: v('lim-end')};
   else if (key === 'send_to_risky' || key === 'reply_to_inbound') value = on('lim-on');
+  else if (key === 'track_opens') value = {on: on('lim-on'), url: v('lim-url')};
   else if (key === 'follow_ups') {
     const n = parseInt(v('lim-len'), 10) || 1;
     const days = [];
@@ -6470,7 +6631,9 @@ function personHtml(d) {
       const e = it.email;
       return '<div class="thread-email"><div class="te-head">' + icon('campaigns') +
         '<b>' + (e.kind === 'reply' ? 'Reply' : 'Email ' + escHtml(String(e.step))) + '</b><span>' + escHtml(e.subject) + '</span>' +
-        badge(e.status) + '<span class="te-when">' + relTime(it.ts) + '</span></div>' +
+        badge(e.status) + (e.status === 'sent' && e.track_id ? '<span class="te-when">' +
+          (e.open_count ? 'Opened ' + escHtml(relTime(e.last_opened_at || e.first_opened_at)) + (e.open_count > 1 ? ' · ' + e.open_count + '×' : '') : 'Not opened yet') +
+          '</span>' : '') + '<span class="te-when">' + relTime(it.ts) + '</span></div>' +
         '<div class="te-body">' + mailBody(e.body) + '</div></div>';
     }
     const m = it.msg, sent = m.sender !== 'prospect';
@@ -6509,7 +6672,11 @@ function personHtml(d) {
       '<p>' + escHtml([p.title, p.company].filter(Boolean).join(', ')) + '</p>' +
       '<p class="reach">' + [p.email ? escHtml(p.email) + emailTag(p) : '', p.phone ? escHtml(p.phone) : ''].filter(Boolean).join(' · ') + '</p></div>' +
       '<div class="tags"><span class="tag' + (STAGE_TONES[stage] ? ' ' + STAGE_TONES[stage] : '') + '">' + escHtml(stageNames()[stage]) + '</span>' +
-      '<span class="tag">' + escHtml(sourceName(sourceOf(p))) + '</span>' + badge(p.status) + '</div></div>' +
+      '<span class="tag">' + escHtml(sourceName(sourceOf(p))) + '</span>' + badge(p.status) +
+      (p.status === 'removed'
+        ? '<button type="button" class="btn btn-secondary btn-sm" onclick="restoreContact(' + jsq(p.id) + ')">Restore</button>'
+        : '<button type="button" class="btn btn-ghost btn-sm" onclick="removeContactOpen(' + jsq(p.id) + ')">Remove</button>') +
+      '</div></div>' +
     (d.suppressed ? '<div class="banner bad">' + icon('alert') + '<div><b>Never emailed</b><p>' +
       escHtml(own(NEVER_WORDS, d.suppressed) || d.suppressed) + '. See Set up, Opt-outs and bounces.</p></div></div>' : '') +
     '<div class="secs">' +

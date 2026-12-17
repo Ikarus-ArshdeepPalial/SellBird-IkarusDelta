@@ -242,6 +242,7 @@ class GmailProvider(MailProvider):
         thread_ref: str = "",
         in_reply_to: str = "",
         headers=(),
+        pixel_url: str = "",
     ) -> SendResult:
         try:
             sig = load_signature(self.config)
@@ -257,7 +258,7 @@ class GmailProvider(MailProvider):
         if in_reply_to:
             msg["In-Reply-To"] = in_reply_to
             msg["References"] = in_reply_to
-        set_body(msg, body, sig)
+        set_body(msg, body, sig, pixel_url)
 
         raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
         payload: dict = {"raw": raw}

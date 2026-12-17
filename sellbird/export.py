@@ -51,6 +51,8 @@ async def collect_prospects(
         # preserves legacy NULL statuses; only known opt-outs are suppressed.
         where.append("status IS NOT ?")
         params.append("opted_out")
+        where.append("status IS NOT ?")   # contacts you removed
+        params.append("removed")
         wanted = email_statuses if email_statuses is not None else DEFAULT_EMAIL_STATUSES
         if wanted:
             placeholders = ",".join("?" for _ in wanted)

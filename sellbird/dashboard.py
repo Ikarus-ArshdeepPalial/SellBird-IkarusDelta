@@ -1218,7 +1218,8 @@ async def get_companies():
     """Companies with contact counts, fit score and register status, best fit first."""
     rows = await query_db("""
         SELECT c.*,
-            (SELECT COUNT(*) FROM prospects p WHERE p.company_id = c.id) as contact_count
+            (SELECT COUNT(*) FROM prospects p WHERE p.company_id = c.id
+             AND COALESCE(p.status, '') != 'removed') as contact_count
         FROM companies c ORDER BY c.created_at DESC
     """)
     try:
@@ -1337,7 +1338,9 @@ async def get_company_profile(company_id: str):
 async def get_company_contacts(company_id: str):
     """Get all contacts for a specific company."""
     rows = await query_db(
-        "SELECT * FROM prospects WHERE company_id = ? ORDER BY score DESC",
+        # Contacts you removed come last; the card shows them under "Removed".
+        "SELECT * FROM prospects WHERE company_id = ? "
+        "ORDER BY CASE WHEN COALESCE(status, '') = 'removed' THEN 1 ELSE 0 END, score DESC",
         (company_id,),
     )
     return rows
@@ -1646,7 +1649,8 @@ async def get_stats():
     """Pipeline overview stats."""
     try:
         prospects = await query_db(
-            "SELECT status, COUNT(*) as count FROM prospects GROUP BY status"
+            "SELECT status, COUNT(*) as count FROM prospects "
+            "WHERE COALESCE(status, '') != 'removed' GROUP BY status"
         )
         prospect_total = sum(r["count"] for r in prospects)
         prospect_map = {r["status"]: r["count"] for r in prospects}
@@ -1814,11 +1818,14 @@ async def get_usage():
 
 
 @app.get("/api/prospects")
-async def get_prospects():
+async def get_prospects(removed: int = 0):
     # People at a company you skipped come last (the list shows them under "Skipped").
+    # Contacts you removed are left out; ?removed=1 lists only them.
+    which = "=" if removed else "!="
     rows = await query_db(
         "SELECT p.*, CASE WHEN COALESCE(c.pick_status, '') = 'skipped' THEN 1 ELSE 0 END AS company_skipped "
         "FROM prospects p LEFT JOIN companies c ON c.id = p.company_id "
+        f"WHERE COALESCE(p.status, '') {which} 'removed' "
         "ORDER BY company_skipped, p.created_at DESC LIMIT 200")
     # Someone whose opt-out was undone keeps a way to see what happened.
     undone = {r["pid"] for r in await query_db(
@@ -2027,6 +2034,44 @@ async def add_contact_route(request: Request):
     except contacts.ContactError as e:
         return JSONResponse({"success": False, "message": f"{e}."}, status_code=400)
     return {"success": True, **result}
+
+
+@app.post("/api/prospects/{prospect_id}/remove")
+async def remove_contact(prospect_id: str, request: Request):
+    """Remove a contact: {"never_email": bool}. Hidden from lists, unsent
+    emails cancelled, kept so Sellbird doesn't add them again. Restore undoes it."""
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    never = bool((body or {}).get("never_email"))
+    ok, why, cancelled = await state.remove_prospect(prospect_id, never_email=never)
+    if not ok:
+        return _refuse(why, 404 if why == "No such person." else 409)
+    await state.log_action(action_type="contact_removed", agent="you",
+                           details={"prospect_id": prospect_id, "cancelled": cancelled, "never_email": never})
+    msg = "Removed."
+    if cancelled:
+        msg += f" {cancelled} unsent email{'s' if cancelled != 1 else ''} cancelled."
+    if never:
+        msg += " Their address is on the never-email list."
+    return {"success": True, "message": msg, "cancelled": cancelled}
+
+
+@app.post("/api/prospects/{prospect_id}/restore")
+async def restore_contact(prospect_id: str):
+    """Bring a removed contact back; the emails the removal cancelled wait
+    for approval again."""
+    state = _state()
+    await state.init_db()
+    ok, why, back = await state.restore_prospect(prospect_id)
+    if not ok:
+        return _refuse(why, 404 if why == "No such person." else 409)
+    await state.log_action(action_type="contact_restored", agent="you",
+                           details={"prospect_id": prospect_id, "emails": back})
+    msg = "Restored."
+    if back:
+        msg += f" {back} email{'s' if back != 1 else ''} wait{'' if back != 1 else 's'} for your approval again."
+    return {"success": True, "message": msg, "emails": back}
 
 
 @app.post("/api/prospects/{prospect_id}/email")
@@ -2996,6 +3041,9 @@ async def get_limits():
         "sequence_length": config.writer.sequence_length,
         "follow_up_days": [_fud(config.writer.follow_up_days, n) for n in range(2, config.writer.sequence_length + 1)],
         "follow_up_days_set": bool(config.writer.follow_up_days),
+        "tracking": {"enabled": bool(email.tracking.enabled), "url": email.tracking.url,
+                     "secret_set": bool(os.getenv("TRACK_SECRET", "").strip()),
+                     "problem": await state.get_setting("tracking_problem") or ""},
         "quiet_hours": {"start": usage.quiet_hours.start, "end": usage.quiet_hours.end,
                         "timezone": usage.quiet_hours.timezone},
         "send_window": ({"start": window.start, "end": window.end,
@@ -3359,6 +3407,53 @@ async def outbox_approve(item_id: str):
         return {"success": bool(n)}
     except Exception as e:
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
+
+
+@app.post("/api/outbox/{item_id}/resend")
+async def outbox_resend(item_id: str, request: Request):
+    """Send a failed email again: it waits for your approval, then goes out
+    at the time you chose (or as soon as your limits allow), inside your
+    sending hours and daily limit. Its cancelled follow-ups come back too."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    raw = str((body or {}).get("send_at") or "").strip()
+    now = datetime.now(timezone.utc)
+    when = now
+    if raw:
+        try:
+            when = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return _refuse("That time isn't one Sellbird can read.", 400)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        if when > now + timedelta(days=365):
+            return _refuse("Pick a time within the next year.", 400)
+        when = max(when, now)
+    state = _state()
+    await state.init_db()
+    item = await state.get_outbox_item(item_id)
+    was = str((item or {}).get("error") or "")
+    ok, why, revived = await state.resend_outbox_item(
+        item_id, when.astimezone(timezone.utc).replace(tzinfo=None).isoformat())
+    if not ok:
+        return _refuse(why)
+    await state.log_action(action_type="outbox_resend", agent="you",
+                           details={"outbox_id": item_id, "follow_ups": revived})
+    msg = "It waits for your approval in Waiting for you"
+    msg += (", then goes out at the time you chose." if raw and when > now + timedelta(minutes=1)
+            else ", then goes out as soon as your sending hours and daily limit allow.")
+    if revived:
+        msg += f" {revived} follow-up{'s' if revived != 1 else ''} came back with it."
+    try:
+        from sellbird.config import load_config
+        if "'risky'" in was and not load_config(str(_resolve_config_file())).channels.email.send_to_risky:
+            msg += (" It failed because the address is catch-all: turn on Catch-all addresses "
+                    "in Limits and rules first, or it fails again.")
+    except Exception:
+        pass
+    return {"success": True, "message": msg, "follow_ups": revived}
 
 
 async def _edit_problem(state, item: dict, subject: str, text: str) -> tuple[str, str]:
@@ -4385,11 +4480,18 @@ async def get_numbers(days: int = 30, tz: int = 0, campaign: str = ""):
         box_reply = {r["mailbox_id"]: r["n"] for r in await query_db(
             "SELECT mailbox_id, COUNT(*) AS n FROM conversations WHERE date(created_at, ?) >= ? "
             "GROUP BY mailbox_id", (shift, start))}
+        # Opens (sellbird/tracking.py): only emails that carried the picture count.
+        oextra, oargs = ("AND campaign_id = ?", (campaign,)) if campaign else ("", ())
+        orow = (await query_db(
+            "SELECT COUNT(*) AS tracked, SUM(CASE WHEN open_count > 0 THEN 1 ELSE 0 END) AS opened "
+            "FROM outbox WHERE status = 'sent' AND COALESCE(track_id, '') != '' "
+            f"AND date(sent_at, ?) >= ? {oextra}", (shift, start, *oargs)) or [{}])[0]
+        opens = {"tracked": int(orow.get("tracked") or 0), "opened": int(orow.get("opened") or 0)}
         by_inbox = [{"id": b["id"], "name": b["address"], "sent": box_sent.get(b["id"], 0),
                      "replies": box_reply.get(b["id"], 0)} for b in boxes]
         return {"days": labels, "range": days if days > 0 else 0, "has_previous": prev is not None,
                 "campaign": campaign, "series": series, "funnel": funnel,
-                "by_campaign": by_campaign, "by_inbox": by_inbox,
+                "by_campaign": by_campaign, "by_inbox": by_inbox, "opens": opens,
                 "campaigns": [{"id": c["id"], "name": c.get("name") or "Untitled campaign"} for c in camps]}
     except Exception as e:
         return {"error": str(e)}
