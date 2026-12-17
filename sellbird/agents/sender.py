@@ -275,6 +275,35 @@ class Sender:
                 return True
         return False
 
+    async def _follow_up_thread(self, item: dict, provider,
+                                mailbox_id: str = "") -> tuple[str, str, str]:
+        """(subject, thread_ref, in_reply_to) to send ``item`` with. A
+        follow-up answers the step before it, once that one is sent, so it
+        lands in the same thread: "Re: " and that email's subject, and its
+        Message-ID in In-Reply-To/References. Gmail also gets the threadId,
+        when it left from the same inbox. Anything else goes as it is."""
+        subject = item["subject"]
+        thread_ref = item.get("thread_ref", "") or ""
+        in_reply_to = item.get("in_reply_to", "") or ""
+        if item.get("kind") != "sequence" or int(item.get("step") or 1) < 2 or in_reply_to:
+            return subject, thread_ref, in_reply_to
+        try:
+            earlier = await self.state.get_previous_step(item)
+        except Exception as e:
+            logger.debug(f"Sender: no thread for follow-up: {e}")
+            earlier = None
+        if not earlier or earlier.get("status") != "sent" or not earlier.get("message_id"):
+            return subject, thread_ref, in_reply_to
+        root = re.sub(r"^(\s*re:\s*)+", "", earlier.get("subject") or "", flags=re.I).strip()
+        if root:
+            subject = f"Re: {root}"
+        in_reply_to = earlier.get("message_id") or ""
+        same_inbox = (earlier.get("mailbox_id") or "") == (mailbox_id or "")
+        if (getattr(provider, "name", "") == "gmail" and same_inbox
+                and (earlier.get("provider") or "gmail") == "gmail"):
+            thread_ref = earlier.get("thread_ref") or ""
+        return subject, thread_ref, in_reply_to
+
     async def _outside_window(self, item: dict, zone: str, window) -> bool:
         """Move a cold email that isn't in its send window to the window's
         next opening. True when it was moved and must wait."""
@@ -1188,11 +1217,13 @@ class Sender:
                                                     error=f"held: {NO_HEADERS_HOLD}")
                 continue
             extra = {"headers": headers} if headers else {}
+            subject, thread_ref, in_reply_to = await self._follow_up_thread(
+                item, provider, inbox.id if inbox is not None else "")
             try:
                 result = await provider.send_email(
-                    item["to_email"], item["subject"], body,
-                    thread_ref=item.get("thread_ref", ""),
-                    in_reply_to=item.get("in_reply_to", ""),
+                    item["to_email"], subject, body,
+                    thread_ref=thread_ref,
+                    in_reply_to=in_reply_to,
                     **extra,
                 )
             except Exception as e:
@@ -1234,7 +1265,7 @@ class Sender:
             # A note that the check moved it back no longer applies.
             note = {"error": ""} if (item.get("error") or "").startswith(MOVED_BACK_PREFIXES) else {}
             await self.state.update_outbox_item(
-                item["id"], status="sent", sent_at=now_iso, body=body,
+                item["id"], status="sent", sent_at=now_iso, body=body, subject=subject,
                 message_id=result.message_id, thread_ref=result.thread_ref, **note,
                 **note_inbox,
             )

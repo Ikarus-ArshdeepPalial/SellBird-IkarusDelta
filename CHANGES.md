@@ -478,3 +478,11 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
   schema.org sameAs; never a person's profile or share button), "Doesn't exist" once the homepage was read and
   links none, "Not found yet" before that. Migration v26 (`linkedin_url`, `linkedin_checked_at`);
   `collectors/profile.company_linkedin`. Sellbird never opens LinkedIn itself.
+
+## Built: follow-ups in the same thread
+
+- A follow-up now answers the email before it: subject "Re: <first subject>", `In-Reply-To`/`References` set to
+  that email's Message-ID, and on Gmail the same `threadId` when it leaves from the same inbox. Decided at send
+  time (`Sender._follow_up_thread`), so the Outbox still shows the subject the Writer wrote until it's sent; the
+  sent record keeps the subject that went out. Microsoft 365 gets the subject and sends as a new message.
+- `tests/test_follow_up_thread.py`.
