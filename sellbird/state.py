@@ -50,6 +50,9 @@ HAND_SENT_REASON = "sent_by_hand"
 # never sends it, and its follow-ups wait until it shows up in Sent
 # (sellbird.sent_sync).
 BY_YOU = "by_you"
+# Outbox status: handed to your own Cloudflare server, which sends it while this
+# computer is off (sellbird.cloud_send).
+CLOUD = "cloud"
 # Set when you undo someone's opt-out: Sellbird's first reply to them after
 # that waits for your approval, even on autopilot. Cleared once it has.
 REVIEW_NEXT_REPLY_KEY = "review_next_reply:"
@@ -760,6 +763,14 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE outbox ADD COLUMN sent_by TEXT DEFAULT '';
     """,
+    # v32: cloud_ref is set while the cloud sender may hold a copy of this
+    # email; nothing else may send it until that is settled. cloud_at: when
+    # the server said it has it.
+    """
+    ALTER TABLE outbox ADD COLUMN cloud_ref TEXT DEFAULT '';
+    ALTER TABLE outbox ADD COLUMN cloud_at TEXT DEFAULT '';
+    CREATE INDEX IF NOT EXISTS idx_outbox_cloud ON outbox(cloud_ref) WHERE cloud_ref != '';
+    """,
 ]
 
 
@@ -1055,7 +1066,7 @@ class StateManager:
             if status == "skipped":
                 cursor = await db.execute(
                     f"UPDATE outbox SET status = 'cancelled', error = ?, updated_at = ? "
-                    f"WHERE status IN ('pending_review', 'approved', 'by_you') AND prospect_id IN "
+                    f"WHERE status IN ('pending_review', 'approved', 'by_you', 'cloud') AND prospect_id IN "
                     f"(SELECT id FROM prospects WHERE company_id IN ({marks}))",
                     (PICK_SKIP_REASON, now, *ids))
                 out["drafts_cancelled"] = cursor.rowcount or 0
@@ -2191,7 +2202,7 @@ class StateManager:
         async with self._connect() as db:
             cursor = await db.execute(
                 """UPDATE outbox SET to_email = ?, status = 'pending_review', updated_at = ?
-                   WHERE prospect_id = ? AND status IN ('pending_review', 'approved', 'by_you')""",
+                   WHERE prospect_id = ? AND status IN ('pending_review', 'approved', 'by_you', 'cloud')""",
                 (_norm(email), _utcnow().isoformat(), prospect_id))
             await db.commit()
             return cursor.rowcount or 0
@@ -2316,7 +2327,7 @@ class StateManager:
             where.append("status = ?")
             params.append(status)
         if due_before:
-            where.append("(send_at IS NULL OR send_at <= ?)")
+            where.append("(send_at IS NULL OR send_at <= ?) AND COALESCE(cloud_ref, '') = ''")
             params.append(due_before)
         if exclude_kind:
             where.append("(kind IS NULL OR kind != ?)")
@@ -2329,7 +2340,7 @@ class StateManager:
                 "SELECT 1 FROM outbox p WHERE p.prospect_id = o.prospect_id "
                 "AND p.campaign_id = o.campaign_id AND p.kind = 'sequence' "
                 "AND p.step = o.step - 1 "
-                "AND p.status IN ('pending_review', 'approved', 'sending', 'by_you')))")
+                "AND p.status IN ('pending_review', 'approved', 'sending', 'by_you', 'cloud')))")
         sql = "SELECT * FROM outbox o"
         if where:
             sql += " WHERE " + " AND ".join(where)
@@ -2398,7 +2409,7 @@ class StateManager:
                "SELECT 1 FROM outbox p WHERE p.prospect_id = o.prospect_id "
                "AND p.campaign_id = o.campaign_id AND p.kind = 'sequence' "
                "AND p.step = o.step - 1 "
-               "AND p.status IN ('pending_review', 'approved', 'sending', 'by_you')))")
+               "AND p.status IN ('pending_review', 'approved', 'sending', 'by_you', 'cloud')))")
         if stored_verdicts:
             # A verdict is stored as JSON under prefix + the lower-cased
             # address, with the facts it was decided on and when.
@@ -2464,7 +2475,7 @@ class StateManager:
         async with self._connect() as db:
             cursor = await db.execute(
                 "UPDATE outbox SET status = ?, approved_by = '', error = '', updated_at = ? "
-                "WHERE id = ? AND kind = 'sequence' AND status IN (?, ?)",
+                "WHERE id = ? AND kind = 'sequence' AND status IN (?, ?) AND COALESCE(cloud_ref, '') = ''",
                 (BY_YOU if on else "pending_review", _utcnow().isoformat(), item_id, *was))
             await db.commit()
             return cursor.rowcount
@@ -2533,6 +2544,63 @@ class StateManager:
                     return convo
         return None
 
+    # ── Emails your Cloudflare server sends (sellbird.cloud_send) ──
+
+    async def hand_to_cloud(self, item_id: str, ref: str, *, send_at: str, mailbox_id: str) -> bool:
+        """approved → cloud, atomically. From now on this computer won't send
+        it, until settle_cloud says what became of it there."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE outbox SET status = 'cloud', cloud_ref = ?, cloud_at = '', send_at = ?, mailbox_id = ?, "
+                "error = '', updated_at = ? WHERE id = ? AND status = 'approved' AND COALESCE(cloud_ref, '') = ''",
+                (ref, send_at, mailbox_id, _utcnow().isoformat(), item_id))
+            await db.commit()
+            return cursor.rowcount == 1
+
+    async def cloud_accepted(self, item_id: str, ref: str) -> None:
+        async with self._connect() as db:
+            await db.execute("UPDATE outbox SET cloud_at = ? WHERE id = ? AND cloud_ref = ?",
+                             (_utcnow().isoformat(), item_id, ref))
+            await db.commit()
+
+    async def cloud_rows(self) -> list[dict]:
+        """Every email the server may hold, whatever happened to it here since."""
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("SELECT * FROM outbox WHERE cloud_ref != '' ORDER BY send_at") as cursor:
+                return [dict(r) for r in await cursor.fetchall()]
+
+    async def cloud_due_soon(self, within: timedelta = timedelta(minutes=10)) -> bool:
+        """Whether the server may be sending one about now, not yet read back."""
+        async with self._connect() as db:
+            async with db.execute("SELECT 1 FROM outbox WHERE cloud_ref != '' AND send_at <= ? LIMIT 1",
+                                  ((_utcnow() + within).isoformat(),)) as cursor:
+                return await cursor.fetchone() is not None
+
+    async def take_back_from_cloud(self, item_id: str | None = None) -> int:
+        """Want it back: approved here again. It can't go from here until the
+        server has confirmed it won't send it."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE outbox SET status = 'approved', updated_at = ? WHERE status = 'cloud'"
+                + (" AND id = ?" if item_id else ""),
+                (_utcnow().isoformat(), *((item_id,) if item_id else ())))
+            await db.commit()
+            return cursor.rowcount
+
+    async def settle_cloud(self, item_id: str, ref: str, status: str | None, **fields) -> bool:
+        """The server has said what became of it. ``status`` None: it won't go
+        from there, so it's approved here again, or stays as it was changed to."""
+        fields = {k: v for k, v in fields.items() if k in self._OUTBOX_COLUMNS}
+        sets = "".join(f", {k} = ?" for k in fields)
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE outbox SET status = COALESCE(?, CASE WHEN status = 'cloud' THEN 'approved' ELSE status END), "
+                f"cloud_ref = '', cloud_at = '', updated_at = ?{sets} WHERE id = ? AND cloud_ref = ?",
+                (status, _utcnow().isoformat(), *fields.values(), item_id, ref))
+            await db.commit()
+            return cursor.rowcount == 1
+
     async def claim_outbox_item(self, item_id: str) -> bool:
         """Take an approved item for sending: approved → sending, atomically.
 
@@ -2545,7 +2613,7 @@ class StateManager:
             cursor = await db.execute(
                 "UPDATE outbox SET status = 'sending', updated_at = ? "
                 "WHERE id = ? AND status = 'approved' "
-                "AND (send_at IS NULL OR send_at <= ?)",
+                "AND (send_at IS NULL OR send_at <= ?) AND COALESCE(cloud_ref, '') = ''",
                 (now, item_id, now),
             )
             await db.commit()
@@ -2608,10 +2676,11 @@ class StateManager:
             try:
                 async with db.execute(
                     "SELECT COUNT(*) FROM outbox WHERE prospect_id = ? AND kind = 'sequence' "
-                    "AND status IN ('sending', 'sent', 'by_you')", (prospect_id,)) as cursor:
+                    "AND status IN ('sending', 'sent', 'by_you', 'cloud')", (prospect_id,)) as cursor:
                     if (await cursor.fetchone())[0]:
                         await db.rollback()
-                        return "an email to them has already gone out, or you're sending it yourself"
+                        return ("an email to them has already gone out, or you're sending it yourself, "
+                                "or it's set to go without this computer")
                 async with db.execute("SELECT status FROM prospects WHERE id = ?", (prospect_id,)) as cursor:
                     row = await cursor.fetchone()
                 if row is None or row[0] not in ("new", "queued"):
@@ -2674,7 +2743,7 @@ class StateManager:
                 "UPDATE outbox SET status = 'rejected', updated_at = ?, "
                 "error = CASE WHEN substr(COALESCE(error, ''), 1, ?) = ? "
                 "OR substr(COALESCE(error, ''), 1, ?) = ? THEN '' ELSE error END "
-                "WHERE id = ? AND status IN ('pending_review', 'approved', 'by_you')",
+                "WHERE id = ? AND status IN ('pending_review', 'approved', 'by_you', 'cloud')",
                 (_utcnow().isoformat(), len(RECHECK_PREFIX), RECHECK_PREFIX,
                  len(UNKNOWN_HOLD_PREFIX), UNKNOWN_HOLD_PREFIX, item_id),
             )
@@ -2801,7 +2870,7 @@ class StateManager:
         async with self._connect() as db:
             cursor = await db.execute(
                 "UPDATE outbox SET status = 'pending_review', approved_by = '', "
-                "error = ?, updated_at = ? WHERE status = 'approved' "
+                "error = ?, updated_at = ? WHERE status IN ('approved', 'cloud') "
                 "AND approved_by IN ('autopilot', 'earlier')",
                 (AUTOPILOT_OFF_REASON, _utcnow().isoformat()),
             )
@@ -2836,7 +2905,7 @@ class StateManager:
                 "updated_at = ? WHERE id = ? AND status != 'removed'", (now, now, prospect_id))
             cur = await db.execute(
                 "UPDATE outbox SET status = 'cancelled', error = ?, updated_at = ? "
-                "WHERE prospect_id = ? AND status IN ('pending_review', 'approved', 'by_you')",
+                "WHERE prospect_id = ? AND status IN ('pending_review', 'approved', 'by_you', 'cloud')",
                 (self.REMOVED_REASON, now, prospect_id))
             cancelled = cur.rowcount
             await db.commit()
@@ -2874,7 +2943,7 @@ class StateManager:
         async with self._connect() as db:
             cursor = await db.execute(
                 "UPDATE outbox SET status = 'cancelled', error = ?, updated_at = ? "
-                "WHERE prospect_id = ? AND status IN ('pending_review', 'approved', 'by_you')",
+                "WHERE prospect_id = ? AND status IN ('pending_review', 'approved', 'by_you', 'cloud')",
                 (reason, _utcnow().isoformat(), prospect_id),
             )
             await db.commit()
@@ -2900,7 +2969,7 @@ class StateManager:
             )
             cursor = await db.execute(
                 "UPDATE outbox SET status = 'cancelled', error = ?, updated_at = ? "
-                "WHERE kind = 'sequence' AND status IN ('pending_review', 'approved', 'by_you') "
+                "WHERE kind = 'sequence' AND status IN ('pending_review', 'approved', 'by_you', 'cloud') "
                 "AND prospect_id IN (SELECT c.id FROM prospects c, prospects p "
                 f"WHERE p.id = ? AND {_colleagues('p', 'c')})",
                 (f"{COLLEAGUE_REPLIED} ({who})", _utcnow().isoformat(), prospect_id),
@@ -3020,13 +3089,15 @@ class StateManager:
                                       mailbox_id: str | None = None) -> int:
         """Emails sent today (the UTC day, or since `since`, a naive UTC
         ISO time); only one kind ("sequence", "reply") if given, and only
-        from one inbox if `mailbox_id` is given ('' = the main mailbox)."""
+        from one inbox if `mailbox_id` is given ('' = the main mailbox).
+        What the cloud sender will send that day counts too."""
         if since:
-            sql = "SELECT COUNT(*) FROM outbox WHERE status = 'sent' AND sent_at >= ?"
-            params: tuple = (since,)
+            sql = ("SELECT COUNT(*) FROM outbox WHERE ((status = 'sent' AND sent_at >= ?) "
+                   "OR (status = 'cloud' AND send_at < ?))")
+            params: tuple = (since, (datetime.fromisoformat(since) + timedelta(days=1)).isoformat())
         else:
-            sql = ("SELECT COUNT(*) FROM outbox WHERE status = 'sent' "
-                   "AND date(sent_at) = date('now')")
+            sql = ("SELECT COUNT(*) FROM outbox WHERE ((status = 'sent' AND date(sent_at) = date('now')) "
+                   "OR (status = 'cloud' AND date(send_at) <= date('now')))")
             params = ()
         if kind:
             sql += " AND kind = ?"

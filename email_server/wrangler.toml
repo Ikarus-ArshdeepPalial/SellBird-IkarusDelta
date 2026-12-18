@@ -1,0 +1,17 @@
+name = "sellbird-send"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+preview_urls = false
+
+# Looks for due emails once a minute.
+[triggers]
+crons = ["* * * * *"]
+
+# Put the database_id that `npx wrangler d1 create sellbird-send` prints here. Not a secret.
+[[d1_databases]]
+binding = "DB"
+database_name = "sellbird-send"
+database_id = "8499d2cd-6cb1-4b62-b5b3-6b0b03df090e"
+
+# SEND_SECRET is typed in with `npx wrangler secret put`, never written here: README.md.

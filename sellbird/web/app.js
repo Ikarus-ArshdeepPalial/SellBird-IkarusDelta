@@ -129,6 +129,7 @@ const STATUS = {
   rejected:       ['Rejected', 'idle'],
   cancelled:      ['Cancelled', 'idle'],
   by_you:         ['You send it', 'waiting'],
+  cloud:          ['Set to send', 'active'],
   // signals
   proposed:       ['Waiting on you', 'waiting'],
   confirmed:      ['Confirmed', 'good'],
@@ -473,6 +474,9 @@ function actionWords(a) {
     case 'bounce': return 'Email to ' + who + ' bounced';
     case 'sent_by_you': return d.what === 'draft' ? 'You sent email ' + escHtml(String(d.step || 1)) + ' to ' + who + ' yourself'
       : d.what === 'reply' ? 'You answered ' + who + ' yourself' : 'You emailed ' + who + ' yourself · Sellbird\'s emails to them stopped';
+    case 'cloud_handed': return (a.agent === 'agent' ? 'Your agent handed ' : 'You handed ') + n(d.count || 0, 'email', 'emails') + ' to the cloud sender';
+    case 'cloud_on': return 'You set up sending while this computer is off';
+    case 'cloud_off': return 'You turned off sending while this computer is off';
     case 'by_you': return 'You chose to send an email yourself';
     case 'by_you_undone': return 'You gave an email back to Sellbird';
     case 'manual_send': return 'You marked a contact as emailed by hand';
@@ -697,6 +701,7 @@ const SCREENS = {
   controls:      {place: 'setup', parent: 'setup'},
   appsettings:   {place: 'setup', parent: 'setup'},
   access:        {place: 'setup', parent: 'setup'},
+  cloudsend:     {place: 'setup', parent: 'setup'},
   activity:      {place: 'setup', parent: 'setup'},
   events:        {place: 'setup', parent: 'setup'},
   texting:       {place: 'setup', parent: 'setup'},
@@ -894,6 +899,7 @@ function loadCurrentTab() {
     case 'controls': loadSellbirdStatus(); loadLogs(); break;
     case 'appsettings': loadUpdate(); loadClearDataCard(); break;
     case 'access': loadPeople(); break;
+    case 'cloudsend': loadCloud(); break;
   }
 }
 
@@ -2670,13 +2676,18 @@ async function loadOutbox() {
       '<button type="button" class="chip-btn' + (f[0] === _sentShow ? ' on' : '') + '" aria-pressed="' + (f[0] === _sentShow) +
       '" onclick="sentFilter(\'' + f[0] + '\')">' + f[1] + ' <b>' + (sc[f[0]] || 0) + '</b></button>').join('') + '</div>'} : null;
 
-  const mine = data.by_you || [];
+  const mine = data.by_you || [], cloud = data.cloud || [];
   list.innerHTML = '<div class="secs one">' +
     table('Approved and scheduled', data.approved, [
       ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Step', r => r.step], ['Subject', r => r.subject],
       ['From', r => fromCell(r), true, true],
       ['Sends', r => r.status === 'sending' ? badge(r.status) : escHtml(formatDate(r.send_at)), true, true],
-    ], go('See the calendar', "goTab('calendar')")) +
+    ], cloudButton(data.approved) + go('See the calendar', "goTab('calendar')")) +
+    table('Going out even if this PC is off', cloud, [
+      ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Subject', r => r.subject],
+      ['From', r => fromCell(r), true, true], ['Sends', r => formatDate(r.send_at), true],
+      ['', r => '<button type="button" class="btn btn-ghost btn-sm" onclick="cloudTakeBack(' + jsq(r.id) + ')">Take back</button>', false, true],
+    ], '<button type="button" class="btn btn-ghost btn-sm" onclick="cloudTakeBack()">Take all back</button>') + cloudNote(cloud, data.cloud_problem) +
     table('You\'re sending these', mine, [
       ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Step', r => r.step], ['Subject', r => r.subject],
       ['', r => '<a class="btn btn-secondary btn-sm" target="_blank" rel="noopener noreferrer" href="' + safeHref(gmailLink(r)) + '">Open in Gmail</a> ' +
@@ -3473,7 +3484,8 @@ async function outboxApproveAll() {
 
 async function sendingToggle(action) {
   const data = await api('/api/sending/' + action, {method: 'POST'});
-  if (data && data.success) showToast(action === 'pause' ? 'Sending paused.' : 'Sending resumed.', 'success');
+  if (data && data.warning) showToast((action === 'pause' ? 'Paused here, but emails with the cloud sender may still go. ' : 'Resumed here. ') + data.warning, 'error');
+  else if (data && data.success) showToast(action === 'pause' ? 'Sending paused.' : 'Sending resumed.', 'success');
   else showToast(failMsg(data, action === 'pause' ? 'Could not pause sending.' : 'Could not resume sending.'), 'error');
   loadOutbox();
 }
@@ -5706,6 +5718,7 @@ function setupHtml(st, engine, mode, setup) {
       row('settings', 'Sending mode and keys', 'Approval or autopilot, your email provider, and the keys for checking addresses',
           left ? left + ' to finish' : mode ? (auto ? 'Autopilot' : 'Approval') : '', left || auto ? 'wait' : 'good') +
       row('limits', 'Limits and rules', 'The stop button, daily limits, quiet hours, and anything that sends without you', '', '') +
+      (isOwner() ? row('cloudsend', 'Send while this PC is off', 'Your own Cloudflare server sends approved emails from your Gmail at their time', '', '') : '') +
       row('neveremail', 'Opt-outs and bounces', 'Everyone Sellbird will never email again, and why', '', '') + '</div>') +
     sec('su-finding', 'Finding people', '<div class="w">' +
       row('company', 'Your company', 'What you sell, who you sell to, the offer every first email ends with, your address', '', '') +
@@ -5749,7 +5762,7 @@ function setupHtml(st, engine, mode, setup) {
 }
 
 const SETUP_ICONS = {company: 'company', campaigns: 'campaigns', signals: 'signals', discover: 'discover', leads: 'inboxes', mentionsetup: 'message',
-                     inboxes: 'inboxes', settings: 'settings', controls: 'controls', appsettings: 'download', access: 'contacts', activity: 'activity', help: 'help',
+                     inboxes: 'inboxes', settings: 'settings', controls: 'controls', appsettings: 'download', access: 'contacts', cloudsend: 'arrow', activity: 'activity', help: 'help',
                      events: 'arrow', suite: 'sparkle', texting: 'message', records: 'check', neveremail: 'flag',
                      limits: 'alert', agent: 'sparkle'};
 
@@ -6799,7 +6812,8 @@ async function limitSave(key) {
 
 async function limitsToggle(action) {
   const res = await api('/api/sending/' + action, {method: 'POST'});
-  if (res && res.success) showToast(action === 'pause' ? 'Sending paused.' : 'Sending is back on.', 'success');
+  if (res && res.warning) showToast((action === 'pause' ? 'Paused here, but emails with the cloud sender may still go. ' : 'Back on here. ') + res.warning, 'error');
+  else if (res && res.success) showToast(action === 'pause' ? 'Sending paused.' : 'Sending is back on.', 'success');
   else showToast(failMsg(res, action === 'pause' ? 'Could not pause sending.' : 'Could not resume sending.'), 'error');
   loadLimits();
 }

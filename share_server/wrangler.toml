@@ -7,9 +7,9 @@ preview_urls = false      # no second address to lock
 # The four settings (Google key, emails, secret) are typed in with
 # `npx wrangler secret put`, never written here: see README.md.
 
-# Part 2, the tunnel: take the # off these four lines and put in the id that
-# `npx wrangler vpc service create` prints.
-# [[vpc_services]]
-# binding = "SELLBIRD"
-# service_id = "PUT-THE-ID-HERE"
-# remote = true
+# The tunnel (README.md, part 2): the id that
+# `npx wrangler vpc service create` printed. Not a secret.
+[[vpc_services]]
+binding = "SELLBIRD"
+service_id = "01a28953-cfdb-7c12-beec-775d9541441e"
+remote = true

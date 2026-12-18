@@ -49,6 +49,7 @@ API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 SCOPE = "https://www.googleapis.com/auth/gmail.modify"
+SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"
 LOOPBACK_PORT = 8765
 MAX_INBOX_PAGES = 40
 # A full 7-day read runs at least this often, whatever the history says.
@@ -235,6 +236,23 @@ class GmailProvider(MailProvider):
                 raise RuntimeError("Gmail send returned an unreadable response") from e
             return None
 
+    def build_message(self, to_email: str, subject: str, body: str, *, in_reply_to: str = "",
+                      headers=(), pixel_url: str = "", track_link=None) -> EmailMessage:
+        """The finished email, as it leaves. SignatureError when the logo can't be used."""
+        sig = load_signature(self.config)
+        msg = EmailMessage()
+        me = self.identity
+        msg["To"] = to_email
+        msg["From"] = formataddr((me.display_name, me.address)) if me.address else me.display_name
+        msg["Subject"] = subject
+        for name, value in headers:
+            msg[name] = value
+        if in_reply_to:
+            msg["In-Reply-To"] = in_reply_to
+            msg["References"] = in_reply_to
+        set_body(msg, body, sig, pixel_url, track_link)
+        return msg
+
     async def send_email(
         self,
         to_email: str,
@@ -247,21 +265,10 @@ class GmailProvider(MailProvider):
         track_link=None,
     ) -> SendResult:
         try:
-            sig = load_signature(self.config)
+            msg = self.build_message(to_email, subject, body, in_reply_to=in_reply_to, headers=headers,
+                                     pixel_url=pixel_url, track_link=track_link)
         except SignatureError as e:
             return SendResult(ok=False, error=f"signature: {e}"[:300])
-        msg = EmailMessage()
-        me = self.identity
-        msg["To"] = to_email
-        msg["From"] = formataddr((me.display_name, me.address)) if me.address else me.display_name
-        msg["Subject"] = subject
-        for name, value in headers:
-            msg[name] = value
-        if in_reply_to:
-            msg["In-Reply-To"] = in_reply_to
-            msg["References"] = in_reply_to
-        set_body(msg, body, sig, pixel_url, track_link)
-
         raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
         payload: dict = {"raw": raw}
         if thread_ref:
@@ -648,6 +655,11 @@ def authorized_address(access_token: str, transport=None) -> str:
     return (resp.json().get("emailAddress") or "").strip().lower()
 
 
+def _id_token_email(id_token: str) -> str:
+    body = id_token.split(".")[1]
+    return str(json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))["email"]).strip().lower()
+
+
 def _store_authorized(record: dict, access_token: str, *,
                       save: Callable[[dict], None] | None,
                       expected_address: str | None, transport=None) -> bool:
@@ -658,9 +670,12 @@ def _store_authorized(record: dict, access_token: str, *,
 
 def run_auth_flow(client_id: str, client_secret: str, *,
                   save: Callable[[dict], None] | None = None,
-                  expected_address: str | None = None) -> bool:
+                  expected_address: str | None = None, send_only: bool = False) -> bool:
     """One-time OAuth (installed-app loopback). Blocks until the browser
     round-trip completes; stores the refresh token for GmailProvider.
+
+    send_only: permission to send and nothing else, for the cloud sender
+    (sellbird.cloud_send). Give `save` and `expected_address` with it.
 
     `save` takes the token dict instead of the main mailbox's token file;
     with `expected_address`, a sign-in as any other account saves nothing."""
@@ -680,10 +695,11 @@ def run_auth_flow(client_id: str, client_secret: str, *,
         "client_id": client_id,
         "redirect_uri": redirect_uri,
         "response_type": "code",
-        "scope": SCOPE,
+        "scope": f"openid email {SEND_SCOPE}" if send_only else SCOPE,
         "access_type": "offline",
         "prompt": "consent",
         "state": state,
+        **({"login_hint": expected_address} if expected_address and send_only else {}),
     })
 
     result: dict = {}
@@ -743,8 +759,16 @@ def run_auth_flow(client_id: str, client_secret: str, *,
         "scope": data.get("scope", SCOPE),
         "obtained_at": int(time.time()),
     }
-    if not _store_authorized(record, data.get("access_token", ""), save=save,
-                             expected_address=expected_address):
+    if send_only:
+        if SEND_SCOPE not in str(data.get("scope", "")).split():
+            print("  Sending wasn't allowed. Run it again and tick that box.")
+            return False
+        # Straight from Google over HTTPS, so its word for who signed in counts.
+        # Reading the address from Gmail itself needs more than sending.
+        if not save_if_signed_in_as(record, expected_address, lambda: _id_token_email(data.get("id_token", "")), save):
+            return False
+    elif not _store_authorized(record, data.get("access_token", ""), save=save,
+                               expected_address=expected_address):
         return False
     print("  ✓ Gmail authorized." if save else
           f"  ✓ Gmail authorized. Token stored at {current_home().gmail_token_file}")
