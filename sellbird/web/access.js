@@ -110,7 +110,7 @@ async function loadPeople() {
     return;
   }
   el.innerHTML = (_people.problem ? '<div class="notice bad">' + escHtml(_people.problem) + '</div>' : '') +
-    peopleListHtml(_people.people) + peopleAddHtml() + shareHtml();
+    peopleListHtml(_people.people) + shareHtml();
 }
 
 function peopleListHtml(people) {
@@ -123,22 +123,25 @@ function peopleListHtml(people) {
     '<button type="button" class="btn btn-ghost btn-sm" onclick="peopleEmailOpen(' + i + ')">' + (p.email ? 'Change email' : 'Add email') + '</button>' +
     (shareOn() && p.email ? '' : '<button type="button" class="btn btn-ghost btn-sm" onclick="peopleNewLink(' + i + ')">New link</button>') +
     '<button type="button" class="btn btn-ghost btn-sm" onclick="peopleRemoveOpen(' + i + ')">Remove</button></div>').join('');
-  return '<section class="sec"><h2>Who can open Sellbird</h2><div class="w">' +
+  return '<section class="sec"><h2>Who can open Sellbird<span class="access-send">' +
+    (shareOn() ? '<b>' + escHtml(_people.share.address) + '</b><button type="button" class="btn btn-secondary btn-sm" onclick="shareCopy()">Copy</button>' : '') +
+    '<button type="button" class="btn btn-primary btn-sm" onclick="peopleAddOpen()">' + icon('plus') + 'Add someone</button></span></h2><div class="w">' +
     '<div class="row"><span class="who" aria-hidden="true">' + icon('check') + '</span><div class="grow"><p class="t">You</p>' +
       '<p class="s">The main dashboard link</p></div><span class="tag good">Owner</span></div>' + rows + '</div></section>';
 }
 
-function peopleAddHtml() {
-  return '<section class="sec"><h2>Add someone' + (shareOn() ? '<span class="access-send">Send them: <b>' + escHtml(_people.share.address) + '</b> <button type="button" class="btn btn-secondary btn-sm" onclick="shareCopy()">Copy</button></span>' : '') + '</h2><div class="pad"><form class="access-add" onsubmit="peopleAdd();return false" novalidate autocomplete="off">' +
+function peopleAddOpen() {
+  inboxDialog(inboxDialogHead('Add someone') + '<div class="modal-body"><form class="dlg-form" onsubmit="peopleAdd();return false" novalidate autocomplete="off">' +
     '<label class="form-group"><span class="form-label">Name</span><input class="form-input" id="access-name" maxlength="60" autocomplete="off"></label>' +
     '<label class="form-group"><span class="form-label">Their company Google email</span><input class="form-input" id="access-email" type="email" maxlength="254" autocomplete="off"></label>' +
     '<label class="form-group"><span class="form-label">Access</span><select class="form-input" id="access-role">' +
       '<option value="member">View only</option><option value="head">Full access</option></select></label>' +
-    '<button type="submit" class="btn btn-primary" id="access-go">Add</button></form>' +
-    '<p class="muted"><b>View only</b> sees people, companies, emails, replies and numbers. It can\'t change, approve or send anything, or open Set up.</p>' +
-    '<p class="muted"><b>Full access</b> does everything you can, except add people and clear the data.</p>' +
-    (shareOn() ? '<p class="muted">The address is the same for everyone. They open it and sign in with Google using the email you added. To open it from elsewhere yourself, add yourself too.</p>'
-      : '<p class="muted">Links open on this computer only, until Open from anywhere is turned on in Developer settings below.</p>') + '</div></section>';
+    '<p class="dlg-text"><b>View only</b> sees people, companies, emails, replies and numbers. It can\'t change, approve or send anything, or open Set up.</p>' +
+    '<p class="dlg-text"><b>Full access</b> does everything you can, except add people and clear the data.</p>' +
+    (shareOn() ? '' : '<p class="dlg-text">They can only open Sellbird on this computer, until Open from anywhere is turned on in Developer settings.</p>') +
+    '<div class="form-actions dlg-actions"><button type="submit" class="btn btn-primary btn-sm" id="access-go">Add</button>' +
+    '<button type="button" class="btn btn-ghost btn-sm" onclick="closeInboxDialog()">Cancel</button></div></form></div>');
+  document.getElementById('access-name').focus();
 }
 
 // ── Open from anywhere (sellbird/sharing.py): set once, by whoever set up the address ──
@@ -193,8 +196,7 @@ async function peopleAdd() {
   const email = document.getElementById('access-email').value.trim();
   const r = await peopleCall('', 'POST', {name: typed, role, email});
   if (r) { if (shareOn() && email) peopleTell(r.person, email); else peopleLink(r); return; }
-  const again = document.getElementById('access-name');
-  if (again) { again.value = typed; document.getElementById('access-email').value = email; document.getElementById('access-role').value = role; }
+  go.disabled = false;     // the window stays open with what they typed
 }
 
 async function peopleRole(i, role) {
