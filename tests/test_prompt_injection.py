@@ -430,7 +430,7 @@ def test_dashboard_approve_all_says_what_it_left(client):
                        "send_at, error) VALUES (?, 'p1', 'reply', 1, 'a@x.test', 's', 'b', 'pending_review', "
                        "'2026-10-20T09:00:00', ?)", (oid, err))
     db.close()
-    assert client.post("/api/outbox/approve-all").json() == {"success": True, "approved": 1, "held": 1}
+    assert client.post("/api/outbox/approve-all").json() == {"success": True, "approved": 1, "cold_ids": [], "held": 1}
 
 
 # ── training on a website ──
