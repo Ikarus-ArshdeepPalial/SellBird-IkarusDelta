@@ -503,8 +503,8 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
 ## Built: Send again for failed emails
 
 - Outbound → Waiting for you → Didn't send: **Send again** on a failed email (not one that may have gone out).
-  It goes back to Waiting for you unchanged, at "as soon as allowed" or a time you pick; once approved it
-  sends inside the sending hours, daily limit and warmup ramp. Follow-ups cancelled because it wasn't sent
+  The dialog shows the email; confirming approves it and puts it in Approved and scheduled, at "as soon as
+  allowed" or a time you pick. It sends inside the sending hours, daily limit and warmup ramp. Follow-ups cancelled because it wasn't sent
   come back, timed from when it actually goes out (`Sender._follow_up_order`). A catch-all failure reminds
   you to turn on Catch-all addresses first.
 - `POST /api/outbox/{id}/resend` (not open to the agent), `state.resend_outbox_item`.
@@ -520,3 +520,19 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
   removal cancelled wait for approval again. `removed` is a stop status at send time too.
 - `POST /api/prospects/{id}/remove` and `/restore` (not open to the agent), `state.remove_prospect`,
   `state.restore_prospect`. `tests/test_remove_contact.py`.
+
+## Built: a removed inbox's email isn't lost, and choosing the inbox
+
+- Remove an extra inbox and connect the **same address as the main mailbox**: its waiting emails, follow-ups and
+  replies now leave from the main mailbox, in the same threads, and its sent count carries over
+  (`Inboxes.aliases`, worked out each cycle; nothing is rewritten). Connecting it again as an extra inbox already
+  worked. A different address never takes over a started thread.
+- **Send again** also shows on emails cancelled with "its inbox was removed". It works once that address is
+  connected again, and brings the follow-ups cancelled for the same reason back as they were (approved ones stay approved).
+  It's refused for a sequence email to someone who already replied, and warns about a second answer.
+- Removing an inbox says how many emails are waiting on it.
+- **From** on every waiting email. A first email can be given another inbox (`POST /api/outbox/{id}/inbox`, not
+  open to the agent); its follow-ups go with it. Caps, warmup, pauses and the campaign's inboxes still apply.
+  Migration v29 (`outbox.inbox_chosen`): an inbox you chose is never swapped; if it's removed or paused the email
+  waits and Approved and scheduled says why.
+- `tests/test_inbox_choice.py`.

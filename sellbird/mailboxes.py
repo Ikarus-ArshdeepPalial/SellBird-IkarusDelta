@@ -39,7 +39,7 @@ import aiosqlite
 from sellbird.config import WarmupConfig, cold_daily_cap
 from sellbird.integrations.mail_provider import MailIdentity, MailProvider, identity_from_config
 from sellbird.secrets import SecretStore, SecretStoreUnavailable
-from sellbird.state import StateManager, _new_id, _norm
+from sellbird.state import INBOX_REMOVED, StateManager, _new_id, _norm, _utcnow
 
 logger = logging.getLogger("sellbird.mailboxes")
 
@@ -315,6 +315,41 @@ class MailboxStore(StateManager):
                 (mailbox_id, campaign_id or "", prospect_id, *_UNSENT))
             await db.commit()
 
+    async def choose_inbox(self, item: dict, mailbox_id: str) -> bool:
+        """The user's choice of inbox for a first email and its follow-ups.
+        Only while nothing of the thread has gone out, checked in the same
+        UPDATE. From then on it never moves to another inbox by itself."""
+        unsent = ", ".join("?" * len(_UNSENT))
+        started = ", ".join("?" * len(_STARTED))
+        thread = (item.get("campaign_id") or "", item["prospect_id"])
+        async with self._connect() as db:
+            cur = await db.execute(
+                "UPDATE outbox SET mailbox_id = ?, inbox_chosen = 1, updated_at = ?"
+                " WHERE COALESCE(campaign_id, '') = ? AND prospect_id = ? AND kind = 'sequence'"
+                f" AND status IN ({unsent}) AND NOT EXISTS (SELECT 1 FROM outbox o"
+                " WHERE COALESCE(o.campaign_id, '') = ? AND o.prospect_id = ?"
+                f" AND o.kind = 'sequence' AND o.status IN ({started}))",
+                (mailbox_id, _utcnow().isoformat(), *thread, *_UNSENT, *thread, *_STARTED))
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def owning_mailbox(self, item: dict) -> str:
+        """The inbox an email belongs to: its own, or its thread's when it
+        was written before the thread had one."""
+        mailbox_id = item.get("mailbox_id") or MAIN
+        if mailbox_id == MAIN and item.get("kind") == "sequence" and int(item.get("step") or 1) > 1:
+            return await self.thread_mailbox(item.get("campaign_id") or "", item["prospect_id"])
+        if mailbox_id == MAIN and item.get("kind") != "sequence" and item.get("conversation_id"):
+            return await self.conversation_mailbox(item["conversation_id"])
+        return mailbox_id
+
+    async def waiting_by_inbox(self) -> dict[str, int]:
+        """Every unsent email on each inbox: first emails, follow-ups, replies."""
+        rows = await self._rows(
+            "SELECT COALESCE(mailbox_id, '') AS m, COUNT(*) AS n FROM outbox"
+            " WHERE status IN ('pending_review', 'approved') GROUP BY COALESCE(mailbox_id, '')")
+        return {r["m"]: r["n"] for r in rows}
+
     async def conversation_mailbox(self, conversation_id: str) -> str:
         row = await self._one("SELECT COALESCE(mailbox_id, '') AS m FROM conversations"
                               " WHERE id = ?", (conversation_id,))
@@ -532,6 +567,9 @@ class Inboxes:
     # Unsent email is on an inbox other than the main one (say, one since
     # removed): it must still be routed, never sent from the main mailbox.
     routed_mail: bool = False
+    # Removed inboxes whose address is the main mailbox's now: their email
+    # leaves from the main mailbox, the same sender in the same threads.
+    aliases: dict[str, str] = field(default_factory=dict)
 
     @property
     def several(self) -> bool:
@@ -539,8 +577,11 @@ class Inboxes:
         unsent email is on one."""
         return self.routed_mail or any(not i.main for i in self.inboxes.values())
 
+    def resolve(self, mailbox_id: str) -> str:
+        return self.aliases.get(mailbox_id or MAIN, mailbox_id or MAIN)
+
     def get(self, mailbox_id: str) -> Inbox | None:
-        return self.inboxes.get(mailbox_id or MAIN)
+        return self.inboxes.get(self.resolve(mailbox_id))
 
     def sendable(self) -> list[Inbox]:
         return [i for i in self.inboxes.values() if i.connected and not i.paused_reason]
@@ -585,13 +626,17 @@ class Inboxes:
         """Which inbox this email leaves from, or why it waits or never will.
 
         An unsent first email moves only when its inbox can't be used, never
-        for room. Once anything in a thread has gone out its inbox is fixed.
+        for room, and never when you chose that inbox: then it waits. Once anything in a thread has gone out its inbox is fixed.
         """
-        mailbox_id = item.get("mailbox_id") or MAIN
+        mailbox_id = self.resolve(item.get("mailbox_id") or MAIN)
         campaign_id = item.get("campaign_id") or ""
+        chosen = False    # you chose this inbox, and nothing has gone out yet
         if item.get("kind") == "sequence":
-            if int(item.get("step") or 1) <= 1 and not await self.store.thread_started(
-                    campaign_id, item["prospect_id"]):
+            started = await self.store.thread_started(campaign_id, item["prospect_id"])
+            chosen = bool(item.get("inbox_chosen")) and not started
+            if chosen:
+                pass
+            elif int(item.get("step") or 1) <= 1 and not started:
                 if mailbox_id not in {i.id for i in self.eligible(campaign_id)}:
                     moved = await self.assign(campaign_id, item["prospect_id"])
                     if moved is None:
@@ -599,15 +644,18 @@ class Inboxes:
                     item["mailbox_id"] = moved
                     return Route("send", moved)
                 return Route("send", mailbox_id)
-            if mailbox_id == MAIN:
+            elif mailbox_id == MAIN:
                 # Staged before its thread had an inbox: follow the first email.
                 mailbox_id = await self.store.thread_mailbox(campaign_id, item["prospect_id"])
         elif mailbox_id == MAIN and item.get("conversation_id"):
             mailbox_id = await self.store.conversation_mailbox(item["conversation_id"])
+        mailbox_id = self.resolve(mailbox_id)
         item["mailbox_id"] = mailbox_id
         inbox = self.get(mailbox_id)
         if inbox is None:
-            return Route("cancel", mailbox_id, "its inbox was removed")
+            if chosen:
+                return Route("hold", mailbox_id, "the inbox you chose was removed")
+            return Route("cancel", mailbox_id, INBOX_REMOVED)
         if not inbox.connected:
             return Route("hold", mailbox_id, f"{inbox.address or 'the main mailbox'} isn't connected")
         if inbox.paused_reason:
@@ -638,10 +686,14 @@ async def load_inboxes(state, config, env, main_provider: MailProvider | None, *
     today = now.astimezone().date()
     queued = await store.queued_first_emails()
     inboxes: dict[str, Inbox] = {}
-    rows = await store.list_mailboxes()
+    every = await store.list_mailboxes(include_retired=True)
+    rows = [r for r in every if r.get("state") != "retired"]
+    aliases: dict[str, str] = {}
     routed = await store.unsent_off_main()
     if main_provider is not None:
         persona = identity_from_config(config)
+        aliases = {r["id"]: MAIN for r in every if r.get("state") == "retired"
+                   and _norm(r["address"]) == _norm(persona.address or "")}
         if rows or routed:
             # One inbox among several: the per-inbox cap under the main
             # mailbox's own ramp; max_daily_sends is then the day's total.
@@ -652,8 +704,9 @@ async def load_inboxes(state, config, env, main_provider: MailProvider | None, *
         inboxes[MAIN] = Inbox(
             id=MAIN, address=persona.address, name=persona.display_name,
             provider=main_provider, cap=cap,
-            sent_today=await store.sent_since(MAIN, since, kind="sequence"),
-            queued_first=queued.get(MAIN, 0))
+            sent_today=sum([await store.sent_since(m, since, kind="sequence")
+                            for m in (MAIN, *aliases)]),
+            queued_first=sum(queued.get(m, 0) for m in (MAIN, *aliases)))
     if cache is not None:
         for gone in set(cache) - {r["id"] for r in rows}:
             del cache[gone]
@@ -679,4 +732,5 @@ async def load_inboxes(state, config, env, main_provider: MailProvider | None, *
             queued_first=queued.get(row["id"], 0),
             paused_reason=row.get("paused_reason") or "")
     pools = await store.campaign_pools() if len(inboxes) > 1 else {}
-    return Inboxes(store=store, inboxes=inboxes, pools=pools, routed_mail=routed)
+    return Inboxes(store=store, inboxes=inboxes, pools=pools, routed_mail=routed,
+                   aliases=aliases)

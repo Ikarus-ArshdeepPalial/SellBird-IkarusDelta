@@ -112,6 +112,7 @@ class Sender:
         self.inboxes: Inboxes | None = None
         self.secrets = None
         self._inbox_providers: dict = {}   # extra inboxes' providers, kept across cycles
+        self._inbox_aliases: dict = {}     # Inboxes.aliases, for threading
         # Optional per-recipient compliance check; None unless enabled.
         self.precleared = PreclearedClient.from_config(config, env)
         # Domains whose check failed since Precleared last answered. Kept
@@ -298,7 +299,9 @@ class Sender:
         if root:
             subject = f"Re: {root}"
         in_reply_to = earlier.get("message_id") or ""
-        same_inbox = (earlier.get("mailbox_id") or "") == (mailbox_id or "")
+        before = earlier.get("mailbox_id") or ""
+        before = self._inbox_aliases.get(before, before)   # removed, now the main mailbox
+        same_inbox = before == (mailbox_id or "")
         if (getattr(provider, "name", "") == "gmail" and same_inbox
                 and (earlier.get("provider") or "gmail") == "gmail"):
             thread_ref = earlier.get("thread_ref") or ""
@@ -921,6 +924,7 @@ class Sender:
         # Several inboxes: each email is routed to its thread's inbox. One
         # inbox (the main mailbox only): exactly as before.
         inboxes = loaded if loaded.several else None
+        self._inbox_aliases = loaded.aliases
         if inboxes is None and not self.provider.is_configured():
             logger.warning(
                 f"Sender: mail provider '{self.provider.name}' is not configured "

@@ -263,7 +263,8 @@ async def run(args, store: MailboxStore, secrets: SecretStore, config, env) -> i
         await store.log_action(action_type="inbox_removed", agent="you",
                                details={"inbox": address})
         print(f"\n  Removed {address}. Its unsent first emails move to your other inboxes; "
-              "follow-ups on threads it started are cancelled. Its sign-in is still in "
+              "follow-ups on threads it started are cancelled unless you connect the same "
+              "address again. Its sign-in is still in "
               "your keychain (service 'sellbird'); delete it there if you like.\n")
     return 0
 

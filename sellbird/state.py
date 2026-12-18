@@ -723,7 +723,15 @@ MIGRATIONS: list[str] = [
     ALTER TABLE prospects ADD COLUMN removed_from TEXT DEFAULT '';
     ALTER TABLE prospects ADD COLUMN removed_at TIMESTAMP;
     """,
+    # v29: you chose which inbox this email leaves from, so it never moves to
+    # another one by itself.
+    """
+    ALTER TABLE outbox ADD COLUMN inbox_chosen INTEGER DEFAULT 0;
+    """,
 ]
+
+# Why an email was cancelled when the inbox its thread is on is gone.
+INBOX_REMOVED = "its inbox was removed"
 
 # Companies a search finds wait for the user to pick them (a setting, on by
 # default). These two are the statuses that hold a company back.
@@ -2534,8 +2542,11 @@ class StateManager:
             await db.commit()
             return cursor.rowcount
 
-    async def resend_outbox_item(self, item_id: str, send_at: str) -> tuple[bool, str, int]:
-        """Put a failed email back to wait for your approval, to go out at
+    async def resend_outbox_item(self, item_id: str, send_at: str, *,
+                                 inbox_back: bool = False) -> tuple[bool, str, int]:
+        """Put a failed email (or one cancelled because its inbox was removed,
+        once ``inbox_back`` says that address is connected again) back in the
+        queue, approved by you (only you can ask for this), to go out at
         ``send_at`` (naive UTC ISO) or the next allowed time after it, and
         bring back the follow-ups cancelled because it wasn't sent. Returns
         (done, why not, follow-ups brought back). An email that may already
@@ -2543,27 +2554,37 @@ class StateManager:
         item = await self.get_outbox_item(item_id)
         if not item:
             return False, "That email isn't in the Outbox.", 0
-        if item.get("status") != "failed":
+        was = item.get("status")
+        lost_inbox = was == "cancelled" and item.get("error") == INBOX_REMOVED
+        if was != "failed" and not lost_inbox:
             return False, "Only an email that failed can be sent again.", 0
+        if lost_inbox and not inbox_back:
+            return False, "Connect its address again first, then send it.", 0
         if str(item.get("error") or "").startswith(MAYBE_SENT_PREFIX):
             return False, ("It may already have reached them. Check your Sent folder; "
                            "Sellbird never sends these twice."), 0
         now = _utcnow().isoformat()
         async with self._connect() as db:
             cur = await db.execute(
-                "UPDATE outbox SET status = 'pending_review', approved_by = '', error = '', "
-                "send_at = ?, updated_at = ? WHERE id = ? AND status = 'failed'",
-                (send_at, now, item_id))
+                "UPDATE outbox SET status = 'approved', approved_by = 'you', error = '', "
+                "send_at = ?, updated_at = ? WHERE id = ? AND status = ?",
+                (send_at, now, item_id, was))
             if cur.rowcount != 1:
                 await db.commit()
                 return False, "Only an email that failed can be sent again.", 0
             revived = 0
             if item.get("kind") == "sequence" and item.get("campaign_id"):
+                # Follow-ups come back as they were: the ones you had approved
+                # stay approved, the rest wait for you.
                 cur = await db.execute(
-                    "UPDATE outbox SET status = 'pending_review', approved_by = '', error = '', "
+                    "UPDATE outbox SET status = CASE WHEN approved_by = 'you' THEN 'approved' "
+                    "ELSE 'pending_review' END, "
+                    "approved_by = CASE WHEN approved_by = 'you' THEN 'you' ELSE '' END, error = '', "
                     "updated_at = ? WHERE prospect_id = ? AND campaign_id = ? AND kind = 'sequence' "
-                    "AND step > ? AND status = 'cancelled' AND error LIKE 'step % wasn''t sent%'",
-                    (now, item["prospect_id"], item["campaign_id"], int(item.get("step") or 1)))
+                    "AND step > ? AND status = 'cancelled' "
+                    "AND (error LIKE 'step % wasn''t sent%' OR (? AND error = ?))",
+                    (now, item["prospect_id"], item["campaign_id"], int(item.get("step") or 1),
+                     int(lost_inbox), INBOX_REMOVED))
                 revived = cur.rowcount
             await db.commit()
         return True, "", revived

@@ -3305,25 +3305,36 @@ async def get_outbox_api():
         # A send cut off mid-way shows up under Didn't send even when Sellbird
         # isn't running.
         await state.fail_stale_sending_outbox()
+        pending = await _with_context(await state.get_outbox(status="pending_review", limit=100))
+        # Mail going out right now leads the list.
+        approved = (await state.get_outbox(status="sending", limit=10)
+                    + await state.get_outbox(status="approved", limit=50))
+        failed = await query_db(
+            "SELECT * FROM outbox WHERE status IN ('failed','rejected','cancelled') "
+            "ORDER BY updated_at DESC LIMIT 25")
+        try:
+            from sellbird.inbox_routes import annotate_outbox
+            inboxes = await annotate_outbox(pending + approved, failed)
+        except Exception as e:
+            # The Outbox still opens when the inboxes can't be read.
+            logger.warning(
+                f"Outbox: couldn't read the inboxes ({type(e).__name__})")
+            inboxes = []
         return {
             **_compliance_view(),
+            "inboxes": inboxes,
             "test_to": _send_as(),
             "sign": _sign_view(),
             "paused": await state.get_setting("sending_paused"),
-            "pending": await _with_context(
-                await state.get_outbox(status="pending_review", limit=100)),
+            "pending": pending,
             # The list stops at 100; the count is every one waiting.
             "pending_total": int((await query_db(
                 "SELECT COUNT(*) AS n FROM outbox WHERE status = 'pending_review'"))[0]["n"]),
-            # Mail going out right now leads the list.
-            "approved": (await state.get_outbox(status="sending", limit=10)
-                         + await state.get_outbox(status="approved", limit=50)),
+            "approved": approved,
             "sent": (await query_db(
                 "SELECT * FROM outbox WHERE status = 'sent' "
                 "ORDER BY sent_at DESC LIMIT 25")),
-            "failed": (await query_db(
-                "SELECT * FROM outbox WHERE status IN ('failed','rejected','cancelled') "
-                "ORDER BY updated_at DESC LIMIT 25")),
+            "failed": failed,
         }
     except Exception as e:
         return {"error": str(e)}
@@ -3411,7 +3422,8 @@ async def outbox_approve(item_id: str):
 
 @app.post("/api/outbox/{item_id}/resend")
 async def outbox_resend(item_id: str, request: Request):
-    """Send a failed email again: it waits for your approval, then goes out
+    """Send a failed email again (or one whose inbox was removed, once that
+    address is connected again): asking for it is your approval, so it goes out
     at the time you chose (or as soon as your limits allow), inside your
     sending hours and daily limit. Its cancelled follow-ups come back too."""
     try:
@@ -3435,15 +3447,26 @@ async def outbox_resend(item_id: str, request: Request):
     await state.init_db()
     item = await state.get_outbox_item(item_id)
     was = str((item or {}).get("error") or "")
+    from sellbird.state import INBOX_REMOVED
+    inbox_back = False
+    if item and item.get("status") == "cancelled" and was == INBOX_REMOVED:
+        from sellbird.agents.sender import STOP_STATUSES
+        from sellbird.inbox_routes import inbox_is_back
+        from sellbird.mailboxes import MailboxStore
+        person = await state.get_prospect(item.get("prospect_id") or "")
+        if item.get("kind") == "sequence" and person and person.status in STOP_STATUSES:
+            return _refuse("They already replied or stopped, so Sellbird won't send them this.")
+        inbox_back = await inbox_is_back(MailboxStore(db_path=str(DB_PATH)), item)
     ok, why, revived = await state.resend_outbox_item(
-        item_id, when.astimezone(timezone.utc).replace(tzinfo=None).isoformat())
+        item_id, when.astimezone(timezone.utc).replace(tzinfo=None).isoformat(),
+        inbox_back=inbox_back)
     if not ok:
         return _refuse(why)
     await state.log_action(action_type="outbox_resend", agent="you",
                            details={"outbox_id": item_id, "follow_ups": revived})
-    msg = "It waits for your approval in Waiting for you"
-    msg += (", then goes out at the time you chose." if raw and when > now + timedelta(minutes=1)
-            else ", then goes out as soon as your sending hours and daily limit allow.")
+    msg = "It's in Approved and scheduled"
+    msg += (", and goes out at the time you chose." if raw and when > now + timedelta(minutes=1)
+            else ", and goes out as soon as your sending hours and daily limit allow.")
     if revived:
         msg += f" {revived} follow-up{'s' if revived != 1 else ''} came back with it."
     try:

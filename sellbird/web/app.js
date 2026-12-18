@@ -471,6 +471,7 @@ function actionText(a) {
     case 'bounce': return 'Email to ' + who + ' bounced';
     case 'manual_send': return 'You marked a contact as emailed by hand';
     case 'manual_send_undone': return 'You undid a hand-sent mark';
+    case 'outbox_inbox': return 'You chose the inbox an email goes from';
     case 'outbox_edited': return 'You edited a draft';
     case 'outbox_approved': return 'You approved an email' + (d.via === 'link' ? ' from your approval link' : '');
     case 'outbox_rejected': return 'You chose not to send an email' + (d.via === 'link' ? ' (from your approval link)' : '');
@@ -2568,6 +2569,7 @@ async function loadOutbox() {
   _desk.footer = data.footer || '';
   _desk.testTo = data.test_to || '';
   _desk.sign = data.sign || {};
+  _desk.inboxes = data.inboxes || [];
   // Keep the desk on the draft being edited even if the list shifted.
   const editingAt = _desk.editing ? pending.findIndex(p => p.id === _desk.editing) : -1;
   if (editingAt >= 0) _desk.i = editingAt;
@@ -2632,6 +2634,7 @@ async function loadOutbox() {
   list.innerHTML = '<div class="secs one">' +
     table('Approved and scheduled', data.approved, [
       ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Step', r => r.step], ['Subject', r => r.subject],
+      ['From', r => fromCell(r), true, true],
       ['Sends', r => r.status === 'sending' ? badge(r.status) : escHtml(formatDate(r.send_at)), true, true],
     ], go('See the calendar', "goTab('calendar')")) +
     table('Recently sent', data.sent, [
@@ -2648,23 +2651,94 @@ async function loadOutbox() {
   _failedRows = data.failed || [];
 }
 
-// ── Send again: a failed email goes back for approval (POST /api/outbox/{id}/resend) ──
+// ── Which inbox an email leaves from (from_inbox, sellbird/inbox_routes.py) ──
+// A first email can change inbox, and its follow-ups go with it. Anything
+// later in a thread stays on the address that started it.
+function inboxLabel(b) {
+  if (b.problem) return b.address + ' · ' + (/paused/.test(b.problem) ? 'paused' : 'not connected');
+  return b.address + ' · ' + (b.cap ? b.left + ' of ' + b.cap + ' left today' : 'warming up, 0 a day for now');
+}
+
+function inboxSelect(it) {
+  const f = it.from_inbox;
+  const all = (_desk.inboxes || []).filter(b => !f.pool || f.pool.includes(b.id) || b.id === f.id);
+  const here = all.some(b => b.id === f.id);
+  return '<select class="form-input from-pick" aria-label="Send from" onchange="chooseInbox(' + jsq(it.id) + ', this)">' +
+    (here ? '' : '<option value="" selected disabled>' + escHtml((f.address || 'Its inbox') + ' · removed') + '</option>') +
+    all.map(b => '<option value="' + escHtml(b.id) + '"' + (b.id === f.id ? ' selected' : '') +
+      (b.problem && b.id !== f.id ? ' disabled' : '') + '>' + escHtml(inboxLabel(b)) + '</option>').join('') + '</select>';
+}
+
+function canPickInbox(it) {
+  const f = it.from_inbox;
+  return !!f && f.can_choose && it.status !== 'sending' &&
+    (_desk.inboxes || []).some(b => b.id !== f.id && !b.problem && (!f.pool || f.pool.includes(b.id)));
+}
+
+function draftFrom(it) {
+  const f = it.from_inbox;
+  if (!f) return '';
+  if (canPickInbox(it)) return '<div class="draft-from"><span>From</span>' + inboxSelect(it) +
+    '<span>Its follow-ups go from here too.</span></div>';
+  const locked = !f.can_choose && (_desk.inboxes || []).length > 1
+    ? ' · ' + (it.kind === 'reply' ? 'the address they wrote to' : 'same as the first email') : '';
+  return '<p class="draft-to">From ' + escHtml(f.address || 'your main mailbox') + escHtml(locked) +
+    (f.problem ? ' <span class="from-bad">Waiting: ' + escHtml(f.problem) + '</span>' : '') + '</p>';
+}
+
+function fromCell(r) {
+  const f = r.from_inbox;
+  if (!f) return '';
+  if (!f.problem) return escHtml(f.address);
+  return (canPickInbox(r) ? inboxSelect(r) : escHtml(f.address)) +
+    '<div class="from-bad">Waiting: ' + escHtml(f.problem) + '</div>';
+}
+
+async function chooseInbox(id, sel) {
+  sel.disabled = true;
+  const res = await api('/api/outbox/' + encodeURIComponent(id) + '/inbox', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({inbox: sel.value})});
+  if (!res || !res.success) showToast(failMsg(res, 'Couldn\'t change the inbox.'), 'error');
+  else showToast(res.message, 'success');
+  loadOutbox();
+}
+
+// ── Send again: clicking it is your approval, so it goes to Approved and scheduled (POST /api/outbox/{id}/resend) ──
 let _failedRows = [];
 const MAYBE_SENT = 'may have gone out: ';   // state.MAYBE_SENT_PREFIX: never sent twice
 function canResend(r) {
+  if (r.resend) return true;   // cancelled because its inbox was removed
   return r.status === 'failed' && !String(r.error || '').startsWith(MAYBE_SENT);
 }
 
 function resendOpen(id) {
   const r = _failedRows.find(x => x.id === id);
   if (!r) return;
+  if (r.resend && !r.resend.ready) {
+    inboxDialog(inboxDialogHead('Send again', escHtml(r.to_email || '')) +
+      '<div class="modal-body"><div class="dlg-form"><p class="dlg-text">Connect <b>' +
+        escHtml(r.resend.address || 'its address') + '</b> again first, as your main mailbox or another inbox. ' +
+        'It isn\'t sent from a different address, because they\'d hear from a stranger.</p>' +
+      '<div class="form-actions dlg-actions"><button type="button" class="btn btn-primary btn-sm" ' +
+        'onclick="closeInboxDialog();goTab(\'inboxes\')">Open Inboxes</button>' +
+        '<button type="button" class="btn btn-ghost btn-sm" onclick="closeInboxDialog()">Cancel</button></div></div></div>');
+    return;
+  }
+  const reply = r.kind === 'reply';
+  const answered = !r.resend || !reply ? ''
+    : r.resend.answered ? 'There\'s already a newer answer to this person. Sending this one too means they get two.'
+      : 'If you already answered them yourself, don\'t send this one, or they get two answers.';
   const risky = /'risky'/.test(r.error || '');
   const soon = new Date(Date.now() + 60 * 60 * 1000);
   const local = new Date(soon.getTime() - soon.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   inboxDialog(inboxDialogHead('Send again', escHtml(r.to_email || '')) +
     '<div class="modal-body"><form class="dlg-form" onsubmit="resendSave(' + jsq(id) + ');return false" novalidate>' +
-      '<p class="dlg-text">It goes back to <b>Waiting for you</b> unchanged. Once you approve it, Sellbird sends it ' +
-        'inside your sending hours and daily limit, and its follow-ups come back, timed from when it goes out.</p>' +
+      '<p class="dlg-text">This approves it as it reads below. It goes to <b>Approved and scheduled</b>, and Sellbird sends it ' +
+        (reply ? 'in the same conversation.' : 'inside your sending hours and daily limit, and its follow-ups come back, ' +
+          'timed from when it goes out.') + '</p>' +
+      '<div class="dlg-mail"><div class="subject">' + escHtml(r.subject || '(no subject)') + '</div>' +
+        '<div class="body">' + mailBody(r.body) + '</div></div>' +
+      (answered ? '<div class="notice wait">' + escHtml(answered) + '</div>' : '') +
       (risky ? '<div class="notice wait">It failed because the address is catch-all. Turn on <b>Catch-all addresses</b> ' +
         'in Set up, Limits and rules first, or it fails again.</div>' : '') +
       '<div class="dlg-option"><span class="form-label">When</span>' +
@@ -2674,7 +2748,7 @@ function resendOpen(id) {
           '<span>At a time I pick</span></label></div>' +
       '<div id="rs-at-box" hidden><label class="form-group"><span class="form-label">Send at (your time)</span>' +
         '<input class="form-input" id="rs-at" type="datetime-local" value="' + local + '"></label></div>' +
-      '<div class="form-actions dlg-actions"><button type="submit" class="btn btn-primary btn-sm" id="rs-go">Send again</button>' +
+      '<div class="form-actions dlg-actions"><button type="submit" class="btn btn-primary btn-sm" id="rs-go">Approve and send</button>' +
         '<button type="button" class="btn btn-ghost btn-sm" onclick="closeInboxDialog()">Cancel</button></div>' +
     '</form></div>');
 }
@@ -3013,7 +3087,7 @@ function renderDraft(it) {
       (held ? '<div class="banner wait">' + icon('alert') + '<div><b>Sellbird held this instead of sending it</b>' +
         '<p>' + escHtml(held) + '. Read it first: text from a website or an email can try to steer what Sellbird writes.</p></div></div>' : '') +
       '<p class="draft-to">To ' + escHtml(it.to_email) + ' · sends ' + escHtml(formatDate(it.send_at)) + '</p>' +
-      draft + edSign(_desk.sign, it.kind, unsaved.body) +
+      draftFrom(it) + draft + edSign(_desk.sign, it.kind, unsaved.body) +
       '<div class="draft-acts">' + acts + '</div>' +
     '</div></div></div></div></div>';
 }
@@ -3139,13 +3213,14 @@ function deskGo(n) {
 document.addEventListener('keydown', e => {
   if (currentTab !== 'outbox' || e.metaKey || e.ctrlKey || e.altKey) return;
   if (_desk.editing) {
-    const typing = /^(input|textarea)$/i.test(e.target.tagName || '') || e.target.isContentEditable;
+    const typing = /^(input|textarea|select)$/i.test(e.target.tagName || '') || e.target.isContentEditable;
     if (e.key === 'Escape') { e.preventDefault(); deskEdit(null); }
     else if (!typing && 'jkare'.includes(e.key.toLowerCase())) { e.preventDefault(); deskBusy(); }
     return;
   }
   const tag = (e.target.tagName || '').toLowerCase();
-  if (tag === 'input' || tag === 'textarea' || e.target.isContentEditable) return;
+  // A select too: typing a letter in the inbox list must never approve.
+  if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target.isContentEditable) return;
   const at = Math.max(0, _desk.items.findIndex(x => x.id === _desk.open));
   const cur = _desk.items[at];
   const k = e.key.toLowerCase();
@@ -4563,6 +4638,9 @@ function openInbox(i) {
     '<button class="btn btn-secondary" onclick="saveInboxName(' + id + ')">Save</button></div>' +
     '<div class="form-hint">The name people see in From.</div></div>';
   body += '<div class="modal-section"><h4>Remove this inbox</h4><p>Sellbird stops sending from it, and threads it started end. Its sign-in stays in your keychain.</p>' +
+    (Number(ib.emails_waiting) ? '<div class="notice wait" style="margin-top:8px"><b>' +
+      plural(Number(ib.emails_waiting), 'email is', 'emails are') + ' waiting to go from this inbox.</b> ' +
+      'Connect the same address again, here or as your main mailbox, to keep them.</div>' : '') +
     '<div class="inline-edit" style="margin-top:8px"><input class="form-input" id="ib-confirm" placeholder="Type ' + escHtml(ib.address) + ' to confirm">' +
     '<button class="btn btn-danger" onclick="removeInbox(' + id + ')">Remove</button></div></div>';
 
