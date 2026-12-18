@@ -32,7 +32,7 @@ async function cloudOpen() {
   }
   cloudShow('<p class="dlg-text">Your approved first emails go to your own Cloudflare server, which sends them from your Gmail at their time. Then you can turn this computer off.</p>' +
     '<p class="dlg-text">From: <b>' + ready.map(i => escHtml(i.address)).join(', ') + '</b></p>' +
-    '<p class="dlg-text">Same checks, send times and daily limits as always, up to 3 days ahead. Follow-ups stay here, because someone may have replied.</p>' +
+    '<p class="dlg-text">Your send hours and daily limits still apply. If there are too many for today, the rest go over the next 3 days. Follow-ups stay here, because someone may have replied.</p>' +
     '<div class="form-actions dlg-actions"><button type="button" class="btn btn-primary btn-sm" id="cloud-go" onclick="cloudHandOver()">Hand over</button>' +
     '<button type="button" class="btn btn-ghost btn-sm" onclick="closeInboxDialog()">Cancel</button></div>');
 }
