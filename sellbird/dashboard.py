@@ -3654,6 +3654,8 @@ async def get_outbox_api(sent: str = "all"):
             "pending_total": int((await query_db(
                 "SELECT COUNT(*) AS n FROM outbox WHERE status = 'pending_review'"))[0]["n"]),
             "approved": approved,
+            "approved_total": int((await query_db(
+                "SELECT COUNT(*) AS n FROM outbox WHERE status IN ('approved', 'sending')"))[0]["n"]),
             "by_you": by_you,
             "cloud": cloud,
             "cloud_on": _cloud_server() is not None,
@@ -3729,13 +3731,19 @@ async def set_sending_mode(request: Request):
 
 
 @app.post("/api/outbox/approve-all")
-async def outbox_approve_all():
+async def outbox_approve_all(request: Request):
+    """{"ids": [...]}: the emails on the page, so nothing is approved that
+    wasn't shown. Without ids: every one waiting."""
+    ids = (await _json_body(request)).get("ids")
+    if ids is not None and not (isinstance(ids, list) and len(ids) <= 500 and all(isinstance(i, str) for i in ids)):
+        return _refuse("ids is a list of email ids.", 400)
     try:
         state = _state()
         await state.init_db()
         waiting = [r["id"] for r in await query_db(
-            "SELECT id FROM outbox WHERE status = 'pending_review' AND kind = 'sequence'")]
-        n = await state.approve_outbox()
+            "SELECT id FROM outbox WHERE status = 'pending_review' AND kind = 'sequence'")
+                   if ids is None or r["id"] in ids]
+        n = await state.approve_outbox(only=ids)
         done = {r["id"] for r in await query_db("SELECT id FROM outbox WHERE status = 'approved'")}
         # cold_ids: what the cloud sender may take, if that box is ticked.
         # Held ones (possible planted link or leak) are approved one by one.
@@ -6352,6 +6360,9 @@ async def get_today():
         confirmed = [c for c in codes if c.get("status") == "confirmed"]
         pending = await state.get_outbox(status="pending_review", limit=200)
         approved = await state.get_outbox(status="approved", limit=200)
+        # The lists stop at 200; the counts are every one.
+        n_waiting, n_approved = [(await query_db("SELECT COUNT(*) AS n FROM outbox WHERE status = ?", (x,)))[0]["n"]
+                                 for x in ("pending_review", "approved")]
         paused = await state.get_setting("sending_paused")
         counts = await state.count_prospects_by_status()
 
@@ -6371,8 +6382,8 @@ async def get_today():
             "companies": n_companies,
             "prospects": sum(counts.values()),
             "signals_confirmed": len(confirmed),
-            "outbox_pending": len(pending),
-            "outbox_approved": len(approved),
+            "outbox_pending": n_waiting,
+            "outbox_approved": n_approved,
             "open_conversations": open_convos,
             "needs_human": needs_human,
             "signals_proposed": len(proposed),
@@ -6407,7 +6418,7 @@ async def get_today():
         hold = await state.current_sends_held()
         if hold:
             from sellbird.sending_mode import held_message
-            title, detail = held_message(hold, waiting=len(approved))
+            title, detail = held_message(hold, waiting=n_approved)
             items.append({
                 "key": "sends-held", "tone": "bad", "title": title, "detail": detail,
                 "action": "Open the log", "tab": "controls",
@@ -6550,8 +6561,8 @@ async def get_today():
         if pending:
             items.append({
                 "key": "outbox", "tone": "warn",
-                "title": (f"{len(pending)} email waiting for approval" if len(pending) == 1
-                          else f"{len(pending)} emails waiting for approval"),
+                "title": (f"{n_waiting} email waiting for approval" if n_waiting == 1
+                          else f"{n_waiting} emails waiting for approval"),
                 "detail": ("Nothing sends until you approve it. Read them one at a time."
                            if _require_approval_now() else
                            "Autopilot sends the rest on its own; these wait for you. "

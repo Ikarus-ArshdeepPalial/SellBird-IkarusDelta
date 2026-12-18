@@ -267,7 +267,7 @@ def test_when_it_cannot_tell_it_waits_and_asks_again(look, text):
 
 @pytest.mark.parametrize("step", [
     {"look": 403, "look_text": "insufficientPermissions"}, {"look": 404}, {"look": "down", "later": 4000},
-    {"mail": [{"from": "n@shop.example", "ago": 1}] * 260}])
+    {"mail": [{"from": "n@shop.example", "ago": 1}] * 460}])
 def test_when_it_never_can_the_email_comes_back(step):
     r = run(*connect(), follow_up(1), {**step, "cron": 1}, status(1))
     assert r["mails"] == [] and states(r["out"][-1]) == {"1": "back"}

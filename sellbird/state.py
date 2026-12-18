@@ -2570,6 +2570,15 @@ class StateManager:
             async with db.execute("SELECT * FROM outbox WHERE cloud_ref != '' ORDER BY send_at") as cursor:
                 return [dict(r) for r in await cursor.fetchall()]
 
+    async def follow_ups_not_due(self) -> set[str]:
+        """Approved follow-ups whose earlier email hasn't gone out yet."""
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT o.id FROM outbox o JOIN outbox p ON p.prospect_id = o.prospect_id AND p.campaign_id = o.campaign_id "
+                "AND p.kind = 'sequence' AND p.step = o.step - 1 WHERE o.status = 'approved' AND o.kind = 'sequence' "
+                "AND o.step > 1 AND p.status IN ('pending_review', 'approved', 'sending', 'by_you', 'cloud')") as cursor:
+                return {r[0] for r in await cursor.fetchall()}
+
     async def cloud_due_soon(self, within: timedelta = timedelta(minutes=10)) -> bool:
         """Whether the server may be sending one about now, not yet read back."""
         async with self._connect() as db:
@@ -2750,8 +2759,9 @@ class StateManager:
             await db.commit()
             return cursor.rowcount
 
-    async def approve_outbox(self, item_id: str | None = None) -> int:
-        """Approve one pending item, or ALL pending when item_id is None.
+    async def approve_outbox(self, item_id: str | None = None, only: list[str] | None = None) -> int:
+        """Approve one pending item, or ALL pending when item_id is None (with
+        ``only``: just those, the ones the person was shown).
 
         A human's approval (dashboard or CLI): marked approved_by 'you', so
         the autopilot review (gate.autopilot_review) doesn't hold it again,
@@ -2766,11 +2776,12 @@ class StateManager:
             else:
                 # Not the ones autopilot held for a look (possible planted
                 # links or a leak): those are approved one at a time.
+                marks = "" if only is None else f" AND id IN ({','.join('?' * len(only))})"
                 cursor = await db.execute(
                     "UPDATE outbox SET status = 'approved', approved_by = 'you', error = '', "
                     "updated_at = ? WHERE status = 'pending_review' "
-                    "AND COALESCE(error, '') NOT LIKE ?",
-                    (_utcnow().isoformat(), HELD_FOR_REVIEW + "%"),
+                    "AND COALESCE(error, '') NOT LIKE ?" + marks,
+                    (_utcnow().isoformat(), HELD_FOR_REVIEW + "%", *(only or [])),
                 )
             await db.commit()
             return cursor.rowcount

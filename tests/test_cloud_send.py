@@ -323,7 +323,7 @@ async def test_times_keep_the_window_the_limits_and_a_gap(state, worker):  # noq
     assert min(b - a for a, b in zip(times, times[1:])) >= timedelta(minutes=5)
     days = [t.replace(tzinfo=timezone.utc).astimezone().date() for t in times]
     assert max(days.count(d) for d in days) <= 4
-    assert times[-1] <= cloud_send._now() + timedelta(hours=72, minutes=1)
+    assert times[-1] <= cloud_send._now() + cloud_send.AHEAD + timedelta(minutes=1)
 
 
 @pytest.mark.asyncio
@@ -363,7 +363,7 @@ async def test_nothing_goes_without_a_connected_inbox_or_past_a_check(state, wor
     with pytest.raises(cloud_send.CloudError, match="Connect an inbox"):
         await cloud_send.hand_over(sender, worker.server)
     worker.connect("other@x.co")
-    assert (await cloud_send.hand_over(sender, worker.server))["left"].get("their inbox isn't connected to the cloud sender") == 2
+    assert (await cloud_send.hand_over(sender, worker.server))["left"].get("their inbox isn't connected to the cloud sender") == 1
     worker.connect()
     await state.add_suppression("address", JANE, "manual", "asked")
     assert (await cloud_send.hand_over(sender, worker.server))["handed"] == 0
@@ -560,3 +560,27 @@ def test_turning_off_keeps_it_ready_to_turn_back_on(client, monkeypatch, tmp_pat
     assert (off["on"], off["address"], off["has_secret"]) == (False, at, True)
     assert client.post("/api/cloud/settings", json={"address": at}).json()["success"]
     assert client.get("/api/cloud").json()["on"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_after_the_weekend_goes_over_now_and_one_further_off_later(state, worker):  # noqa: F811
+    pid, sender, _ = await after_the_first(state, worker)
+    two = await second(state, pid)
+    await state.update_outbox_item(two["id"], send_at=(cloud_send._now() + timedelta(days=9)).isoformat())
+    r = await cloud_send.hand_over(sender, worker.server)
+    assert (r["handed"], r["left"], r["later"]) == (0, {cloud_send.TOO_FAR: 1}, 1)
+    await state.update_outbox_item(two["id"], send_at=(cloud_send._now() + timedelta(days=3, hours=2)).isoformat())
+    assert await cloud_send.hand_wanted(lambda: sender, state, worker.server) == 1
+
+
+def test_the_badge_counts_every_waiting_email(client):  # noqa: F811
+    import sqlite3
+    client.get("/api/outbox")
+    with sqlite3.connect(client.db_path) as db:
+        for i in range(230):
+            db.execute("INSERT INTO outbox (id, prospect_id, kind, step, to_email, subject, body, status) VALUES (?, 'p', 'sequence', 1, 'a@x.test', 's', 'b', ?)",
+                       (f"n{i}", "pending_review" if i < 220 else "approved"))
+    db.close()
+    box = client.get("/api/outbox").json()
+    stats = client.get("/api/today").json()["stats"]
+    assert stats["outbox_pending"] == box["pending_total"] == 220 and stats["outbox_approved"] == box["approved_total"] == 10
