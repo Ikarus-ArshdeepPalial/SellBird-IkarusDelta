@@ -15,7 +15,8 @@ again.
 First emails only: nobody reads replies while the computer is off, so a
 follow-up could go to someone who already answered.
 
-Both settings are in .env: SEND_ADDRESS (https://...) and SEND_SECRET.
+The settings are in .env: SEND_ADDRESS (https://...), SEND_SECRET, and SEND_OFF
+(anything: turned off, the other two kept).
 """
 
 from __future__ import annotations
@@ -65,6 +66,8 @@ class Server(NamedTuple):
 
 
 def server_from(values: dict) -> Server | None:
+    if str(values.get("SEND_OFF") or "").strip():      # turned off, with the rest kept for next time
+        return None
     try:
         address = clean_address(values.get("SEND_ADDRESS"))
     except ValueError:

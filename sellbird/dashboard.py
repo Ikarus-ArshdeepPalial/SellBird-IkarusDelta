@@ -2969,6 +2969,17 @@ async def set_share(request: Request):
     if refused:
         return refused
     body = await _json_body(request)
+    if body.get("on") is False:      # off, with the address and secret kept for next time
+        async with _env_lock:
+            try:
+                _write_env_file({"SHARE_OFF": "1"})
+            except OSError as e:
+                logger.warning("Failed to write .env: %s", e)
+                return _refuse("Couldn't write the .env file.", 500)
+        state = _state()
+        await state.init_db()
+        await state.log_action("share_off", "user", {})
+        return {"success": True, "on": False}
     try:
         address = sharing.clean_address(body.get("address"))
     except ValueError as e:
@@ -2980,7 +2991,7 @@ async def set_share(request: Request):
         if address and not secret and len(_read_env_file().get("SHARE_SECRET", "")) < sharing.SECRET_MIN:
             return _refuse("Paste the secret too: the same one the address has.", 400)
         try:
-            _write_env_file({"SHARE_ADDRESS": address, **({"SHARE_SECRET": secret} if secret else {})})
+            _write_env_file({"SHARE_ADDRESS": address, "SHARE_OFF": "", **({"SHARE_SECRET": secret} if secret else {})})
         except OSError as e:
             logger.warning("Failed to write .env: %s", e)
             return _refuse("Couldn't write the .env file.", 500)
@@ -4385,8 +4396,8 @@ async def get_cloud(request: Request):
 
 @app.post("/api/cloud/settings")
 async def set_cloud(request: Request):
-    """{"address": "https://...", "secret": "..."}. An empty address turns it
-    off; an empty secret keeps the saved one. Never sent back or logged."""
+    """{"address": "https://...", "secret": "..."}: save and turn on; an empty
+    secret keeps the saved one. {"on": false}: off, with both kept. Never sent back or logged."""
     refused = _owner_only(request)
     if refused:
         return refused
@@ -4396,6 +4407,15 @@ async def set_cloud(request: Request):
     await state.init_db()
     if await state.cloud_rows():
         return _refuse("The cloud sender still has emails. Take them all back first.")
+    if body.get("on") is False:      # off, with the address and secret kept for next time
+        async with _env_lock:
+            try:
+                _write_env_file({"SEND_OFF": "1"})
+            except OSError as e:
+                logger.warning("Failed to write .env: %s", e)
+                return _refuse("Couldn't write the .env file.", 500)
+        await state.log_action("cloud_off", "user", {})
+        return {"success": True, "on": False}
     secret = str(body.get("secret") or "").strip()
     try:
         address = sharing.clean_address(body.get("address"))
@@ -4413,7 +4433,7 @@ async def set_cloud(request: Request):
             except cloud_send.CloudError as e:
                 return _refuse(str(e), 400)
         try:
-            _write_env_file({"SEND_ADDRESS": address, **({"SEND_SECRET": secret} if secret else {})})
+            _write_env_file({"SEND_ADDRESS": address, "SEND_OFF": "", **({"SEND_SECRET": secret} if secret else {})})
         except OSError as e:
             logger.warning("Failed to write .env: %s", e)
             return _refuse("Couldn't write the .env file.", 500)
@@ -4431,7 +4451,7 @@ async def connect_cloud_inbox(request: Request):
     from sellbird.inbox_routes import start_cloud_connect
     server = _cloud_server()
     if server is None:
-        return _refuse("Set up the cloud sender first.")
+        return _refuse("Set up the cloud sender first, under Set up, Send while this PC is off.")
     inbox = str((await _json_body(request)).get("inbox") or "").strip().lower()
     state = _state()
     await state.init_db()
@@ -4452,7 +4472,7 @@ async def cloud_hand_over(request: Request):
     from sellbird import cloud_send
     server = _cloud_server()
     if server is None:
-        return _refuse("Set up the cloud sender first.")
+        return _refuse("Set up the cloud sender first, under Set up, Send while this PC is off.")
     if _cloud_lock.locked():
         return _refuse("It's already talking to the cloud sender. Try again in a moment.")
     state = _state()

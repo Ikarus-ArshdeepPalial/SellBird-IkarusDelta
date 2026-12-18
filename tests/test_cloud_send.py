@@ -426,3 +426,22 @@ def test_connecting_asks_for_sending_only_with_the_app_sellbird_has(client, monk
     assert [i["address"] for i in asyncio.run(cloud_send.state_of(worker.server))["inboxes"]] == [ME]
     inbox_routes._connect_job.clear()
     inbox_routes._connect_job.update(state="idle")
+
+
+def test_turning_off_keeps_it_ready_to_turn_back_on(client, monkeypatch, tmp_path):  # noqa: F811
+    import sellbird.dashboard as dash
+    monkeypatch.setattr(dash, "ENV_FILE", tmp_path / ".env")
+    for k in ("SEND_ADDRESS", "SEND_SECRET", "SEND_OFF"):
+        monkeypatch.setenv(k, "")
+
+    async def there(*a, **kw):
+        return {"inboxes": []}
+    monkeypatch.setattr(cloud_send, "state_of", there)
+    at = "https://send.example.com"
+    assert client.post("/api/cloud/settings", json={"address": at, "secret": SECRET}).json()["success"]
+    assert client.get("/api/cloud").json()["on"] is True
+    assert client.post("/api/cloud/settings", json={"on": False}).json()["success"]
+    off = client.get("/api/cloud").json()
+    assert (off["on"], off["address"], off["has_secret"]) == (False, at, True)
+    assert client.post("/api/cloud/settings", json={"address": at}).json()["success"]
+    assert client.get("/api/cloud").json()["on"] is True

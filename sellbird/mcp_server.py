@@ -1179,7 +1179,7 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
             rows = box.get("cloud") or []
             return {**out, "waiting_there": [{k: r.get(k) for k in ("id", "to_email", "subject", "send_at")} for r in rows],
                     "message": "" if out.get("on") else (
-                        "The cloud sender isn't set up. The user does that once: Outbound, Approved and scheduled, "
+                        "The cloud sender isn't set up. The user does that once, under Set up, "
                         "Send while this PC is off. Don't schedule the emails any other way.")}
         return await guarded(call)
 

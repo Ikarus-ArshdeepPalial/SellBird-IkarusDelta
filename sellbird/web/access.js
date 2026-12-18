@@ -177,7 +177,7 @@ function shareOffOpen() {
 }
 async function shareOffGo() {
   closeInboxDialog();
-  if (await peopleCall('/share', 'POST', {address: ''})) showToast('Off. Sellbird opens on this computer only.', 'success');
+  if (await peopleCall('/share', 'POST', {on: false})) showToast('Off. Sellbird opens on this computer only.', 'success');
 }
 
 async function peopleCall(path, method, body) {

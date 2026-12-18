@@ -701,6 +701,7 @@ const SCREENS = {
   controls:      {place: 'setup', parent: 'setup'},
   appsettings:   {place: 'setup', parent: 'setup'},
   access:        {place: 'setup', parent: 'setup'},
+  cloudsend:     {place: 'setup', parent: 'setup'},
   activity:      {place: 'setup', parent: 'setup'},
   events:        {place: 'setup', parent: 'setup'},
   texting:       {place: 'setup', parent: 'setup'},
@@ -898,6 +899,7 @@ function loadCurrentTab() {
     case 'controls': loadSellbirdStatus(); loadLogs(); break;
     case 'appsettings': loadUpdate(); loadClearDataCard(); break;
     case 'access': loadPeople(); break;
+    case 'cloudsend': loadCloud(); break;
   }
 }
 
@@ -5716,6 +5718,7 @@ function setupHtml(st, engine, mode, setup) {
       row('settings', 'Sending mode and keys', 'Approval or autopilot, your email provider, and the keys for checking addresses',
           left ? left + ' to finish' : mode ? (auto ? 'Autopilot' : 'Approval') : '', left || auto ? 'wait' : 'good') +
       row('limits', 'Limits and rules', 'The stop button, daily limits, quiet hours, and anything that sends without you', '', '') +
+      (isOwner() ? row('cloudsend', 'Send while this PC is off', 'Your own Cloudflare server sends approved emails from your Gmail at their time', '', '') : '') +
       row('neveremail', 'Opt-outs and bounces', 'Everyone Sellbird will never email again, and why', '', '') + '</div>') +
     sec('su-finding', 'Finding people', '<div class="w">' +
       row('company', 'Your company', 'What you sell, who you sell to, the offer every first email ends with, your address', '', '') +
@@ -5759,7 +5762,7 @@ function setupHtml(st, engine, mode, setup) {
 }
 
 const SETUP_ICONS = {company: 'company', campaigns: 'campaigns', signals: 'signals', discover: 'discover', leads: 'inboxes', mentionsetup: 'message',
-                     inboxes: 'inboxes', settings: 'settings', controls: 'controls', appsettings: 'download', access: 'contacts', activity: 'activity', help: 'help',
+                     inboxes: 'inboxes', settings: 'settings', controls: 'controls', appsettings: 'download', access: 'contacts', cloudsend: 'arrow', activity: 'activity', help: 'help',
                      events: 'arrow', suite: 'sparkle', texting: 'message', records: 'check', neveremail: 'flag',
                      limits: 'alert', agent: 'sparkle'};
 

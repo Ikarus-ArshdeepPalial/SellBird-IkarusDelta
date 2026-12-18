@@ -4,10 +4,11 @@ Teammates open ``https://sellbird-app.<you>.workers.dev`` (share_server/). It
 signs them in with Google and passes each request down a private tunnel with a
 signed, one-minute note saying whose email it is. Here the note is checked; who
 may come in, and what they can do, is only ever People with access
-(sellbird.people_access). Both settings are in .env:
+(sellbird.people_access). The settings are in .env:
 
   SHARE_ADDRESS   the address, https://...; empty means sharing is off
   SHARE_SECRET    the same long random value the address has
+  SHARE_OFF       anything: turned off, with the other two kept
 """
 
 from __future__ import annotations
@@ -50,6 +51,8 @@ def clean_address(value) -> str:
 
 def share_from(values: dict[str, str]) -> Share | None:
     """The settings to use, or None: off, or not safe to switch on."""
+    if str(values.get("SHARE_OFF") or "").strip():
+        return None
     try:
         address = clean_address(values.get("SHARE_ADDRESS"))
     except ValueError:

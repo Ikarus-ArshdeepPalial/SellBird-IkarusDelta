@@ -156,3 +156,14 @@ def test_the_note_matches_what_the_address_really_signs(shared):
     sent = run(LOGIN, BACK, {"path": "/api/me"}, tunnel="up")["sent"][0]["headers"]["x-sellbird-share"]
     assert sharing.email_from([sent], SECRET) == ANA
     assert sharing.email_from([sent, sent], SECRET) is None
+
+
+def test_turning_off_keeps_it_ready_to_turn_back_on(shared):
+    visit, call = shared
+    visit.turn_on()
+    add(call)
+    assert call(None, "POST", "/api/people/share", {"on": False}).json()["success"]
+    assert visit().status_code == 400
+    assert call(None, "GET", "/api/people").json()["share"] == {"on": False, "address": f"https://{HOST}", "has_secret": True}
+    assert call(None, "POST", "/api/people/share", {"address": f"https://{HOST}"}).json()["on"] is True
+    assert visit().status_code == 200

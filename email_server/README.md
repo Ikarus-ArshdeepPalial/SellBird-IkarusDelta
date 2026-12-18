@@ -41,8 +41,7 @@ npx wrangler secret put SEND_SECRET
 
 Use a new one, not the tracking or sharing secret.
 
-**3. Connect Sellbird.** Outbound → Waiting for you → Approved and scheduled → **Send while
-this PC is off**. Type the address and the `SEND_SECRET`, then press **Connect** beside each
+**3. Connect Sellbird.** Set up → **Send while this PC is off**. Type the address and the `SEND_SECRET`, then press **Connect** beside each
 inbox: Google opens on this computer and asks to allow sending. It uses the Google app Sellbird
 already has, so there is nothing to set up in Google Cloud.
 
@@ -51,7 +50,7 @@ presses Publish app (Google Auth Platform → Audience), then connect the inbox 
 
 ## Use it
 
-Approve emails as usual, press **Send while this PC is off**, then **Hand over**. Sellbird says
+Approve emails as usual. Outbound → Approved and scheduled → **Send while this PC is off**, then **Hand over**. Sellbird says
 how many went and when they go. Then the computer can be turned off.
 
 - **Take back** one email or all of them any time Sellbird is open. **Pause all sending** holds
