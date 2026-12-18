@@ -74,6 +74,7 @@ pane_sessions = auth.PaneSessions()
 from sellbird.approvals import ApproverDevices  # noqa: E402
 approver_devices = ApproverDevices(APPROVER_DEVICES_FILE)
 # Teammates with a token of their own: full access or view only.
+from sellbird import sharing  # noqa: E402
 from sellbird.people_access import People, PeopleError  # noqa: E402
 people_store = People(PEOPLE_FILE)
 AGENT_ACCESS_KEY = "agent_access"   # 'off' cuts the agent off; anything else is on
@@ -107,6 +108,10 @@ async def _note_agent_client(name: str) -> None:
     _agent_client_seen = name
 
 
+# The address teammates open from anywhere (sellbird/sharing.py), read live from .env.
+share_settings = sharing.Sharing(lambda: ENV_FILE, lambda: _read_env_file())
+
+
 async def _record_person_change(words: str) -> None:
     state = _state()
     await state.init_db()
@@ -118,7 +123,7 @@ app.add_middleware(agent_policy.AgentPolicy, is_off=_agent_is_off, record=_recor
                    client_seen=_note_agent_client)
 app.add_middleware(auth.DashboardGuard, store=token_store, agent_store=agent_token_store,
                    panes=pane_sessions, approvers=approver_devices, people=people_store,
-                   record_person=_record_person_change)
+                   record_person=_record_person_change, share=share_settings)
 
 
 class home_middleware:
@@ -2946,9 +2951,43 @@ async def get_people(request: Request):
     if refused:
         return refused
     try:
-        return {"people": people_store.listing()}
+        people, problem = people_store.listing(), ""
     except PeopleError as e:
-        return {"people": [], "problem": str(e)}
+        people, problem = [], str(e)
+    env = _read_env_file()
+    return {"people": people, **({"problem": problem} if problem else {}),
+            "share": {"on": share_settings.get() is not None, "address": env.get("SHARE_ADDRESS", ""),
+                      "has_secret": len(env.get("SHARE_SECRET", "")) >= sharing.SECRET_MIN}}
+
+
+@app.post("/api/people/share")
+async def set_share(request: Request):
+    """{"address": "https://...", "secret": "..."}: let the people on the list in
+    from anywhere, through the shared address. An empty address turns it off; an
+    empty secret keeps the saved one. The secret is never sent back or logged."""
+    refused = _owner_only(request)
+    if refused:
+        return refused
+    body = await _json_body(request)
+    try:
+        address = sharing.clean_address(body.get("address"))
+    except ValueError as e:
+        return _refuse(str(e), 400)
+    secret = str(body.get("secret") or "").strip()
+    if secret and not re.fullmatch(r"[A-Za-z0-9_+/=.-]{%d,256}" % sharing.SECRET_MIN, secret):
+        return _refuse(f"The secret is at least {sharing.SECRET_MIN} letters and numbers, with no spaces.", 400)
+    async with _env_lock:
+        if address and not secret and len(_read_env_file().get("SHARE_SECRET", "")) < sharing.SECRET_MIN:
+            return _refuse("Paste the secret too: the same one the address has.", 400)
+        try:
+            _write_env_file({"SHARE_ADDRESS": address, **({"SHARE_SECRET": secret} if secret else {})})
+        except OSError as e:
+            logger.warning("Failed to write .env: %s", e)
+            return _refuse("Couldn't write the .env file.", 500)
+    state = _state()
+    await state.init_db()
+    await state.log_action("share_on" if address else "share_off", "user", {})
+    return {"success": True, "on": share_settings.get() is not None}
 
 
 async def _people_change(request: Request, action: str, change, with_token: bool = False):
@@ -2971,13 +3010,20 @@ async def _people_change(request: Request, action: str, change, with_token: bool
 @app.post("/api/people")
 async def add_person_access(request: Request):
     return await _people_change(request, "access_added",
-                                lambda b: people_store.add(b.get("name"), b.get("role")), with_token=True)
+                                lambda b: people_store.add(b.get("name"), b.get("role"), b.get("email")),
+                                with_token=True)
 
 
 @app.post("/api/people/{person_id}/role")
 async def set_person_role(person_id: str, request: Request):
     return await _people_change(request, "access_changed",
                                 lambda b: people_store.set_role(person_id, b.get("role")))
+
+
+@app.post("/api/people/{person_id}/email")
+async def set_person_email(person_id: str, request: Request):
+    return await _people_change(request, "access_email",
+                                lambda b: people_store.set_email(person_id, b.get("email")))
 
 
 @app.post("/api/people/{person_id}/link")
@@ -3573,12 +3619,13 @@ async def get_outbox_api(sent: str = "all"):
         # Mail going out right now leads the list.
         approved = (await state.get_outbox(status="sending", limit=10)
                     + await state.get_outbox(status="approved", limit=50))
+        by_you = await state.get_outbox(status="by_you", limit=200)
         failed = await query_db(
             "SELECT * FROM outbox WHERE status IN ('failed','rejected','cancelled') "
             "ORDER BY updated_at DESC LIMIT 25")
         try:
             from sellbird.inbox_routes import annotate_outbox
-            inboxes = await annotate_outbox(pending + approved, failed)
+            inboxes = await annotate_outbox(pending + approved + by_you, failed)
         except Exception as e:
             # The Outbox still opens when the inboxes can't be read.
             logger.warning(
@@ -3595,6 +3642,7 @@ async def get_outbox_api(sent: str = "all"):
             "pending_total": int((await query_db(
                 "SELECT COUNT(*) AS n FROM outbox WHERE status = 'pending_review'"))[0]["n"]),
             "approved": approved,
+            "by_you": by_you,
             "sent": (await query_db(
                 f"SELECT * FROM outbox WHERE status = 'sent' AND {SENT_SHOWS.get(sent, '1')} "
                 f"ORDER BY sent_at DESC LIMIT {25 if SENT_SHOWS.get(sent, '1') == '1' else 100}")),
@@ -4210,7 +4258,7 @@ async def mark_prospect_sent(prospect_id: str, request: Request):
                 return {"success": True, "sent": True, "status": current}
             previous = await state.get_setting(key) or "queued"
             await state.update_prospect_status(
-                prospect_id, previous if previous in HAND_SENDABLE_STATUSES else "queued")
+                prospect_id, previous if previous in (*HAND_SENDABLE_STATUSES, "contacted") else "queued")
             await state.delete_setting(key)
             # What marking sent cancelled comes back for review, never straight out.
             changed = await state.restore_hand_cancelled_outbox(
@@ -4227,6 +4275,20 @@ async def mark_prospect_sent(prospect_id: str, request: Request):
         return {"success": True, "sent": sent}
     except Exception as e:
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
+
+
+@app.post("/api/outbox/{item_id}/by-you")
+async def outbox_by_you(item_id: str, request: Request):
+    """{"on": true}: you'll send this email from your own mailbox. Sellbird
+    never sends it, and waits to see it in Sent. {"on": false}: back to
+    waiting for your approval. Sends nothing."""
+    on = _flag((await _json_body(request)).get("on"))
+    state = _state()
+    await state.init_db()
+    if not await state.set_by_you(item_id, on):
+        return _refuse("That email is already sending or sent." if on else "That email isn't one you're sending.")
+    await state.log_action("by_you" if on else "by_you_undone", _who(request), {"outbox_id": item_id})
+    return {"success": True}
 
 
 @app.post("/api/outbox/{item_id}/reject")

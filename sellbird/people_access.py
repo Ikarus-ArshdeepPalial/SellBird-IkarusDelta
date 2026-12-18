@@ -72,6 +72,14 @@ def clean_name(name) -> str:
     return " ".join("".join(c if c.isprintable() else " " for c in str(name or "")).split())
 
 
+def clean_email(value) -> str:
+    """Their Google email in small letters, "" for none. PeopleError when it isn't one."""
+    email = str(value or "").strip().lower()
+    if email and (len(email) > 254 or not re.fullmatch(r"[a-z0-9.!#$%&'+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+", email)):
+        raise PeopleError("That doesn't look like an email address.")
+    return email
+
+
 class People:
     def __init__(self, path: Path, clock=time.time):
         self._lock = threading.RLock()
@@ -161,15 +169,35 @@ class People:
             self._note_visit(found["id"])
             return {k: found[k] for k in ("id", "name", "role")}
 
+    def by_email(self, email: str) -> dict | None:
+        """The person signed in with Google as ``email`` (sellbird.sharing), or None."""
+        want = str(email or "").strip().lower()
+        with self._lock:
+            try:
+                found = [p for p in self._read() if want and p.get("email") == want]
+            except PeopleError as e:
+                logger.warning("%s", e)
+                return None
+            if len(found) != 1:
+                return None
+            self._note_visit(found[0]["id"])
+            return {k: found[0][k] for k in ("id", "name", "role")}
+
     # ── What the owner does ──
 
     def listing(self) -> list[dict]:
         with self._lock:
             seen = self._seen()
-            return [{"id": p["id"], "name": p["name"], "role": p["role"],
+            return [{"id": p["id"], "name": p["name"], "role": p["role"], "email": p.get("email", ""),
                      "added": p.get("added"), "last_seen": seen.get(p["id"])} for p in self._read()]
 
-    def add(self, name, role) -> tuple[dict, str]:
+    @staticmethod
+    def _free(people: list[dict], email: str, but: str = "") -> None:
+        taken = next((p for p in people if email and p.get("email") == email and p["id"] != but), None)
+        if taken:
+            raise PeopleError(f"{taken['name']} already has that email.")
+
+    def add(self, name, role, email="") -> tuple[dict, str]:
         """A new person and their token, which is never shown again."""
         name = clean_name(name)
         if not name:
@@ -178,14 +206,16 @@ class People:
             raise PeopleError(f"Keep the name under {NAME_MAX} characters.")
         if role not in ROLES:
             raise PeopleError("Choose full access or view only.")
+        email = clean_email(email)
         with self._lock:
             people = self._read()
+            self._free(people, email)
             if any(p["name"].casefold() == name.casefold() for p in people):
                 raise PeopleError(f"{name} already has access. Use a different name, or make them a new link.")
             if len(people) >= MAX_PEOPLE:
                 raise PeopleError(f"At most {MAX_PEOPLE} people can have access.")
             token = secrets.token_urlsafe(32)
-            person = {"id": secrets.token_hex(6), "name": name, "role": role,
+            person = {"id": secrets.token_hex(6), "name": name, "role": role, "email": email,
                       "digest": _digest(token), "added": self._clock()}
             self._save([*people, person])
             return {k: person[k] for k in ("id", "name", "role")}, token
@@ -204,6 +234,13 @@ class People:
         if role not in ROLES:
             raise PeopleError("Choose full access or view only.")
         return self._change(person_id, role=role)
+
+    def set_email(self, person_id: str, email) -> dict:
+        """The Google email they sign in with; "" ends their access from outside."""
+        email = clean_email(email)
+        with self._lock:
+            self._free(self._read(), email, but=person_id)
+            return self._change(person_id, email=email)
 
     def new_token(self, person_id: str) -> tuple[dict, str]:
         """A fresh token; the old one stops working."""
@@ -254,6 +291,7 @@ _WORDS: tuple[tuple[str, str | None], ...] = (
     (r"/api/outbox/approve-all|/api/approve/[^/]+/all", "approved all the waiting emails"),
     (r"/api/outbox/[^/]+/approve", "approved an email"),
     (r"/api/outbox/[^/]+/reject", "chose not to send an email"),
+    (r"/api/outbox/[^/]+/by-you", "chose who sends an email"),
     (r"/api/outbox/[^/]+/test|/api/approve/[^/]+/emails/[^/]+/test", "sent a test email"),
     (r"/api/sending/pause", "paused sending"),
     (r"/api/sending/resume", "turned sending back on"),

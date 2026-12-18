@@ -128,6 +128,7 @@ const STATUS = {
   removed:        ['Removed', 'idle'],
   rejected:       ['Rejected', 'idle'],
   cancelled:      ['Cancelled', 'idle'],
+  by_you:         ['You send it', 'waiting'],
   // signals
   proposed:       ['Waiting on you', 'waiting'],
   confirmed:      ['Confirmed', 'good'],
@@ -470,11 +471,18 @@ function actionWords(a) {
     case 'reply_after_opt_out': return who + ' wrote again after opting out · no reply sent';
     case 'escalation': return 'Flagged ' + who + ' for you' + (d.reason ? ' · ' + escHtml(d.reason) : '');
     case 'bounce': return 'Email to ' + who + ' bounced';
+    case 'sent_by_you': return d.what === 'draft' ? 'You sent email ' + escHtml(String(d.step || 1)) + ' to ' + who + ' yourself'
+      : d.what === 'reply' ? 'You answered ' + who + ' yourself' : 'You emailed ' + who + ' yourself · Sellbird\'s emails to them stopped';
+    case 'by_you': return 'You chose to send an email yourself';
+    case 'by_you_undone': return 'You gave an email back to Sellbird';
     case 'manual_send': return 'You marked a contact as emailed by hand';
     case 'manual_send_undone': return 'You undid a hand-sent mark';
     case 'person_call': return 'You ' + escHtml(d.what || 'made a change');
     case 'access_added': return 'You gave ' + escHtml(d.name) + (d.role === 'head' ? ' full access' : ' view-only access');
     case 'access_changed': return 'You changed ' + escHtml(d.name) + ' to ' + (d.role === 'head' ? 'full access' : 'view only');
+    case 'access_email': return 'You changed the email ' + escHtml(d.name) + ' signs in with';
+    case 'share_on': return 'You let people on the list open Sellbird from anywhere';
+    case 'share_off': return 'You turned off opening Sellbird from anywhere';
     case 'access_new_link': return 'You made a new link for ' + escHtml(d.name);
     case 'access_removed': return 'You removed ' + escHtml(d.name) + '’s access';
     case 'update_started': return 'You updated Sellbird';
@@ -565,6 +573,8 @@ async function api(path, opts) {
 let _locked = false;
 
 async function lockIfRefused(r) {
+  // From the shared address: signed out, or taken off the list. Its own page says so.
+  if (isShared() && (r.status === 401 || r.headers.get('x-sellbird-access'))) { location.reload(); return true; }
   if (r.status !== 401 && r.status !== 503) {
     if (r.ok && _locked) hideLock();
     return false;
@@ -2587,6 +2597,7 @@ async function loadOutbox() {
   _desk.items = pending;
   _desk.footer = data.footer || '';
   _desk.testTo = data.test_to || '';
+  _desk.sendAs = data.test_to || '';
   _desk.sign = data.sign || {};
   _desk.inboxes = data.inboxes || [];
   // Keep the desk on the draft being edited even if the list shifted.
@@ -2659,15 +2670,22 @@ async function loadOutbox() {
       '<button type="button" class="chip-btn' + (f[0] === _sentShow ? ' on' : '') + '" aria-pressed="' + (f[0] === _sentShow) +
       '" onclick="sentFilter(\'' + f[0] + '\')">' + f[1] + ' <b>' + (sc[f[0]] || 0) + '</b></button>').join('') + '</div>'} : null;
 
+  const mine = data.by_you || [];
   list.innerHTML = '<div class="secs one">' +
     table('Approved and scheduled', data.approved, [
       ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Step', r => r.step], ['Subject', r => r.subject],
       ['From', r => fromCell(r), true, true],
       ['Sends', r => r.status === 'sending' ? badge(r.status) : escHtml(formatDate(r.send_at)), true, true],
     ], go('See the calendar', "goTab('calendar')")) +
-    table('Recently sent', data.sent, [
+    table('You\'re sending these', mine, [
       ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Step', r => r.step], ['Subject', r => r.subject],
-      ['Sent', r => formatDate(r.sent_at), true],
+      ['', r => '<a class="btn btn-secondary btn-sm" target="_blank" rel="noopener noreferrer" href="' + safeHref(gmailLink(r)) + '">Open in Gmail</a> ' +
+        '<button type="button" class="btn btn-ghost btn-sm" onclick="byYou(' + jsq(r.id) + ',false)">Let Sellbird send it</button>', false, true],
+    ]) + (mine.length ? '<p class="form-note" style="margin-top:-12px">Send or schedule these from Gmail. Sellbird never sends them, and marks each one sent when it shows up in your Sent folder. ' +
+      'Once scheduled in Gmail, only Gmail can stop it: pausing Sellbird doesn\'t.</p>' : '') +
+    table('Recently sent', data.sent, [
+      ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Step', r => r.step || '—'], ['Subject', r => r.subject],
+      ['Sent', r => formatDate(r.sent_at) + (r.sent_by === 'you' ? ' · by you' : ''), true],
       ['Opened', r => openedCell(r), true, true],
     ], go('Open the numbers', "openStat('sent')"), sentBar) +
     table('Didn\'t send', data.failed, [
@@ -2804,6 +2822,24 @@ async function resendSave(id) {
   if (!res || !res.success) { showToast(failMsg(res, 'Couldn\'t do that.'), 'error'); return; }
   closeInboxDialog();
   showToast(res.message, 'success');
+  loadOutbox();
+}
+
+// A filled-in Gmail window for an email you send yourself. Schedule it there.
+function gmailLink(r) {
+  const body = String(r.body || '').trimEnd(), foot = _desk.footer || '';
+  const from = (r.from_inbox || {}).address || _desk.sendAs || '';
+  return 'https://mail.google.com/mail/?view=cm&fs=1' + (from ? '&authuser=' + encodeURIComponent(from) : '') +
+    '&to=' + encodeURIComponent(r.to_email || '') + '&su=' + encodeURIComponent(r.subject || '') +
+    '&body=' + encodeURIComponent(body + (foot && !body.endsWith(foot) ? '\n\n' + foot : ''));
+}
+
+async function byYou(id, on) {
+  if (on && deskBusy()) return;
+  const d = await api('/api/outbox/' + encodeURIComponent(id) + '/by-you', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({on})});
+  if (!d || !d.success) showToast(failMsg(d, 'Couldn\'t change that.'), 'error');
+  else showToast(on ? 'Yours to send. It\'s under "You\'re sending these", with Open in Gmail.' : 'Back to waiting for your approval.', 'success');
   loadOutbox();
 }
 
@@ -3219,6 +3255,8 @@ function renderDraft(it) {
       '<button class="btn btn-sm" onclick="deskEdit(' + jsq(it.id) + ')">Edit <kbd>E</kbd></button>' +
       '<button class="btn btn-ghost btn-sm" onclick="outboxAct(' + jsq(it.id) + ',\'reject\')">Skip <kbd>R</kbd></button>' +
       '<button class="btn btn-ghost btn-sm" onclick="testOpen(' + jsq(it.id) + ')">Send me a test</button>' +
+      (it.kind === 'sequence' ? '<button class="btn btn-ghost btn-sm" onclick="byYou(' + jsq(it.id) + ',true)" ' +
+        'title="Send or schedule it from Gmail. Sellbird leaves it alone and notices when it goes">I\'ll send this myself</button>' : '') +
       (it.kind === 'sequence' ? '<button class="btn btn-ghost btn-sm" onclick="redraft(' + jsq(it.id) + ')" ' +
         'title="Drop this draft and have Sellbird write it again with your current offer and rules">Write again</button>' : '') +
       onlyYou();
@@ -6942,7 +6980,7 @@ function trackHtml(e) {
   const evs = e.events || [], opens = evs.filter(x => x.kind === 'open'), n = e.open_count || 0;
   // A box like the email's own, named after it.
   const box = inner => '<div class="thread-email trk-box"><div class="te-head">' + icon('usage') + '<b>' +
-    (e.kind === 'reply' ? 'Reply' : 'Email ' + escHtml(String(e.step))) + '</b><span>tracking</span></div><div class="trk-in">' + inner + '</div></div>';
+    (e.kind === 'own' ? 'Your email' : e.kind === 'reply' ? 'Reply' : 'Email ' + escHtml(String(e.step))) + '</b><span>tracking</span></div><div class="trk-in">' + inner + '</div></div>';
   let h = '<dl class="trk">' + row('Sent', escHtml(formatDate(e.sent_at))) +
     row('Delivery', e.bounced_at ? '<span class="mini t-bad">Bounced</span>' : '<span class="mini t-good" title="Nothing came back. Gmail doesn\'t confirm delivery, so it can still be in spam.">No bounce</span>');
   if (e.bounced_at) h += row('Came back', escHtml(formatDate(e.bounced_at)));
@@ -6989,8 +7027,8 @@ function personHtml(d) {
     if (it.email) {
       const e = it.email;
       return turn('<div class="thread-email"><div class="te-head">' + icon('campaigns') +
-        '<b>' + (e.kind === 'reply' ? 'Reply' : 'Email ' + escHtml(String(e.step))) + '</b><span>' + escHtml(e.subject) + '</span>' +
-        badge(e.status) + '<span class="te-when">' + relTime(it.ts) + '</span></div>' +
+        '<b>' + (e.kind === 'own' ? 'Your email' : e.kind === 'reply' ? 'Reply' : 'Email ' + escHtml(String(e.step))) + '</b><span>' + escHtml(e.subject) + '</span>' +
+        badge(e.status) + (e.sent_by === 'you' ? '<span class="tag">Sent by you</span>' : '') + '<span class="te-when">' + relTime(it.ts) + '</span></div>' +
         '<div class="te-body">' + mailBody(e.body) + '</div></div>', trackHtml(e));
     }
     const m = it.msg, sent = m.sender !== 'prospect';
@@ -7594,7 +7632,7 @@ showTab(fromHash(), {fromHash: true, focus: false, initial: true});
 // Remember this browser for approval links, once, if it's your own sign-in
 // (the server ignores a pane the agent opened, and stops after "Forget all").
 (async () => {
-  if (!(await approverThisBrowser())) await approverFetch('/api/approver/auto', 'POST');
+  if (!isShared() && !(await approverThisBrowser())) await approverFetch('/api/approver/auto', 'POST');
 })();
 setTimeout(() => document.body.classList.remove('first-load'), 700);
 loadMe();
@@ -7602,15 +7640,17 @@ loadSellbirdStatus();
 loadAgentReport();
 listenForGoTo();
 // The agent chip and the answer lines: what the agent did, kept fresh.
-setInterval(() => { if (!document.hidden && !_locked) loadAgentReport(); }, 30000);
+// Less often from the shared address, where every request counts towards a free daily limit.
+const CALM = isShared() ? 4 : 1;
+setInterval(() => { if (!document.hidden && !_locked) loadAgentReport(); }, 30000 * CALM);
 setInterval(() => { if (!document.hidden && !_locked) loadUpdate(); }, 15 * 60 * 1000);
 
 // Agent status: quick poll (not while locked: it would only be refused)
-setInterval(() => { if (!_locked) loadSellbirdStatus(); }, 8000);
+setInterval(() => { if (!_locked && !(isShared() && document.hidden)) loadSellbirdStatus(); }, 8000 * CALM);
 // A long job (finding businesses, reading websites) in the top bar, from any page.
 loadJobChip();
 loadUpdate();
-setInterval(() => { if (!document.hidden && !_locked) loadJobChip(); }, 6000);
+setInterval(() => { if (!document.hidden && !_locked) loadJobChip(); }, 6000 * CALM);
 
 
 // Nav counts stay live wherever you are, so "something needs me" is visible
@@ -7620,7 +7660,7 @@ setInterval(async () => {
   const data = await api('/api/today');
   if (!data || data.error) return;
   applyCounts(data);
-}, 20000);
+}, 20000 * CALM);
 
 // Data tabs: auto-refresh live views without clobbering anything in progress.
 // Outbox, settings and help are deliberately excluded — re-rendering the desk
@@ -7640,7 +7680,7 @@ setInterval(() => {
     case 'usage': loadUsage(); break;
     case 'controls': loadLogs(); break;
   }
-}, 15000);
+}, 15000 * CALM);
 
 
 // ── Your company (sellbird.offer): what Sellbird writes from, and the offer ──

@@ -85,6 +85,7 @@
     <span id="header-status-text">Checking…</span>
   </button>
   <span class="tag" id="me-badge" hidden></span>
+  <button type="button" class="btn btn-ghost btn-sm" id="share-out" hidden onclick="shareSignOut()">Sign out</button>
   <button type="button" class="jobchip" id="job-chip" hidden onclick="goTab('discover')" title="A job is running. Open Find businesses"></button>
   <button type="button" class="jobchip" id="update-chip" hidden onclick="updateOpen()"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Update Sellbird</button>
   <button type="button" class="agentchip not-connected" id="agent-chip" onclick="goTab('agent')" aria-label="Your agent. Open its settings"><span class="dot-live" aria-hidden="true"></span><span class="lbl">Your agent</span></button>
@@ -707,7 +708,7 @@
 
 <!-- People with access: teammates with their own link (access.js) -->
 <div id="access" class="section">
-  <div class="section-head"><div><h1 tabindex="-1">People with access</h1><p>Give a teammate their own link, and take it back any time.</p></div></div>
+  <div class="section-head"><div><h1 tabindex="-1">People with access</h1><p>Choose who can open Sellbird and what they can do. Take it back any time.</p></div></div>
   <div id="access-body" class="secs one"><span class="skel"></span><span class="skel"></span></div>
 </div>
 

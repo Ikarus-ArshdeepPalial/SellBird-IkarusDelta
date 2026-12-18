@@ -163,8 +163,8 @@ def test_the_agent_cannot_reach_it():
         assert not agent_policy.agent_may(method, path)
 
 
-def test_the_list_holds_names_and_digests_only(tmp_path):
+def test_the_list_holds_no_tokens(tmp_path):
     people = people_access.People(tmp_path / "p.json")
     people.add("Ana\nExample", "member")
     row = json.loads((tmp_path / "p.json").read_text(encoding="utf-8"))["people"][0]
-    assert row["name"] == "Ana Example" and set(row) == {"id", "name", "role", "digest", "added"}
+    assert row["name"] == "Ana Example" and set(row) == {"id", "name", "role", "email", "digest", "added"}

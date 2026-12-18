@@ -46,6 +46,10 @@ WRITABLE_EMAIL_STATUSES = ("verified", "risky")
 MANUAL_SEND_KEY = "manual_send:"
 # Outbox cancel reason for mail the user sent by hand instead; undo restores it.
 HAND_SENT_REASON = "sent_by_hand"
+# Outbox status: you said you'd send this one from your own mailbox. Sellbird
+# never sends it, and its follow-ups wait until it shows up in Sent
+# (sellbird.sent_sync).
+BY_YOU = "by_you"
 # Set when you undo someone's opt-out: Sellbird's first reply to them after
 # that waits for your approval, even on autopilot. Cleared once it has.
 REVIEW_NEXT_REPLY_KEY = "review_next_reply:"
@@ -751,6 +755,11 @@ MIGRATIONS: list[str] = [
       AND NOT EXISTS (SELECT 1 FROM outbox later WHERE later.status = 'sent'
         AND lower(trim(later.to_email)) = lower(trim(outbox.to_email)) AND later.sent_at > outbox.sent_at);
     """,
+    # v31: 'you' when the email went out from your own mailbox, not from
+    # Sellbird (sent_sync). kind 'own' is one you wrote yourself.
+    """
+    ALTER TABLE outbox ADD COLUMN sent_by TEXT DEFAULT '';
+    """,
 ]
 
 
@@ -1046,7 +1055,7 @@ class StateManager:
             if status == "skipped":
                 cursor = await db.execute(
                     f"UPDATE outbox SET status = 'cancelled', error = ?, updated_at = ? "
-                    f"WHERE status IN ('pending_review', 'approved') AND prospect_id IN "
+                    f"WHERE status IN ('pending_review', 'approved', 'by_you') AND prospect_id IN "
                     f"(SELECT id FROM prospects WHERE company_id IN ({marks}))",
                     (PICK_SKIP_REASON, now, *ids))
                 out["drafts_cancelled"] = cursor.rowcount or 0
@@ -1930,7 +1939,7 @@ class StateManager:
             emails = await rows(
                 "SELECT id, campaign_id, step, kind, subject, body, status, send_at, sent_at, created_at,"
                 " track_id, open_count, first_opened_at, last_opened_at, track_links, click_count, last_clicked_at,"
-                " bounced_at FROM outbox WHERE prospect_id = ? ORDER BY COALESCE(sent_at, send_at, created_at)",
+                " bounced_at, sent_by FROM outbox WHERE prospect_id = ? ORDER BY COALESCE(sent_at, send_at, created_at)",
                 (prospect_id,))
             events = await rows(
                 "SELECT e.track_id, e.kind, e.link, e.at, e.auto FROM track_events e JOIN outbox o"
@@ -2182,7 +2191,7 @@ class StateManager:
         async with self._connect() as db:
             cursor = await db.execute(
                 """UPDATE outbox SET to_email = ?, status = 'pending_review', updated_at = ?
-                   WHERE prospect_id = ? AND status IN ('pending_review', 'approved')""",
+                   WHERE prospect_id = ? AND status IN ('pending_review', 'approved', 'by_you')""",
                 (_norm(email), _utcnow().isoformat(), prospect_id))
             await db.commit()
             return cursor.rowcount or 0
@@ -2320,7 +2329,7 @@ class StateManager:
                 "SELECT 1 FROM outbox p WHERE p.prospect_id = o.prospect_id "
                 "AND p.campaign_id = o.campaign_id AND p.kind = 'sequence' "
                 "AND p.step = o.step - 1 "
-                "AND p.status IN ('pending_review', 'approved', 'sending')))")
+                "AND p.status IN ('pending_review', 'approved', 'sending', 'by_you')))")
         sql = "SELECT * FROM outbox o"
         if where:
             sql += " WHERE " + " AND ".join(where)
@@ -2389,7 +2398,7 @@ class StateManager:
                "SELECT 1 FROM outbox p WHERE p.prospect_id = o.prospect_id "
                "AND p.campaign_id = o.campaign_id AND p.kind = 'sequence' "
                "AND p.step = o.step - 1 "
-               "AND p.status IN ('pending_review', 'approved', 'sending')))")
+               "AND p.status IN ('pending_review', 'approved', 'sending', 'by_you')))")
         if stored_verdicts:
             # A verdict is stored as JSON under prefix + the lower-cased
             # address, with the facts it was decided on and when.
@@ -2445,6 +2454,84 @@ class StateManager:
                 (*fields.values(), _utcnow().isoformat(), item_id),
             )
             await db.commit()
+
+    # ── Email you send from your own mailbox (sellbird.sent_sync) ──
+
+    async def set_by_you(self, item_id: str, on: bool) -> int:
+        """Leave one sequence email to the user, or take it back (it then
+        waits for approval again). Returns rows changed (0/1)."""
+        was = ("pending_review", "approved") if on else (BY_YOU, BY_YOU)
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE outbox SET status = ?, approved_by = '', error = '', updated_at = ? "
+                "WHERE id = ? AND kind = 'sequence' AND status IN (?, ?)",
+                (BY_YOU if on else "pending_review", _utcnow().isoformat(), item_id, *was))
+            await db.commit()
+            return cursor.rowcount
+
+    async def outbox_for_prospect(self, prospect_id: str) -> list[dict]:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("SELECT * FROM outbox WHERE prospect_id = ?", (prospect_id,)) as cursor:
+                return [dict(r) for r in await cursor.fetchall()]
+
+    async def mark_sent_by_you(self, item_id: str, *, sent_at: str, subject: str, body: str, message_id: str,
+                               thread_ref: str, mailbox_id: str) -> bool:
+        """Sellbird's draft, found in the user's Sent folder. What's left of
+        the thread goes from the inbox it was sent from."""
+        now = _utcnow().isoformat()
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE outbox SET status = 'sent', sent_by = 'you', error = '', provider = 'gmail', sent_at = ?, "
+                "subject = ?, body = ?, message_id = ?, thread_ref = ?, mailbox_id = ?, updated_at = ? "
+                "WHERE id = ? AND status IN ('by_you', 'pending_review', 'approved', 'sending', 'failed')",
+                (sent_at, subject, body, message_id, thread_ref, mailbox_id, now, item_id))
+            if cursor.rowcount:
+                await db.execute(
+                    "UPDATE outbox SET mailbox_id = ? WHERE kind = 'sequence' AND campaign_id != '' "
+                    "AND status IN ('pending_review', 'approved', 'by_you') AND (campaign_id, prospect_id) = "
+                    "(SELECT campaign_id, prospect_id FROM outbox WHERE id = ?)", (mailbox_id, item_id))
+            await db.commit()
+            return cursor.rowcount == 1
+
+    async def add_sent_by_you(self, prospect_id: str, to_email: str, *, kind: str, sent_at: str, subject: str,
+                              body: str, message_id: str, thread_ref: str, mailbox_id: str,
+                              conversation_id: str = "") -> None:
+        """An email the user wrote and sent themselves."""
+        async with self._connect() as db:
+            await db.execute(
+                "INSERT INTO outbox (id, prospect_id, conversation_id, step, kind, to_email, subject, body, status, "
+                "send_at, sent_at, provider, message_id, thread_ref, mailbox_id, sent_by) "
+                "VALUES (?, ?, ?, 0, ?, ?, ?, ?, 'sent', ?, ?, 'gmail', ?, ?, ?, 'you')",
+                (_new_id(), prospect_id, conversation_id, kind, _norm(to_email), subject, body, sent_at, sent_at,
+                 message_id, thread_ref, mailbox_id))
+            await db.commit()
+
+    async def cancel_drafted_replies(self, prospect_id: str, before: str, reason: str) -> int:
+        """Sellbird's unsent answers written before the user answered."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE outbox SET status = 'cancelled', error = ?, updated_at = ? WHERE prospect_id = ? "
+                "AND kind = 'reply' AND status IN ('pending_review', 'approved') "
+                "AND datetime(created_at) <= datetime(?)", (reason, _utcnow().isoformat(), prospect_id, before))
+            await db.commit()
+            return cursor.rowcount
+
+    async def answered_conversation(self, prospect_id: str, at: datetime) -> Conversation | None:
+        """This person's newest conversation, if they had written by ``at``."""
+        async with self._connect() as db:
+            async with db.execute("SELECT id FROM conversations WHERE prospect_id = ? ORDER BY updated_at DESC",
+                                  (prospect_id,)) as cursor:
+                ids = [r[0] for r in await cursor.fetchall()]
+        for cid in ids:
+            convo = await self.get_conversation(cid)
+            for m in convo.thread if convo else []:
+                when = m.timestamp
+                if when.tzinfo:
+                    when = when.astimezone(timezone.utc).replace(tzinfo=None)
+                if m.sender == "prospect" and when <= at:
+                    return convo
+        return None
 
     async def claim_outbox_item(self, item_id: str) -> bool:
         """Take an approved item for sending: approved → sending, atomically.
@@ -2521,10 +2608,10 @@ class StateManager:
             try:
                 async with db.execute(
                     "SELECT COUNT(*) FROM outbox WHERE prospect_id = ? AND kind = 'sequence' "
-                    "AND status IN ('sending', 'sent')", (prospect_id,)) as cursor:
+                    "AND status IN ('sending', 'sent', 'by_you')", (prospect_id,)) as cursor:
                     if (await cursor.fetchone())[0]:
                         await db.rollback()
-                        return "an email to them has already gone out"
+                        return "an email to them has already gone out, or you're sending it yourself"
                 async with db.execute("SELECT status FROM prospects WHERE id = ?", (prospect_id,)) as cursor:
                     row = await cursor.fetchone()
                 if row is None or row[0] not in ("new", "queued"):
@@ -2587,7 +2674,7 @@ class StateManager:
                 "UPDATE outbox SET status = 'rejected', updated_at = ?, "
                 "error = CASE WHEN substr(COALESCE(error, ''), 1, ?) = ? "
                 "OR substr(COALESCE(error, ''), 1, ?) = ? THEN '' ELSE error END "
-                "WHERE id = ? AND status IN ('pending_review', 'approved')",
+                "WHERE id = ? AND status IN ('pending_review', 'approved', 'by_you')",
                 (_utcnow().isoformat(), len(RECHECK_PREFIX), RECHECK_PREFIX,
                  len(UNKNOWN_HOLD_PREFIX), UNKNOWN_HOLD_PREFIX, item_id),
             )
@@ -2749,7 +2836,7 @@ class StateManager:
                 "updated_at = ? WHERE id = ? AND status != 'removed'", (now, now, prospect_id))
             cur = await db.execute(
                 "UPDATE outbox SET status = 'cancelled', error = ?, updated_at = ? "
-                "WHERE prospect_id = ? AND status IN ('pending_review', 'approved')",
+                "WHERE prospect_id = ? AND status IN ('pending_review', 'approved', 'by_you')",
                 (self.REMOVED_REASON, now, prospect_id))
             cancelled = cur.rowcount
             await db.commit()
@@ -2787,7 +2874,7 @@ class StateManager:
         async with self._connect() as db:
             cursor = await db.execute(
                 "UPDATE outbox SET status = 'cancelled', error = ?, updated_at = ? "
-                "WHERE prospect_id = ? AND status IN ('pending_review', 'approved')",
+                "WHERE prospect_id = ? AND status IN ('pending_review', 'approved', 'by_you')",
                 (reason, _utcnow().isoformat(), prospect_id),
             )
             await db.commit()
@@ -2813,7 +2900,7 @@ class StateManager:
             )
             cursor = await db.execute(
                 "UPDATE outbox SET status = 'cancelled', error = ?, updated_at = ? "
-                "WHERE kind = 'sequence' AND status IN ('pending_review', 'approved') "
+                "WHERE kind = 'sequence' AND status IN ('pending_review', 'approved', 'by_you') "
                 "AND prospect_id IN (SELECT c.id FROM prospects c, prospects p "
                 f"WHERE p.id = ? AND {_colleagues('p', 'c')})",
                 (f"{COLLEAGUE_REPLIED} ({who})", _utcnow().isoformat(), prospect_id),

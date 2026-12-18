@@ -67,6 +67,8 @@ def company_status(company: dict, prospects: list[dict], outbox: list[dict],
         return "Approved", f"Approved by you; first send due {when[:10]}" if when else "Approved by you"
     if "pending_review" in states:
         return "Draft waiting", "Email written, waiting for your review in the Outbox"
+    if "by_you" in states:
+        return "You send it", "You said you'd send this one yourself; Sellbird is waiting to see it in Sent"
 
     # The Writer picks up only 'new' contacts. A 'queued' one has had its
     # drafts staged; with nothing pending (above), they were stopped.

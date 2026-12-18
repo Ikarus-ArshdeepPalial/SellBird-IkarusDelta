@@ -1,9 +1,9 @@
 # Open Sellbird from anywhere
 
 A small Cloudflare Worker at `https://sellbird-app.<you>.workers.dev`. Visitors sign in
-with Google; only the exact emails you list get past it, through a private tunnel, to the
-computer Sellbird runs on. Their personal link (Set up → People with access) then decides
-what they can do. No domain, no card, free tier. The tunnel part (Workers VPC) is in beta
+with Google; only company emails get past it, through a private tunnel, to the computer
+Sellbird runs on. Sellbird then lets in the people under Set up → People with access, and
+nobody else: that is the only list anyone looks after. No domain, no card, free tier. The tunnel part (Workers VPC) is in beta
 and free for now.
 
 It refuses everyone until all four settings below are there. It stores and logs nothing.
@@ -36,7 +36,7 @@ with your company account:
 ```powershell
 npx wrangler secret put GOOGLE_CLIENT_ID
 npx wrangler secret put GOOGLE_CLIENT_SECRET
-npx wrangler secret put ALLOWED_EMAILS     # exact emails with commas: ana@example.com, ben@example.org
+npx wrangler secret put ALLOWED_DOMAINS    # your company's email domains: example.com, example.org
 npx wrangler secret put SHARE_SECRET       # a long random string, see below
 ```
 
@@ -44,12 +44,15 @@ For `SHARE_SECRET`, make one with
 `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. Keep it in your
 password manager: Sellbird needs the same one later.
 
-**4. Try it** in a private window: sign in, and it says **Google sign-in works**. An account
-that isn't listed sees **You don't have access**.
+`ALLOWED_DOMAINS` is the part after the @, with commas. Only change it when the company gets
+a new domain. An older `ALLOWED_EMAILS` is no longer used:
+`npx wrangler secret delete ALLOWED_EMAILS`.
 
-**Change who gets in:** run `npx wrangler secret put ALLOWED_EMAILS` again with the whole new
-list. It counts at once, also for people already signed in. A whole domain can't be listed.
-A sign-in lasts 12 hours. A new `SHARE_SECRET` signs everyone out.
+**4. Try it** in a private window: sign in, and it says **Google sign-in works**. A private
+Google account sees **Use your company account**.
+
+**Change who gets in:** in Sellbird, Set up → People with access. It counts at once, also for
+people already signed in. A sign-in lasts 12 hours. A new `SHARE_SECRET` signs everyone out.
 
 ## Part 2: the tunnel, with a test page
 
@@ -70,4 +73,14 @@ Use a harmless page on port 8000 first, never Sellbird's 5555.
    `npx wrangler deploy`.
 5. Open the address on a phone with Wi-Fi off: Google sign-in, then **Tunnel works**.
 
-Sellbird itself still refuses visits from this address. Connecting it is the next step.
+## Part 3: Sellbird
+
+1. Make the service again for Sellbird's own port: the command from part 2, step 3, with
+   `--http-port 5555` and another name, e.g. `sellbird-live`. Put its id in `wrangler.toml`
+   and `npx wrangler deploy`.
+2. In Sellbird: Set up → People with access → Developer settings → **Open from anywhere**. Type the address and
+   paste the `SHARE_SECRET`. **Turn off** there cuts everyone off at once.
+3. Add people with their company Google email, yourself too if you want to open it from
+   elsewhere. Send them the address; there is no link or password to pass on.
+
+The dashboard has to be running on that computer, and the computer awake.

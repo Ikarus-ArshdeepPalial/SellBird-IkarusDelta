@@ -78,6 +78,13 @@ function clearAuthToken() {
   try { sessionStorage.removeItem(AUTH_KEY); } catch { /* ignore */ }
 }
 
+// Opened from the shared address (share_server/): Google already said who this
+// is, so there's no token, and the sign-in there is a cookie that must go along.
+// (The cookie read here holds no secret; it only says that.)
+function isShared() {
+  return typeof document !== 'undefined' && /(?:^|;\s*)__Host-share-on=1/.test(document.cookie || '');
+}
+
 // A same-origin URL for an absolute path ("/api/..."), or null.
 function sameOriginUrl(path) {
   if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') ||
@@ -104,7 +111,7 @@ function authFetch(path, opts) {
   if (token) headers.set('Authorization', 'Bearer ' + token);
   o.headers = headers;
   o.mode = 'same-origin';
-  o.credentials = cookies ? 'same-origin' : 'omit';
+  o.credentials = cookies || isShared() ? 'same-origin' : 'omit';
   o.cache = 'no-store';
   o.redirect = 'error';
   // Not 'no-referrer': per the Fetch spec that makes a POST's Origin "null"

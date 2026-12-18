@@ -1,19 +1,21 @@
 // sellbird-app: the address teammates open from anywhere.
 //
 // 1. "Sign in with Google" proves whose email this is.
-// 2. Only the exact emails in ALLOWED_EMAILS get past here, checked on every request.
+// 2. Only company emails (ALLOWED_DOMAINS) get past here, checked on every request.
 // 3. Their request goes through a private tunnel to the computer Sellbird runs on,
 //    with a short-lived signed note saying which email it is (X-Sellbird-Share).
-//    Sellbird still wants their personal link on top.
+// 4. Sellbird lets in the people on its own list, and nobody else: Set up, People
+//    with access. Adding and removing someone happens only there.
 //
 // If a setting is missing it refuses everyone. Until the tunnel is connected it only
 // says who you signed in as. It stores and logs nothing.
 //
 // Settings, all typed in with `npx wrangler secret put NAME` (see README.md):
-// GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, ALLOWED_EMAILS, SHARE_SECRET (32+ characters).
+// GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, ALLOWED_DOMAINS, SHARE_SECRET (32+ characters).
 
 const SESSION = '__Host-share';
 const LOGIN = '__Host-share-login';
+const SIGNED_IN = '__Host-share-on';    // no secret: tells Sellbird's page it was opened from here
 const SESSION_SECONDS = 12 * 60 * 60;   // then one click on Google again
 const LOGIN_SECONDS = 10 * 60;
 const NOTE_SECONDS = 60;
@@ -30,7 +32,7 @@ const unb64 = text => Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g,
 const utf8 = text => new TextEncoder().encode(text);
 const random = () => b64(crypto.getRandomValues(new Uint8Array(32)));
 
-const hmacKey = secret => crypto.subtle.importKey('raw', utf8(secret), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign', 'verify']);
+const hmacKey = secret => crypto.subtle.importKey('raw', utf8(String(secret).trim()), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign', 'verify']);
 
 async function seal(env, purpose, data) {
   const body = b64(utf8(JSON.stringify(data)));
@@ -60,6 +62,7 @@ function cookie(request, name) {
 }
 const setCookie = (name, value, seconds) =>
   name + '=' + value + '; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=' + seconds;
+const SIGN_OUT = [setCookie(SESSION, '', 0), setCookie(SIGNED_IN, '', 0)];
 
 // ── Answers ──
 
@@ -105,14 +108,16 @@ const BACK_TO_LINK = "var h='';try{h=sessionStorage.getItem('share-link')||'';se
 // ── Who may come in ──
 
 function missingSettings(env) {
-  const missing = ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'ALLOWED_EMAILS'].filter(k => !String(env[k] || '').trim());
-  if (String(env.SHARE_SECRET || '').length < SECRET_MIN) missing.push('SHARE_SECRET');
+  const missing = ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'ALLOWED_DOMAINS'].filter(k => !String(env[k] || '').trim());
+  if (String(env.SHARE_SECRET || '').trim().length < SECRET_MIN) missing.push('SHARE_SECRET');
   return missing;
 }
 
-// Exact addresses only: "@example.com" or "*" lets nobody in.
+// The whole part after the @, exactly: "example.com" doesn't let in
+// mail.example.com, and "*" lets nobody in.
 function allowed(env, email) {
-  return /^[^\s@*]+@[^\s@*]+$/.test(email) && env.ALLOWED_EMAILS.toLowerCase().split(/[\s,;]+/).includes(email);
+  const domain = (String(email).match(/^[^\s@*]+@([^\s@*]+)$/) || [])[1];
+  return !!domain && env.ALLOWED_DOMAINS.toLowerCase().split(/[\s,;]+/).map(d => d.replace(/^@/, '')).includes(domain);
 }
 
 async function startSignIn(request, env) {
@@ -160,12 +165,13 @@ async function finishSignIn(request, env) {
   // Anyone can open a Google account under an outside address they had once.
   const vouched = claims.email_verified === true && (email.endsWith('@gmail.com') || !!claims.hd);
   if (!vouched || !allowed(env, email)) {
-    return page(403, 'You don\'t have access', (email || 'That account') + ' isn\'t on the list for this Sellbird. Ask whoever runs it to add you.',
-      {inner: signInButton('Use another account'), cookies: [done, setCookie(SESSION, '', 0)]});
+    return page(403, 'Use your company account', (email || 'That account') + ' isn\'t a company Google account for this Sellbird.',
+      {inner: signInButton('Use another account'), cookies: [done, ...SIGN_OUT]});
   }
   const session = await seal(env, 'session', {email, exp: now() + SESSION_SECONDS});
   return page(200, 'Signed in', 'Opening Sellbird.', {script: BACK_TO_LINK, inner: '<a class="go" href="/">Open Sellbird</a>',
-    cookies: [done, setCookie(SESSION, session, SESSION_SECONDS)]});
+    cookies: [done, setCookie(SESSION, session, SESSION_SECONDS),
+      setCookie(SIGNED_IN, '1', SESSION_SECONDS).replace('; HttpOnly', '')]});
 }
 
 // ── On to Sellbird ──
@@ -183,6 +189,21 @@ async function passOn(request, env, email) {
     const r = await env.SELLBIRD.fetch(url.toString(), {method: request.method, headers, body, redirect: 'manual'});
     const answer = new Response(r.body, r);
     answer.headers.delete('set-cookie');
+    // Its own scripts ask in JSON and get Sellbird's answer; a person gets a page.
+    if (request.method !== 'GET' || url.pathname !== '/') return answer;
+    const why = r.headers.get('x-sellbird-access');
+    if (why === 'none') {
+      return page(403, 'You don\'t have access yet', 'You\'re signed in as ' + email +
+        '. Ask whoever runs Sellbird to add this email under Set up, People with access.',
+        {inner: '<a class="go" href="/">Try again</a> ' + signInButton('Use another account')});
+    }
+    if (why === 'secret') {
+      return page(502, 'The secret doesn\'t match', 'The secret saved in Sellbird and the one saved for this address are different, ' +
+        'or the clock on Sellbird\'s computer is wrong.');
+    }
+    if (r.status === 400) {
+      return page(502, 'Sellbird isn\'t sharing', 'Turn it on there: Set up, People with access, Developer settings.');
+    }
     return answer;
   } catch {
     // 502, not 503: Sellbird's page reads a 503 as a problem with its token.
@@ -201,7 +222,7 @@ export default {
     if (path === '/_share/callback' && request.method === 'GET') return finishSignIn(request, env);
     if (path === '/_share/logout' && request.method === 'POST') {
       if (request.headers.get('origin') !== new URL(request.url).origin) return say(request, 403, 'Not from here', 'Sign out from Sellbird\'s own page.');
-      return page(200, 'Signed out', 'You can close this tab.', {inner: signInButton('Sign in again'), cookies: [setCookie(SESSION, '', 0)]});
+      return page(200, 'Signed out', 'You can close this tab.', {inner: signInButton('Sign in again'), cookies: SIGN_OUT});
     }
 
     const session = await unseal(env, 'session', cookie(request, SESSION));

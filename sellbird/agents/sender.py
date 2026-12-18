@@ -23,7 +23,7 @@ from sellbird.config import (
     SellbirdConfig, EnvConfig, cold_daily_cap, compliance_footer_lines, compliance_notice,
     compliance_of, live_do_not_contact, operator_timezone, send_window_of,
 )
-from sellbird import extensions, tracking, updater
+from sellbird import extensions, sent_sync, tracking, updater
 from sellbird.gate import autopilot_review, do_not_contact_match, pre_send_check
 from sellbird.send_hooks import NO_HEADERS_HOLD, SendCheck, SendHookError, extra_headers, first_verdict
 from sellbird.send_window import in_window, next_send_time, recipient_country, recipient_zone
@@ -34,10 +34,10 @@ from sellbird.integrations.precleared import (
 )
 from sellbird.integrations.signature import signature_problem
 from sellbird.email_style import style_problems
-from sellbird.mailboxes import Inboxes, load_inboxes
+from sellbird.mailboxes import MAIN, Inboxes, load_inboxes
 from sellbird.sending_mode import SIGNATURE_HOLD_PREFIX, sync_sending_mode
 from sellbird.state import (
-    AUTOPILOT_OFF_REASON, COLLEAGUE_REPLIED, HAND_SENT_REASON, HELD_FOR_REVIEW,
+    AUTOPILOT_OFF_REASON, BY_YOU, COLLEAGUE_REPLIED, HAND_SENT_REASON, HELD_FOR_REVIEW,
     MANUAL_SEND_KEY, MAYBE_SENT_PREFIX, MOVED_BACK_PREFIXES, RECHECK_PREFIX,
     UNKNOWN_HOLD_PREFIX, StateManager,
 )
@@ -628,6 +628,12 @@ class Sender:
                 f"Sender: {stale} email(s) were interrupted mid-send and won't be "
                 "retried. Check your Sent folder; they're under Didn't send."
             )
+        # Also while paused: what the user sent themselves has gone out, and
+        # nothing below may send it to the same person again.
+        self.inboxes = await self._load_inboxes()
+        own = [(i.id, i.provider) for i in self.inboxes.readers()] if self.inboxes.several else [(MAIN, self.provider)]
+        await sent_sync.sync(self.state, own, {i.address.lower() for i in self.inboxes.readers() if i.address})
+        self.inboxes = None
         paused = await self.state.get_setting(KILL_SWITCH_KEY)
         if paused:
             logger.warning(
@@ -805,7 +811,7 @@ class Sender:
         prev = await self.state.get_previous_step(item)
         if prev is None:
             return None
-        if prev["status"] in ("pending_review", "approved", "sending"):
+        if prev["status"] in ("pending_review", "approved", "sending", BY_YOU):
             return "wait"
         if prev["status"] != "sent":
             return "cancelled", f"step {prev['step']} wasn't sent ({prev['status']})"

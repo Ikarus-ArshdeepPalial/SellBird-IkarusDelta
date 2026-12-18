@@ -521,6 +521,18 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
 - `POST /api/prospects/{id}/remove` and `/restore` (not open to the agent), `state.remove_prospect`,
   `state.restore_prospect`. `tests/test_remove_contact.py`.
 
+## Built: emails you send yourself, and agents never change the code
+
+- **Sent folder sync** (`sellbird/sent_sync.py`, Gmail only): every cycle, also while paused, Sellbird reads what's new in
+  Sent of each connected Gmail inbox. Sellbird's own draft sent by hand (or scheduled in Gmail) is marked sent at its real
+  time and its follow-ups carry on; an answer to someone who replied joins the conversation and drops the drafted answer;
+  the user's own email goes on the person's page and stops the rest of Sellbird's emails to them (Undo on People brings
+  them back). Mail to people who aren't in Sellbird: headers only, nothing kept.
+- **I'll send this myself** on a waiting email: status `by_you`. Sellbird never sends it, its follow-ups wait, and **Open in
+  Gmail** fills in the email for Schedule send. `POST /api/outbox/{id}/by-you`, not open to the agent.
+- **Agents never change Sellbird's code**: said in the MCP instructions and at the top of `CLAUDE.md`. Development is on `dev`.
+- Migration v31 (`outbox.sent_by`). `tests/test_sent_sync.py`.
+
 ## Built: add a company yourself
 
 - Companies → **Add company**. Only the website is needed: the name is read off their site (`POST /api/companies/look`)
@@ -600,9 +612,14 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
 
 ## Started: opening Sellbird from anywhere
 
-- `share_server/`: a Cloudflare Worker, `sellbird-app.<account>.workers.dev`. Visitors sign in with Google; only the exact
-  emails in its `ALLOWED_EMAILS` pass, checked on every request, then a private tunnel (Workers VPC, beta) takes them
+- `share_server/`: a Cloudflare Worker, `sellbird-app.<account>.workers.dev`. Visitors sign in with Google; only company
+  emails (`ALLOWED_DOMAINS`) pass, checked on every request, then a private tunnel (Workers VPC, beta) takes them
   to the computer. Each request carries a one-minute signed note with the email (`X-Sellbird-Share`) for Sellbird to
   check. A missing setting refuses everyone. Cloudflare's own email code needed a card, so it isn't used.
   Steps in `share_server/README.md`. `tests/test_share_server.py`.
-- Not connected to Sellbird yet: its dashboard still refuses any address but its own computer's.
+- **One list**: Set up → People with access, now with each person's Google email. Sellbird checks the note and looks the
+  email up there on every request, so adding and removing someone happens only there. No link to send.
+- **Open from anywhere** on the same page, folded under Developer settings (owner only): the address and the secret, in `.env` (`SHARE_ADDRESS`,
+  `SHARE_SECRET`), and a Turn off. Off until set. On that address nothing but the email counts: no dashboard token,
+  agent token, pane or approval cookie. Pages opened from there refresh less often and have Sign out.
+- `sellbird/sharing.py`, the guard in `sellbird/dashboard_auth.py`. `tests/test_sharing.py`.

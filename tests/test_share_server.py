@@ -19,12 +19,12 @@ const code = require('fs').readFileSync(file, 'utf8');
 import('data:text/javascript;base64,' + Buffer.from(code).toString('base64')).then(async m => {
   const sent = [], asked = [], out = [];
   const env = {GOOGLE_CLIENT_ID: 'client-1', GOOGLE_CLIENT_SECRET: 'g-secret', SHARE_SECRET: 's'.repeat(40),
-               ALLOWED_EMAILS: 'Ana@Example.com, ben@example.org', ...c.env};
+               ALLOWED_DOMAINS: 'Example.com, @example.org', ...c.env};
   if (c.tunnel) env.SELLBIRD = {fetch: async (url, o) => {
     if (c.tunnel === 'down') throw new Error('destination_unavailable');
     sent.push({url, method: o.method, redirect: o.redirect, headers: Object.fromEntries(o.headers),
                body: o.body ? await new Response(o.body).text() : null});
-    return new Response('from sellbird', {status: 201, headers: {'set-cookie': 'x=1'}});
+    return new Response('from sellbird', {status: 201, headers: {'set-cookie': 'x=1'}, ...c.answer});
   }};
   const jar = {}; let state = '', nonce = '';
   globalThis.fetch = async (url, o) => {
@@ -79,7 +79,8 @@ def test_signing_in_works_and_says_who():
     assert r["asked"][0]["body"]["client_secret"] == "g-secret" and r["asked"][0]["body"]["code_verifier"]
     assert back["status"] == 200 and LOGIN_COOKIE not in r["jar"]
     for c in start["set"] + back["set"]:
-        assert all(x in c for x in ("Path=/", "Secure", "HttpOnly", "SameSite=Lax")) and c.startswith("__Host-")
+        assert all(x in c for x in ("Path=/", "Secure", "SameSite=Lax")) and c.startswith("__Host-")
+    assert [c.split("=")[0] for c in start["set"] + back["set"] if "HttpOnly" not in c] == ["__Host-share-on"]
     assert home["status"] == 200 and "ana@example.com" in home["text"]
     assert "g-secret" not in json.dumps(r["out"]) and "s" * 40 not in json.dumps(r["out"])
 
@@ -92,7 +93,7 @@ def test_without_a_sign_in_nothing_reaches_sellbird():
     assert json.loads(r["out"][2]["text"])["error"] == "sign_in"
 
 
-@pytest.mark.parametrize("missing", ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "ALLOWED_EMAILS", "SHARE_SECRET"])
+@pytest.mark.parametrize("missing", ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "ALLOWED_DOMAINS", "SHARE_SECRET"])
 def test_a_missing_setting_refuses_everyone_even_someone_signed_in(missing):
     r = run(LOGIN, BACK, {"env": {missing: ""}}, {"path": "/"}, LOGIN, tunnel="up")
     assert [o["status"] for o in r["out"][2:]] == [500, 500] and missing in r["out"][2]["text"] and r["sent"] == []
@@ -103,7 +104,7 @@ def test_a_short_secret_counts_as_missing():
 
 
 @pytest.mark.parametrize("claims", [
-    {"email": "eve@example.com"}, {"email": "ana@example.com.evil.example"}, {"email": ""}, {"email": None},
+    {"email": "eve@mail.example.com"}, {"email": "ana@example.com.evil.example"}, {"email": "a@b@example.com"}, {"email": ""}, {"email": None},
     {"email_verified": False}, {"email_verified": "true"}, {"hd": None}])
 def test_the_wrong_person_is_turned_away(claims):
     r = run(LOGIN, BACK, {"path": "/"}, claims=claims, tunnel="up")
@@ -111,14 +112,14 @@ def test_the_wrong_person_is_turned_away(claims):
     assert r["out"][2]["status"] == 401 and r["sent"] == []
 
 
-@pytest.mark.parametrize("listed", ["@example.com", "*", "*@example.com", "example.com"])
-def test_a_whole_domain_on_the_list_lets_nobody_in(listed):
-    assert run(LOGIN, BACK, env={"ALLOWED_EMAILS": listed})["out"][1]["status"] == 403
+@pytest.mark.parametrize("listed", ["*", "*.com", "com", "ana@example.com", "mail.example.com"])
+def test_only_a_whole_domain_counts(listed):
+    assert run(LOGIN, BACK, env={"ALLOWED_DOMAINS": listed})["out"][1]["status"] == 403
 
 
 def test_both_domains_and_gmail_can_be_listed():
     for email, hd in (("BEN@example.org", "example.com"), ("cy@gmail.com", None)):
-        r = run(LOGIN, BACK, claims={"email": email, "hd": hd}, env={"ALLOWED_EMAILS": "ana@example.com\nben@example.org;cy@gmail.com"})
+        r = run(LOGIN, BACK, claims={"email": email, "hd": hd}, env={"ALLOWED_DOMAINS": "example.com\nexample.org;gmail.com"})
         assert r["out"][1]["status"] == 200, email
 
 
@@ -142,7 +143,7 @@ def test_a_sign_in_that_did_not_start_here_is_refused(steps):
 
 
 @pytest.mark.parametrize("change", [
-    {"tamper": SESSION}, {"later": 12 * 3600 + 1}, {"env": {"ALLOWED_EMAILS": "ben@example.org"}}, {"env": {"SHARE_SECRET": "t" * 40}}])
+    {"tamper": SESSION}, {"later": 12 * 3600 + 1}, {"env": {"ALLOWED_DOMAINS": "example.org"}}, {"env": {"SHARE_SECRET": "t" * 40}}])
 def test_a_session_ends_when_it_should(change):
     r = run(LOGIN, BACK, {"path": "/"}, {**change, "path": "/"}, tunnel="up")
     assert [o["status"] for o in r["out"][2:]] == [201, 401] and len(r["sent"]) == 1
@@ -181,3 +182,22 @@ def test_a_sleeping_computer_is_said_plainly():
     r = run(LOGIN, BACK, {"path": "/"}, {"path": "/api/today"}, tunnel="down")
     assert [o["status"] for o in r["out"][2:]] == [502, 502]
     assert "off or asleep" in r["out"][2]["text"] and "json" in r["out"][3]["type"]
+
+
+@pytest.mark.parametrize("answer,words", [
+    ({"status": 403, "headers": {"x-sellbird-access": "none"}}, "ana@example.com"),
+    ({"status": 403, "headers": {"x-sellbird-access": "secret"}}, "match"),
+    ({"status": 400}, "sharing")])
+def test_sellbird_saying_no_becomes_a_page_and_stays_json_for_its_scripts(answer, words):
+    r = run(LOGIN, BACK, {"path": "/"}, {"path": "/api/today"}, tunnel="up", answer=answer)
+    shown, api = r["out"][2:]
+    assert shown["type"].startswith("text/html") and words in shown["text"]
+    assert (api["status"], api["text"]) == (answer["status"], "from sellbird")
+
+
+def test_the_page_can_tell_it_was_opened_from_here():
+    r = run(LOGIN, BACK, {"path": "/_share/logout", "method": "POST", "headers": {"origin": AT}})
+    on = next(c for c in r["out"][1]["set"] if c.startswith("__Host-share-on=1"))
+    session = next(c for c in r["out"][1]["set"] if c.startswith(SESSION + "="))
+    assert "HttpOnly" not in on and "HttpOnly" in session
+    assert r["jar"] == {}
