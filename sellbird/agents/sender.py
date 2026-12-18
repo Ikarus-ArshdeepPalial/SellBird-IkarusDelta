@@ -825,6 +825,20 @@ class Sender:
         if prev["status"] != "sent":
             return "cancelled", f"step {prev['step']} wasn't sent ({prev['status']})"
 
+        ready_at = await self._gap_after(item, prev)
+        if ready_at is None:
+            return None
+        window = send_window_of(self.config)
+        if window is not None and prospect is not None:
+            ready_at = next_send_time(ready_at, await self._zone_or_default(prospect), window)
+        if _utcnow() >= ready_at:
+            return None
+        # Reschedule it for then, so it leaves the due queue until it's ready.
+        await self.state.update_outbox_item(item["id"], send_at=ready_at.isoformat())
+        return "wait"
+
+    async def _gap_after(self, item: dict, prev: dict) -> datetime | None:
+        """The earliest a follow-up may go, given when ``prev`` went out."""
         def _at(value):
             try:
                 return datetime.fromisoformat(str(value))
@@ -839,15 +853,7 @@ class Sender:
             gap = (planned - prev_planned) if planned and prev_planned else MIN_FOLLOW_UP_GAP
         else:
             gap = timedelta(days=delay)
-        ready_at = sent_at + max(MIN_FOLLOW_UP_GAP, gap)
-        window = send_window_of(self.config)
-        if window is not None and prospect is not None:
-            ready_at = next_send_time(ready_at, await self._zone_or_default(prospect), window)
-        if _utcnow() >= ready_at:
-            return None
-        # Reschedule it for then, so it leaves the due queue until it's ready.
-        await self.state.update_outbox_item(item["id"], send_at=ready_at.isoformat())
-        return "wait"
+        return sent_at + max(MIN_FOLLOW_UP_GAP, gap)
 
     async def _retry_later(self, item: dict, reason: str, after: timedelta = ADDRESS_RETRY_AFTER,
                            prefix: str = RECHECK_PREFIX) -> datetime:

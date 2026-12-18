@@ -5,14 +5,14 @@
 let _cloud = null;
 
 function cloudButton(approved) {
-  return (approved || []).some(r => r.kind === 'sequence' && r.step <= 1 && r.status === 'approved')
+  return (approved || []).some(r => r.kind === 'sequence' && r.status === 'approved')
     ? '<button type="button" class="btn btn-secondary btn-sm" onclick="cloudOpen()">Send while this PC is off</button>' : '';
 }
 
 function cloudNote(rows, problem) {
   if (!rows.length) return '';
   return (problem ? '<div class="notice wait">' + escHtml(problem) + ' These emails can\'t be changed or stopped from here until it answers.</div>' : '') +
-    '<p class="form-note" style="margin-top:-12px">These go at their time even when this computer is off. Follow-ups and replies wait until it\'s back on.</p>';
+    '<p class="form-note" style="margin-top:-12px">These go at their time even when this computer is off. Before a follow-up goes, the cloud sender checks that nobody has written back.</p>';
 }
 
 // The window in the Outbox: only handing over. Setting it up is a page in Set up.
@@ -30,9 +30,9 @@ async function cloudOpen() {
       (d.owner ? setUp(d.on ? 'Open its settings' : 'Set it up') : ''));
     return;
   }
-  cloudShow('<p class="dlg-text">Your approved first emails go to your own Cloudflare server, which sends them from your Gmail at their time. Then you can turn this computer off.</p>' +
+  cloudShow('<p class="dlg-text">Your approved emails go to your own Cloudflare server, which sends them from your Gmail at their time. Then you can turn this computer off.</p>' +
     '<p class="dlg-text">From: <b>' + ready.map(i => escHtml(i.address)).join(', ') + '</b></p>' +
-    '<p class="dlg-text">Your send hours and daily limits still apply. If there are too many for today, the rest go over the next 3 days. Follow-ups stay here, because someone may have replied.</p>' +
+    '<p class="dlg-text">Your send hours and daily limits still apply. If there are too many for today, the rest go over the next 3 days. A follow-up only goes if nobody has written back.</p>' +
     '<div class="form-actions dlg-actions"><button type="button" class="btn btn-primary btn-sm" id="cloud-go" onclick="cloudHandOver()">Hand over</button>' +
     '<button type="button" class="btn btn-ghost btn-sm" onclick="closeInboxDialog()">Cancel</button></div>');
 }
@@ -58,9 +58,9 @@ async function loadCloud() {
   el.innerHTML = (d.problem ? '<div class="notice bad">' + escHtml(d.problem) + '</div>' : '') +
     (!d.on || d.problem ? '' : '<section class="sec"><h2>Inboxes it may send from</h2><div class="w">' + d.inboxes.map((i, n) =>
       '<div class="row"><div class="grow"><p class="t">' + escHtml(i.address) + '</p><p class="s">' +
-        (i.problem ? escHtml(i.problem) : i.connected ? 'Can send, and can\'t read anything' : i.gmail ? 'Google asks once to allow sending' : 'Only Gmail inboxes can') + '</p></div>' +
-      (!i.gmail ? '<span class="tag">Not Gmail</span>' : i.connected ? '<span class="tag good">Connected</span>'
-        : '<button type="button" class="btn btn-secondary btn-sm" id="cloud-connect-' + n + '" onclick="cloudConnect(' + n + ')">Connect</button>') + '</div>').join('') + '</div></section>' +
+        (i.problem ? escHtml(i.problem) : i.connected ? (i.checks ? 'Can send, and see who wrote back, but not what they wrote' : 'Sends first emails. Connect it once more to send follow-ups too') : i.gmail ? 'Google asks once to allow sending' : 'Only Gmail inboxes can') + '</p></div>' +
+      (!i.gmail ? '<span class="tag">Not Gmail</span>' : i.connected && i.checks ? '<span class="tag good">Connected</span>'
+        : '<button type="button" class="btn btn-secondary btn-sm" id="cloud-connect-' + n + '" onclick="cloudConnect(' + n + ')">' + (i.connected ? 'Connect again' : 'Connect') + '</button>') + '</div>').join('') + '</div></section>' +
       '<p class="muted">To use it: Outbound, Approved and scheduled, <b>Send while this PC is off</b>.</p>') +
     '<details class="sec access-dev"' + (!d.on || d.problem || _cloudDev ? ' open' : '') + '><summary onclick="_cloudDev=!this.parentNode.open">Developer settings' +
       '<span class="tag' + (d.on && !d.problem ? ' good' : '') + '">Cloud sender: ' + (d.problem ? 'problem' : d.on ? 'on' : 'off') + '</span></summary><div class="pad">' +
@@ -116,19 +116,24 @@ async function cloudHandOver() {
   const r = await cloudPost('hand-over', {}, 'Couldn\'t hand them over.');
   loadOutbox();
   if (!r) { if (go.isConnected) { go.disabled = false; go.textContent = 'Hand over'; } return; }
+  cloudResult(r);
+}
+
+function cloudResult(r) {
   const left = Object.entries(r.left || {});
   cloudShow((r.handed
       ? '<p class="dlg-text"><b>' + r.handed + (r.handed === 1 ? ' email is' : ' emails are') + ' set.</b> ' + (r.handed === 1 ? 'It goes ' + escHtml(formatDate(r.first))
           : 'The first goes ' + escHtml(formatDate(r.first)) + ', the last ' + escHtml(formatDate(r.last))) + '. You can turn this computer off now.</p>'
       : '<p class="dlg-text"><b>No emails were handed over.</b></p>') +
-    (left.length ? '<p class="dlg-text">Staying here:</p><ul class="dlg-text" style="padding-left:1.2em">' + left.map(([why, n]) => '<li>' + n + ': ' + escHtml(why) + '</li>').join('') + '</ul>' : '') +
+    (r.later ? '<p class="dlg-text"><b>' + r.later + '</b> ' + (r.later === 1 ? 'goes' : 'go') + ' over by ' + (r.later === 1 ? 'itself' : 'themselves') + ' later, while Sellbird is open.</p>' : '') +
+    (left.length ? '<p class="dlg-text">Staying here for now:</p><ul class="dlg-text" style="padding-left:1.2em">' + left.map(([why, n]) => '<li>' + n + ': ' + escHtml(why) + '</li>').join('') + '</ul>' : '') +
     '<div class="form-actions dlg-actions"><button type="button" class="btn btn-primary btn-sm" onclick="closeInboxDialog()">Done</button></div>');
 }
 
-// The tick box over Approve, on a first email: ticked once the cloud sender is on,
+// The tick box over Approve: ticked once the cloud sender is on,
 // until you untick it. Ticking only chooses; nothing is approved until Approve.
 let _cloudTick = (() => { try { return localStorage.getItem('sb-cloud-tick') !== '0'; } catch { return true; } })();
-function cloudCan(it) { return !!(_desk.cloud && it && it.kind === 'sequence' && (it.step || 1) <= 1); }
+function cloudCan(it) { return !!(_desk.cloud && it && it.kind === 'sequence'); }
 function cloudTicked(it) { return _cloudTick && cloudCan(it); }
 function cloudTick(it) {
   return cloudCan(it) ? '<label class="cloud-tick"><input type="checkbox" onchange="cloudTickSet(this.checked)"' + (_cloudTick ? ' checked' : '') +
@@ -146,11 +151,21 @@ async function cloudApproved(id) {
   showToast('Approved. Handing it over…', 'info');
   const r = await api('/api/cloud/hand-over', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ids: [id]})});
   if (r && r.success && r.handed) showToast('Set. It goes ' + formatDate(r.first) + ', even if this PC is off.', 'success');
+  else if (r && r.success && r.later) showToast('Approved. It goes to the cloud sender by itself, once the email before it has gone out.', 'success');
   else {
     const why = r && r.success ? Object.keys(r.left || {})[0] || 'it has changed' : failMsg(r, 'the cloud sender didn\'t answer');
     showToast('Approved, but it needs this PC on: ' + why, 'error');
   }
   loadOutbox();
+}
+
+// Approve all, with the box ticked: everything just approved goes too.
+async function cloudApprovedAll(ids) {
+  cloudShow('<p class="dlg-text">Approved. Handing over ' + ids.length + (ids.length === 1 ? ' email…' : ' emails…') + '</p>');
+  const r = await api('/api/cloud/hand-over', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ids})});
+  if (r && r.success) { cloudResult(r); return; }
+  cloudShow('<p class="dlg-text"><b>Approved, but they need this PC on.</b> ' + escHtml(failMsg(r, 'The cloud sender didn\'t answer.')) + '</p>' +
+    '<div class="form-actions dlg-actions"><button type="button" class="btn btn-primary btn-sm" onclick="closeInboxDialog()">OK</button></div>');
 }
 
 async function cloudTakeBack(id) {

@@ -25,18 +25,34 @@ import('data:text/javascript;base64,' + Buffer.from(code).toString('base64')).th
     })};
   const env = {DB, SEND_SECRET: c.secret, ...c.env};
   let clock = 0; const real = Date.now; Date.now = () => real() + clock * 1000;
-  const mails = [], asked = [], out = []; let gmail = c.gmail || 'ok', google = c.google || 'ok';
+  const looks = [], mails = [], asked = [], out = []; let mail = [], inThread = [], look = 'ok', lookText = ''; let gmail = c.gmail || 'ok', google = c.google || 'ok';
   globalThis.fetch = async (url, o) => {
     if (url.includes('oauth2.googleapis.com')) {
       const f = Object.fromEntries(new URLSearchParams(o.body)); asked.push(f);
       if (google === 'down') throw new Error('offline');
       if (google !== 'ok') return new Response(JSON.stringify({error: google}), {status: 400});
-      return new Response(JSON.stringify({access_token: 'at-' + f.refresh_token, scope: 'openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.send', ...c.token}));
+      return new Response(JSON.stringify({access_token: 'at-' + f.refresh_token, scope: 'openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.metadata', ...c.token}));
+    }
+    if (o && o.method !== 'POST' || url.includes('/batch/')) {
+      looks.push(url.replace(/^https:..[^/]+/, ''));
+      if (look === 'down') throw new Error('offline');
+      if (typeof look === 'number') return new Response(lookText, {status: look});
+      const shape = m => ({id: m.id, internalDate: String((Math.floor(Date.now() / 1000) - (m.ago || 0)) * 1000), labelIds: m.sent ? ['SENT'] : ['INBOX'],
+                           payload: {headers: [{name: 'From', value: m.from}]}});
+      if (url.includes('/threads/')) return new Response(JSON.stringify({messages: [{labelIds: ['SENT']}, ...inThread.map(shape)]}));
+      const box = mail.map((m, i) => ({id: 'm' + i, ...m}));
+      if (url.includes('/batch/')) {
+        const ids = [...o.body.matchAll(/messages\/(\w+)\?/g)].map(x => x[1]);
+        return new Response(ids.map(id => '--b1\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 ' + (box[+id.slice(1)].gone ? '404 Not Found' : '200 OK') +
+          '\r\nContent-Type: application/json\r\n\r\n' + JSON.stringify(shape(box[+id.slice(1)])) + '\r\n').join('') + '--b1--', {headers: {'content-type': 'multipart/mixed; boundary=b1'}});
+      }
+      const from = Number(new URL(url).searchParams.get('pageToken') || 0), some = box.slice(from, from + 50);
+      return new Response(JSON.stringify({...(some.length ? {messages: some.map(m => ({id: m.id}))} : {}), ...(box.length > from + 50 ? {nextPageToken: String(from + 50)} : {})}));
     }
     if (gmail === 'down') throw new Error('offline');
-    const {raw} = JSON.parse(o.body);
+    const {raw, threadId} = JSON.parse(o.body);
     if (typeof gmail === 'object') return new Response(gmail.text || '', {status: gmail.status});
-    mails.push({raw, auth: o.headers.authorization, at: Math.floor(Date.now() / 1000)});
+    mails.push({raw, threadId, auth: o.headers.authorization, at: Math.floor(Date.now() / 1000)});
     if (gmail === 'sent, no answer') throw new Error('cut off');
     return new Response(JSON.stringify({id: 'g' + mails.length, threadId: 't' + mails.length}));
   };
@@ -45,6 +61,9 @@ import('data:text/javascript;base64,' + Buffer.from(code).toString('base64')).th
     if (s.later) clock += s.later;
     if (s.gmail) gmail = s.gmail;
     if (s.google) google = s.google;
+    if (s.mail) mail = s.mail;
+    if (s.in_thread) inThread = s.in_thread;
+    if (s.look) { look = s.look; lookText = s.look_text || ''; }
     if ('die_on' in s) dieOn = s.die_on;
     if (s.cron) { await Promise.all(Array.from({length: s.cron}, () => m.default.scheduled({}, env))); continue; }
     if (s.sql) { out.push(db.prepare(s.sql).all().map(r => ({...r}))); continue; }
@@ -56,7 +75,7 @@ import('data:text/javascript;base64,' + Buffer.from(code).toString('base64')).th
     const text = await r.text(); let body = text; try { body = JSON.parse(text); } catch {}
     out.push({status: r.status, body});
   }
-  console.log(JSON.stringify({out, mails, asked, dump: JSON.stringify([db.prepare('SELECT * FROM inboxes').all(), db.prepare('SELECT * FROM jobs').all()])}));
+  console.log(JSON.stringify({out, mails, asked, looks, dump: JSON.stringify([db.prepare('SELECT * FROM inboxes').all(), db.prepare('SELECT * FROM jobs').all(), db.prepare("SELECT * FROM sqlite_master WHERE name = 'checks'").all().length ? db.prepare('SELECT * FROM checks').all() : []])}));
 }).catch(e => { console.error(e); process.exit(1); });
 """
 
@@ -100,7 +119,7 @@ def states(answer):
 def test_an_email_goes_once_at_its_time_from_its_inbox():
     r = run(*connect(), job(1, at=600), {"cron": 1}, status(1), {"later": 601, "cron": 1}, {"later": 600, "cron": 1}, status(1))
     assert states(r["out"][3]) == {"1": "queued"} and states(r["out"][4]) == {"1": "sent"}
-    assert [(m["raw"], m["auth"]) for m in r["mails"]] == [("bWFpbA1", "Bearer at-rt-secret")]
+    assert [(m["raw"], m["auth"], m.get("threadId")) for m in r["mails"]] == [("bWFpbA1", "Bearer at-rt-secret", None)] and r["looks"] == []
     got = r["out"][4]["body"]["jobs"][ref(1)]
     assert (got["gmail_id"], got["thread_id"]) == ("g1", "t1") and got["sent_at"] > 0
     assert "bWFpbA1" not in r["dump"]           # the message is gone once sent
@@ -203,3 +222,69 @@ def test_half_an_inbox_is_refused(kw):
 def test_a_message_that_is_not_one_is_refused():
     r = run(*connect(), {**job(1), "body": '"},{"x":"'}, {**job(2), "body": "a" * 1_800_001}, job(3, at=100, until=50), job(4, inbox=BEN))
     assert [o["status"] for o in r["out"][2:]] == [400, 413, 400, 409]
+
+
+# ── Follow-ups: only when nobody has written back ──
+
+JANE = "jane@acme.example"
+
+
+def follow_up(n, at=0, since=-3600, **kw):
+    import time
+    return job(n, at=at, headers={"x-thread": "abc123", "x-person": JANE, "x-domain": "acme.example", "x-since": str(int(time.time()) + since)}, **kw)
+
+
+OTHERS = [{"from": "News <news@shop.example>", "ago": 60}, {"from": "me@x.example", "ago": 90, "sent": True}, {"from": "old@acme.example", "ago": 7200}]
+
+
+def test_a_follow_up_goes_in_its_thread_when_nobody_wrote_back():
+    r = run(*connect(), follow_up(1), {"mail": OTHERS, "cron": 1}, status(1))
+    assert states(r["out"][-1]) == {"1": "sent"} and r["mails"][0]["threadId"] == "abc123"
+    # Who it was for is forgotten once it's done.
+    assert JANE not in run(*connect(), follow_up(1), {"cron": 1}, {"later": 60, "cron": 1})["dump"]
+
+
+@pytest.mark.parametrize("new", [
+    {"mail": [{"from": "Jane <Jane@Acme.example>", "ago": 60}]}, {"mail": [*OTHERS[:2], {"from": JANE, "ago": 120}]},
+    {"mail": [{"from": "boss@acme.example", "ago": 60}]}, {"mail": [{"from": "x@mail.acme.example", "ago": 60}]},
+    {"in_thread": [{"from": "someone@else.example"}]}, {"in_thread": [{"from": "mailer-daemon@google.example"}]},
+    {"mail": [{"from": "n@shop.example", "ago": i} for i in range(70)] + [{"from": JANE, "ago": 100}]}])
+def test_a_reply_of_any_kind_stops_it(new):
+    r = run(*connect(), follow_up(1), {**new, "cron": 1}, {"later": 900, "cron": 1}, status(1))
+    assert r["mails"] == [] and states(r["out"][-1]) == {"1": "back"}
+
+
+@pytest.mark.parametrize("who", ["jane@notacme.example", "acme.example@shop.example", "\"jane@acme.example\" <x@shop.example>"])
+def test_someone_who_only_looks_like_them_does_not(who):
+    assert len(run(*connect(), follow_up(1), {"mail": [{"from": who, "ago": 60}], "cron": 1})["mails"]) == 1
+
+
+@pytest.mark.parametrize("look,text", [("down", ""), (500, ""), (429, ""), (401, ""), (403, "rateLimitExceeded")])
+def test_when_it_cannot_tell_it_waits_and_asks_again(look, text):
+    r = run(*connect(), follow_up(1), {"look": look, "look_text": text, "cron": 1}, status(1), {"look": "ok", "later": 660, "cron": 1}, status(1))
+    assert states(r["out"][-2]) == {"1": "queued"} and states(r["out"][-1]) == {"1": "sent"} and len(r["mails"]) == 1
+
+
+@pytest.mark.parametrize("step", [
+    {"look": 403, "look_text": "insufficientPermissions"}, {"look": 404}, {"look": "down", "later": 4000},
+    {"mail": [{"from": "n@shop.example", "ago": 1}] * 260}])
+def test_when_it_never_can_the_email_comes_back(step):
+    r = run(*connect(), follow_up(1), {**step, "cron": 1}, status(1))
+    assert r["mails"] == [] and states(r["out"][-1]) == {"1": "back"}
+
+
+def test_one_that_cannot_be_checked_holds_up_nobody_else():
+    r = run(*connect(), follow_up(1), job(2, at=1), {"look": "down", "later": 5, "cron": 1}, {"later": 60, "cron": 1}, status(1, 2))
+    assert states(r["out"][-1]) == {"1": "queued", "2": "sent"}
+
+
+def test_an_inbox_that_cannot_check_takes_first_emails_only():
+    r = run(*connect(), job(1), follow_up(2), {"cron": 1}, token={"scope": SEND})
+    assert r["out"][1]["body"]["inboxes"][0]["checks"] is False and [o["status"] for o in r["out"][2:]] == [200, 409] and len(r["mails"]) == 1
+
+
+@pytest.mark.parametrize("bad", [{"x-thread": "a/b"}, {"x-person": "jane"}, {"x-since": "0"}])
+def test_half_a_check_is_refused(bad):
+    f = follow_up(1)
+    f["headers"].update(bad)
+    assert run(*connect(), f)["out"][-1]["status"] == 400

@@ -524,12 +524,16 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
 ## Built: send while the computer is off
 
 - `email_server/`: a Cloudflare Worker (`sellbird-send`) with a small database. Looks once a minute for what's due and sends
-  it from the same Gmail inbox, with send-only permission the user gives it per inbox (kept encrypted). Steps in its README.
-- Outbound → Approved and scheduled → **Send while this PC is off** → **Hand over**: every approved first email goes through
+  it from the same Gmail inbox, with permission to send and see who wrote that the user gives it per inbox (kept encrypted). Steps in its README.
+- Outbound → Approved and scheduled → **Send while this PC is off** → **Hand over**: every approved email goes through
   Sellbird's own checks, gets its signature, footer and tracking, and a time inside the send window and the daily limits, up
-  to 3 days ahead. Follow-ups and replies stay here: nobody reads replies while the computer is off.
+  to 3 days ahead. Replies stay here.
+- **Follow-ups** go over once the email before them is out (by themselves while Sellbird is open). Sellbird looks for an answer
+  as it hands one over, and the Worker again right before sending: the thread, and new mail from that person or company. If
+  anyone wrote, or it can't tell, it comes back here. This needs Gmail's `gmail.metadata` (who and when, never the text).
 - Set up → **Send while this PC is off** (owner only): the address, the secret, and Connect for each inbox. Done once.
-- Or while approving: tick **Send even if this PC is off** over Approve, on a first email, once it's set up. Ticked by default; unticking is remembered.
+- Or while approving: tick **Send even if this PC is off** over Approve, on a first email, once it's set up. Ticked by default; unticking is remembered. The same box is beside
+  **Approve all**, which then hands over everything it approved.
 - **Never twice**: an email handed over carries `outbox.cloud_ref`, and nothing here may send it until the server has said what
   became of it. One that may have gone out is never retried, there or here. Cancels, opt-outs, removals, a new address and
   Pause reach the server within half a minute while the dashboard is open.

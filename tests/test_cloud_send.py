@@ -31,13 +31,29 @@ const [dir, secret] = process.argv.slice(1);
 let sqlite; try { sqlite = require('node:sqlite'); } catch { console.log('none'); process.exit(0); }
 import('data:text/javascript;base64,' + require('fs').readFileSync(dir + '/worker.js').toString('base64')).then(m => {
   const fresh = () => { const d = new sqlite.DatabaseSync(':memory:'); d.exec(require('fs').readFileSync(dir + '/schema.sql', 'utf8')); return d; };
-  let db = fresh(), gmail = 'ok', mails = [], calls = []; const real = Date.now; let now = 0; Date.now = () => now ? now * 1000 : real();
+  let db = fresh(), gmail = 'ok', mails = [], calls = [], looks = [], mail = [], inThread = [], look = 'ok', lookText = '', threads = []; const real = Date.now; let now = 0; Date.now = () => now ? now * 1000 : real();
   const env = {SEND_SECRET: secret, DB: {prepare: sql => ({bind: (...a) => ({
     run: async () => ({meta: {changes: Number(db.prepare(sql).run(...a).changes)}}), all: async () => ({results: db.prepare(sql).all(...a)})})})}};
   globalThis.fetch = async (url, o) => {
-    if (url.includes('oauth2')) return new Response(JSON.stringify({access_token: 'a', scope: 'https://www.googleapis.com/auth/gmail.send'}));
+    if (url.includes('oauth2')) return new Response(JSON.stringify({access_token: 'a', scope: 'https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.metadata'}));
+    if (o && o.method !== 'POST' || url.includes('/batch/')) {
+      looks.push(url.replace(/^https:..[^/]+/, ''));
+      if (look === 'down') throw new Error('offline');
+      if (typeof look === 'number') return new Response(lookText, {status: look});
+      const shape = m => ({id: m.id, internalDate: String((Math.floor(Date.now() / 1000) - (m.ago || 0)) * 1000), labelIds: m.sent ? ['SENT'] : ['INBOX'],
+                           payload: {headers: [{name: 'From', value: m.from}]}});
+      if (url.includes('/threads/')) return new Response(JSON.stringify({messages: [{labelIds: ['SENT']}, ...inThread.map(shape)]}));
+      const box = mail.map((m, i) => ({id: 'm' + i, ...m}));
+      if (url.includes('/batch/')) {
+        const ids = [...o.body.matchAll(/messages\/(\w+)\?/g)].map(x => x[1]);
+        return new Response(ids.map(id => '--b1\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 ' + (box[+id.slice(1)].gone ? '404 Not Found' : '200 OK') +
+          '\r\nContent-Type: application/json\r\n\r\n' + JSON.stringify(shape(box[+id.slice(1)])) + '\r\n').join('') + '--b1--', {headers: {'content-type': 'multipart/mixed; boundary=b1'}});
+      }
+      const from = Number(new URL(url).searchParams.get('pageToken') || 0), some = box.slice(from, from + 50);
+      return new Response(JSON.stringify({...(some.length ? {messages: some.map(m => ({id: m.id}))} : {}), ...(box.length > from + 50 ? {nextPageToken: String(from + 50)} : {})}));
+    }
     if (gmail === 'down') throw new Error('offline');
-    mails.push(JSON.parse(o.body).raw);
+    mails.push(JSON.parse(o.body).raw); threads.push(JSON.parse(o.body).threadId || '');
     return new Response(JSON.stringify({id: 'gid' + mails.length, threadId: 'T' + mails.length}));
   };
   const at = 'https://send.example.com';
@@ -47,10 +63,11 @@ import('data:text/javascript;base64,' + require('fs').readFileSync(dir + '/worke
     if (q.url === '/__ctl') {
       const c = JSON.parse(body);
       if (c.gmail) gmail = c.gmail;
+      if (c.mail) mail = c.mail;
       if ('now' in c) now = c.now;
       if (c.wipe) db = fresh();
       for (let i = 0; i < (c.cron || 0); i++) await m.default.scheduled({}, env);
-      const done = {mails, calls}; calls = []; a.end(JSON.stringify(done)); return;
+      const done = {mails, calls, threads}; calls = []; a.end(JSON.stringify(done)); return;
     }
     calls.push(q.method + ' ' + q.url.replace(/jobs\/.*/, 'jobs'));
     const r = await m.default.fetch(new Request(at + q.url, {method: q.method, headers: q.headers, body: body || undefined}), env);
@@ -103,6 +120,7 @@ class Gmail(GmailProvider):
     def __init__(self, config=None):
         super().__init__(config or Cfg(), Env())
         self.sent, self.in_sent = [], {}
+        self.heard, self.asked = False, []
 
     def is_configured(self):
         return True
@@ -114,6 +132,12 @@ class Gmail(GmailProvider):
     async def sent_headers(self, gid):
         return self.in_sent.get(gid) or {"to": JANE, "subject": "hi Jane", "message_id": f"<{gid}@mail>", "thread_ref": "T1",
                                          "sent_at": cloud_send._now()}
+
+    async def heard_from(self, who, since):
+        self.asked.append((who, since))
+        if self.heard == "down":
+            raise RuntimeError("offline")
+        return self.heard
 
     async def read_sent(self, marker):
         return list(self.in_sent), "m"
@@ -147,7 +171,7 @@ async def test_handed_over_sent_while_off_and_read_back(state, worker):  # noqa:
     (pid,), sender, g = await approved(state)
     worker.connect()
     r = await cloud_send.hand_over(sender, worker.server)
-    assert r["handed"] == 1 and r["left"] == {"follow-ups wait until this computer is on": 1}
+    assert r["handed"] == 1 and r["left"] == {cloud_send.WAITS: 1} and r["later"] == 1
     row = await first(state, pid)
     assert row["status"] == "cloud" and row["cloud_ref"] and row["cloud_at"]
 
@@ -339,11 +363,92 @@ async def test_nothing_goes_without_a_connected_inbox_or_past_a_check(state, wor
     with pytest.raises(cloud_send.CloudError, match="Connect an inbox"):
         await cloud_send.hand_over(sender, worker.server)
     worker.connect("other@x.co")
-    assert (await cloud_send.hand_over(sender, worker.server))["left"].get("their inbox isn't connected to the cloud sender") == 1
+    assert (await cloud_send.hand_over(sender, worker.server))["left"].get("their inbox isn't connected to the cloud sender") == 2
     worker.connect()
     await state.add_suppression("address", JANE, "manual", "asked")
     assert (await cloud_send.hand_over(sender, worker.server))["handed"] == 0
     assert (await first(state, pid))["status"] == "cancelled"
+
+
+async def after_the_first(state, worker, days=3):  # noqa: F811
+    """Email 1 went out from the cloud ``days`` ago; email 2 is approved and was asked for."""
+    (pid,), sender, g = await approved(state)
+    worker.connect()
+    await cloud_send.hand_over(sender, worker.server)
+    worker.run_at(await first(state, pid))
+    await back_on(state, worker, sender)
+    one = await first(state, pid)
+    await state.update_outbox_item(one["id"], sent_at=(cloud_send._now() - timedelta(days=days)).isoformat())
+    worker.ctl(now=0)
+    return pid, sender, g
+
+
+async def second(state, pid):  # noqa: F811
+    return next(r for r in await state.outbox_for_prospect(pid) if r["step"] == 2)
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_goes_over_by_itself_and_lands_in_the_thread(state, worker):  # noqa: F811
+    pid, sender, g = await after_the_first(state, worker)
+    assert await cloud_send.hand_wanted(lambda: sender, state, worker.server) == 1
+    row = await second(state, pid)
+    assert row["status"] == "cloud" and row["subject"].startswith("Re: ")
+    assert g.asked[0][0] == [JANE, "acme.com"]
+    worker.run_at(row)
+    got = worker.ctl()
+    msg = message_from_bytes(base64.urlsafe_b64decode(got["mails"][-1]), policy=default)
+    assert got["threads"] == ["", "t1"] and msg["In-Reply-To"] == msg["References"] == "<gid1@mail>"
+    assert (await back_on(state, worker, sender))["sent"] == 1 and (await second(state, pid))["status"] == "sent"
+    assert await state.get_setting(cloud_send.WANTED_KEY) in (None, "")
+
+
+@pytest.mark.asyncio
+async def test_a_reply_while_the_computer_is_off_stops_the_follow_up(state, worker):  # noqa: F811
+    pid, sender, _ = await after_the_first(state, worker)
+    await cloud_send.hand_wanted(lambda: sender, state, worker.server)
+    worker.ctl(mail=[{"from": f"Jane <{JANE}>", "ago": 60}])
+    assert len(worker.run_at(await second(state, pid))) == 1          # only the first email, from before
+    await back_on(state, worker, sender)
+    row = await second(state, pid)
+    assert (row["status"], row["cloud_ref"]) == ("approved", "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heard,why", [(True, "answered"), ("down", "couldn't be checked")])
+async def test_a_reply_already_here_keeps_it_here(state, worker, heard, why):  # noqa: F811
+    pid, sender, g = await after_the_first(state, worker)
+    g.heard = heard
+    r = await cloud_send.hand_over(sender, worker.server)
+    assert r["handed"] == 0 and any(why in w for w in r["left"]) and (await second(state, pid))["status"] == "approved"
+
+
+@pytest.mark.asyncio
+async def test_the_wait_between_emails_is_kept(state, worker):  # noqa: F811
+    pid, sender, _ = await after_the_first(state, worker, days=0)
+    one = await first(state, pid)
+    await state.update_outbox_item((await second(state, pid))["id"], send_at=cloud_send._now().isoformat())
+    await cloud_send.hand_wanted(lambda: sender, state, worker.server)
+    row = await second(state, pid)
+    assert row["status"] == "approved" or datetime.fromisoformat(row["send_at"]) >= datetime.fromisoformat(one["sent_at"]) + timedelta(days=1)
+
+
+@pytest.mark.asyncio
+async def test_waiting_ones_contact_nobody_and_taking_back_forgets_them(state, worker):  # noqa: F811
+    (pid,), sender, _ = await approved(state)
+    worker.connect()
+    await cloud_send.hand_over(sender, worker.server)
+    worker.ctl()
+    assert await cloud_send.hand_wanted(lambda: sender, state, worker.server) == 0 and worker.ctl()["calls"] == []
+    await cloud_send.unwant(state)
+    assert await cloud_send._wanted(state) == set()
+
+
+@pytest.mark.asyncio
+async def test_an_opt_out_before_its_turn_ends_it(state, worker):  # noqa: F811
+    pid, sender, _ = await after_the_first(state, worker)
+    await state.add_suppression("address", JANE, "manual", "asked")
+    assert await cloud_send.hand_wanted(lambda: sender, state, worker.server) == 0
+    assert (await second(state, pid))["status"] == "cancelled"
 
 
 @pytest.mark.asyncio
@@ -423,7 +528,7 @@ def test_connecting_asks_for_sending_only_with_the_app_sellbird_has(client, monk
     monkeypatch.setattr(gmail.httpx, "post", lambda url, **kw: Answer() if url == gmail.TOKEN_URL else real(url, **kw))
     got = {}
     assert gmail.run_auth_flow("c", "s", save=got.update, expected_address=ME, send_only=True)
-    assert got["refresh_token"] == "r" and asked["scope"] == "openid email " + gmail.SEND_SCOPE
+    assert got["refresh_token"] == "r" and asked["scope"] == f"openid email {gmail.SEND_SCOPE} {gmail.SEE_WHO_SCOPE}"
     who[0] = "eve@x.co"
     got.clear()
     assert not gmail.run_auth_flow("c", "s", save=got.update, expected_address=ME, send_only=True) and got == {}

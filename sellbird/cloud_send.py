@@ -12,8 +12,11 @@ what became of the email: sent, refused, or never going to be sent. When that
 can't be known, the email counts as maybe sent, and only the user can send it
 again.
 
-First emails only: nobody reads replies while the computer is off, so a
-follow-up could go to someone who already answered.
+A follow-up goes over once the email before it is out. Nobody reads replies
+while the computer is off, so Sellbird looks for one as it hands over, and the
+server looks again right before sending: if they, or anyone at their company,
+wrote since, or it can't tell, it doesn't go. The server sees who wrote and
+when, never what.
 
 The settings are in .env: SEND_ADDRESS (https://...), SEND_SECRET, and SEND_OFF
 (anything: turned off, the other two kept).
@@ -40,13 +43,19 @@ from sellbird.integrations.signature import signature_problem
 from sellbird.send_hooks import SendHookError, extra_headers
 from sellbird.send_window import in_window, next_send_time
 from sellbird.sharing import SECRET_MIN, clean_address
-from sellbird.state import CLOUD, MAYBE_SENT_PREFIX
+from sellbird.state import CLOUD, FREE_MAIL_DOMAINS, MAYBE_SENT_PREFIX
 
 logger = logging.getLogger("sellbird.cloud_send")
 
 PAUSED_KEY = "sending_paused"
 TOLD_KEY = "cloud_paused_told"      # "1"/"0": what the server was last told
 PROBLEM_KEY = "cloud_problem"
+# Emails the user wants sent from there that can't go over yet: JSON ids.
+# hand_wanted tries them again while Sellbird is open.
+WANTED_KEY = "cloud_wanted"
+WAITS = "wait for the email before them to go out"
+TOO_FAR = "are due later than the next 3 days"
+CHECK_SLACK = timedelta(minutes=10)
 AHEAD = timedelta(hours=72)         # how far ahead emails are handed over
 LEAD = timedelta(minutes=3)
 GAP_MINUTES = (5, 12)               # between two emails from one inbox
@@ -302,8 +311,9 @@ def _last_moment(at: datetime, zone: str, window) -> datetime:
 
 async def hand_over(sender, server: Server, transport=None, by: str = "user",
                     only: set[str] | None = None) -> dict:
-    """Give the server every approved first email that may go in the next
-    AHEAD, or just those in ``only``. Returns {"handed", "first", "last", "left": {why: how many}}.
+    """Give the server every approved sequence email that may go in the next
+    AHEAD, or just those in ``only``. Returns {"handed", "first", "last",
+    "left": {why: how many}, "later": how many go over by themselves once they can}.
     Raises CloudError when nothing could be handed over at all."""
     state, config = sender.state, sender.config
     if await state.get_setting(PAUSED_KEY):
@@ -312,7 +322,7 @@ async def hand_over(sender, server: Server, transport=None, by: str = "user",
     if problem:
         raise CloudError(f"Your email signature can't be used: {problem}")
     there = await state_of(server, transport)
-    ready = {i["address"] for i in there["inboxes"] if not i["problem"]}
+    ready = {i["address"]: bool(i.get("checks")) for i in there["inboxes"] if not i["problem"]}
     if not ready:
         raise CloudError("Connect an inbox first.")
     settled = await sync(state, config, server, None, transport)
@@ -329,15 +339,14 @@ async def hand_over(sender, server: Server, transport=None, by: str = "user",
                    await state.count_outbox_sent_today())
     left: dict[str, int] = {}
     times: list[datetime] = []
+    wanted = await _wanted(state)
+    later = 0
 
     def leave(why: str) -> None:
         left[why] = left.get(why, 0) + 1
 
     for item in await state.get_outbox(status="approved", kind="sequence", limit=1000):
         if only is not None and item["id"] not in only:
-            continue
-        if int(item["step"] or 1) > 1:
-            leave("follow-ups wait until this computer is on")
             continue
         if item["cloud_ref"]:
             leave("still being taken back")
@@ -347,10 +356,49 @@ async def hand_over(sender, server: Server, transport=None, by: str = "user",
             times.append(outcome)
         else:
             leave(outcome)
+        if outcome in (WAITS, TOO_FAR):
+            wanted.add(item["id"])
+            later += 1
+        else:
+            wanted.discard(item["id"])
+    await state.set_setting(WANTED_KEY, json.dumps(sorted(wanted)) if wanted else "")
     if times:
         await state.log_action("cloud_handed", by, {"count": len(times)})
     return {"handed": len(times), "first": min(times).isoformat() if times else None,
-            "last": max(times).isoformat() if times else None, "left": left}
+            "last": max(times).isoformat() if times else None, "left": left, "later": later}
+
+
+async def _wanted(state) -> set[str]:
+    try:
+        return set(json.loads(await state.get_setting(WANTED_KEY) or "[]"))
+    except (ValueError, TypeError):
+        return set()
+
+
+async def unwant(state, item_id: str | None = None) -> None:
+    """Taken back: it stays on this computer until it's handed over again."""
+    wanted = await _wanted(state) - {item_id} if item_id else set()
+    await state.set_setting(WANTED_KEY, json.dumps(sorted(wanted)) if wanted else "")
+
+
+async def hand_wanted(make_sender, state, server: Server, transport=None) -> int:
+    """Hand over what had to wait, now that it can go: a follow-up whose
+    earlier email has gone out. Contacts nobody while there's nothing."""
+    wanted = await _wanted(state)
+    if not wanted or await state.get_setting(PAUSED_KEY):
+        return 0
+    can, keep = set(), set()
+    for item_id in wanted:
+        item = await state.get_outbox_item(item_id)
+        if not item or item["status"] != "approved":
+            continue        # sent, cancelled or changed since: no longer wanted
+        keep.add(item_id)
+        prev = await state.get_previous_step(item) if int(item["step"] or 1) > 1 else None
+        if (prev is None or prev["status"] == "sent") and (item["send_at"] or "") <= (_now() + AHEAD).isoformat():
+            can.add(item_id)
+    if keep != wanted:
+        await state.set_setting(WANTED_KEY, json.dumps(sorted(keep)) if keep else "")
+    return (await hand_over(make_sender(), server, transport, only=can))["handed"] if can else 0
 
 
 async def _hand_one(sender, server, item, inboxes, ready, window, slots, transport) -> datetime | str:
@@ -373,6 +421,22 @@ async def _hand_one(sender, server, item, inboxes, ready, window, slots, transpo
 
     allow_risky = getattr(config.channels.email, "send_to_risky", False)
     prospect = await state.get_prospect(item["prospect_id"])
+    earliest = datetime.fromisoformat(item["send_at"]) if item["send_at"] else _now()
+    follow_up = int(item["step"] or 1) > 1
+    if follow_up:
+        prev = await state.get_previous_step(item)
+        if prev is not None and prev["status"] in ("pending_review", "approved", "sending", "by_you", CLOUD):
+            return WAITS
+        if prev is None or prev["status"] != "sent":
+            return "the email before them never went out"
+        gap = await sender._gap_after(item, prev)
+        if gap is None:
+            return "can't be tied to the email before them"
+        earliest = max(earliest, gap)
+        if earliest > _now() + AHEAD:
+            return TOO_FAR
+        if not ready[inbox.address.strip().lower()]:
+            return "are follow-ups, and their inbox has to be connected once more (Set up, Send while this PC is off)"
     blocked = await sender._blocked(item, prospect, allow_risky)
     if blocked:
         await state.update_outbox_item(item["id"], status=blocked[0], error=blocked[1])
@@ -393,10 +457,31 @@ async def _hand_one(sender, server, item, inboxes, ready, window, slots, transpo
 
     zone = await sender._zone_or_default(prospect, given=country, names=names) if window.recipient_timezone \
         else operator_timezone(config)
-    earliest = datetime.fromisoformat(item["send_at"]) if item["send_at"] else _now()
+    thread, checks = ("", "", ""), {}
+    if follow_up:
+        subject, thread_ref, in_reply_to = await sender._follow_up_thread(item, inbox.provider, inbox.id)
+        if not thread_ref or not in_reply_to:
+            return "can't be tied to the email before them"
+        # Looked at from a little before now, so nothing falls between this
+        # look and the server's.
+        since = _now() - CHECK_SLACK
+        domain = item["to_email"].rpartition("@")[2].strip().lower()
+        own = inbox.address.rpartition("@")[2].strip().lower()
+        domain = "" if domain in FREE_MAIL_DOMAINS or domain == own else domain
+        try:
+            heard = await inbox.provider.heard_from(
+                [item["to_email"], *([domain] if domain else [])], datetime.fromisoformat(prev["sent_at"]))
+        except Exception as e:
+            logger.warning("Cloud sender: couldn't look for a reply (%s)", type(e).__name__)
+            return "couldn't be checked for a reply just now"
+        if heard:
+            return "may have been answered, so Sellbird reads that first"
+        thread = (subject, thread_ref, in_reply_to)
+        checks = {"X-Thread": thread_ref, "X-Person": item["to_email"].strip().lower(), "X-Domain": domain,
+                  "X-Since": str(_seconds(since))}
     at = slots.take(inbox, earliest, zone, window)
     if at is None:
-        return "no free time in the next 3 days"
+        return TOO_FAR
 
     track_id, pixel, links = "", "", None
     if tracking.is_on(config):
@@ -406,8 +491,8 @@ async def _hand_one(sender, server, item, inboxes, ready, window, slots, transpo
             links = tracking.Links(config, sender.env, track_id)
 
     def build(row) -> str:
-        msg = inbox.provider.build_message(row["to_email"], row["subject"], sender._outgoing_body(row),
-                                           headers=headers, pixel_url=pixel, track_link=links)
+        msg = inbox.provider.build_message(row["to_email"], thread[0] or row["subject"], sender._outgoing_body(row),
+                                           in_reply_to=thread[2], headers=headers, pixel_url=pixel, track_link=links)
         return base64.urlsafe_b64encode(msg.as_bytes()).decode()
 
     if len(build(item)) > MAX_MESSAGE:
@@ -423,13 +508,13 @@ async def _hand_one(sender, server, item, inboxes, ready, window, slots, transpo
         await state.settle_cloud(item["id"], ref, blocked[0], error=blocked[1])
         return "stopped by a check (see the Outbox)"
     raw = build(item)
-    await state.update_outbox_item(item["id"], track_id=track_id,
+    await state.update_outbox_item(item["id"], track_id=track_id, subject=thread[0] or item["subject"],
                                    track_links=json.dumps(links.urls) if links and links.urls else "")
     until = _last_moment(at, zone, window)
     try:
         job = await ask(server, "PUT", f"/jobs/{ref}", content=raw, transport=transport, headers={
             "Content-Type": "text/plain", "X-Inbox": inbox.address.strip().lower(),
-            "X-Send-At": str(_seconds(at)), "X-Until": str(_seconds(until))})
+            "X-Send-At": str(_seconds(at)), "X-Until": str(_seconds(until)), **checks})
     except CloudError as e:
         # It may have arrived. The next sync asks, and takes it back if not.
         raise CloudError(f"{e} Emails handed over before this are safe, and nothing goes twice.") from e
