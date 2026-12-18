@@ -85,7 +85,7 @@ async function cloudSave() {
   go.disabled = true;
   const r = await cloudPost('settings', {address, secret: document.getElementById('cloud-secret').value.trim()}, 'Couldn\'t save that.');
   go.disabled = false;
-  if (r) { showToast('The cloud sender is on.', 'success'); loadCloud(); }
+  if (r) { if (!_cloud.on) cloudTickSet(true); showToast('The cloud sender is on.', 'success'); loadCloud(); }
 }
 async function cloudOff() {
   if (await cloudPost('settings', {on: false}, 'Couldn\'t turn it off.')) { showToast('Off. Emails go from this computer only.', 'success'); loadCloud(); }
@@ -125,7 +125,22 @@ async function cloudHandOver() {
     '<div class="form-actions dlg-actions"><button type="button" class="btn btn-primary btn-sm" onclick="closeInboxDialog()">Done</button></div>');
 }
 
-// "Approve, send even if PC is off": it's approved by now. Says when it goes,
+// The tick box over Approve, on a first email: ticked once the cloud sender is on,
+// until you untick it. Ticking only chooses; nothing is approved until Approve.
+let _cloudTick = (() => { try { return localStorage.getItem('sb-cloud-tick') !== '0'; } catch { return true; } })();
+function cloudCan(it) { return !!(_desk.cloud && it && it.kind === 'sequence' && (it.step || 1) <= 1); }
+function cloudTicked(it) { return _cloudTick && cloudCan(it); }
+function cloudTick(it) {
+  return cloudCan(it) ? '<label class="cloud-tick"><input type="checkbox" onchange="cloudTickSet(this.checked)"' + (_cloudTick ? ' checked' : '') +
+    '> Send even if this PC is off</label>' : '';
+}
+function cloudTickSet(on) {
+  _cloudTick = on;
+  try { localStorage.setItem('sb-cloud-tick', on ? '1' : '0'); } catch { /* this tab only */ }
+  document.querySelectorAll('.cloud-tick input').forEach(b => { b.checked = on; });
+}
+
+// Approved with the box ticked: it's approved by now. Says when it goes,
 // or that it stays on this computer and why.
 async function cloudApproved(id) {
   showToast('Approved. Handing it over…', 'info');

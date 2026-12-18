@@ -3262,9 +3262,7 @@ function renderDraft(it) {
     ? '<button class="btn btn-primary btn-sm" onclick="deskSave(' + jsq(it.id) + ')">Save</button>' +
       '<button class="btn btn-sm" onclick="deskEdit(null)">Cancel</button>' +
       '<button class="btn btn-ghost btn-sm" onclick="testOpen(' + jsq(it.id) + ')">Send me a test</button>'
-    : '<button class="btn btn-primary btn-sm" onclick="outboxAct(' + jsq(it.id) + ',\'approve\')">Approve <kbd>A</kbd></button>' +
-      (_desk.cloud && it.kind === 'sequence' && (it.step || 1) <= 1 ? '<button class="btn btn-secondary btn-sm" onclick="outboxAct(' + jsq(it.id) + ',\'approve\',true)" ' +
-        'title="Your cloud sender sends it at its time, even when this computer is off">Approve, send even if PC is off</button>' : '') +
+    : cloudTick(it) + '<button class="btn btn-primary btn-sm" onclick="outboxAct(' + jsq(it.id) + ',\'approve\')">Approve <kbd>A</kbd></button>' +
       '<button class="btn btn-sm" onclick="askAboutDraft(' + jsq(it.id) + ')">Ask ' + escHtml(agentName()) + ' to change it</button>' +
       '<button class="btn btn-sm" onclick="deskEdit(' + jsq(it.id) + ')">Edit <kbd>E</kbd></button>' +
       '<button class="btn btn-ghost btn-sm" onclick="outboxAct(' + jsq(it.id) + ',\'reject\')">Skip <kbd>R</kbd></button>' +
@@ -3435,8 +3433,9 @@ document.addEventListener('keydown', e => {
 
 // Approve or skip: the row folds away, the next draft opens, and the dock,
 // the tab count and the answer line change at the same moment.
-async function outboxAct(id, action, cloud) {
+async function outboxAct(id, action) {
   if (deskBusy()) return;
+  const cloud = action === 'approve' && cloudTicked(_desk.items.find(x => x.id === id));
   const data = await api('/api/outbox/' + encodeURIComponent(id) + '/' + action, {method: 'POST'});
   if (!(data && data.success)) { showToast(failMsg(data, 'Action failed.'), 'error'); loadOutbox(); return; }
   const at = _desk.items.findIndex(x => x.id === id);

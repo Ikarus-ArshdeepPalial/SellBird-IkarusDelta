@@ -2591,3 +2591,7 @@ th.cc-act, td.cc-act { white-space: nowrap; }
 #ca-person { margin-bottom: var(--sp-3); }
 #ca-person summary { cursor: pointer; padding: 4px 0; margin-bottom: var(--sp-2); font-weight: 500; }
 #ca-found { margin: 0 0 var(--sp-3); }
+
+/* Over Approve: the cloud sender may send this one (cloud.js) */
+.cloud-tick { display: flex; align-items: center; gap: var(--sp-2); flex-basis: 100%; width: fit-content; font-size: var(--fs-ui); color: var(--text-2); cursor: pointer; }
+.cloud-tick input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
