@@ -125,6 +125,19 @@ async function cloudHandOver() {
     '<div class="form-actions dlg-actions"><button type="button" class="btn btn-primary btn-sm" onclick="closeInboxDialog()">Done</button></div>');
 }
 
+// "Approve, send even if PC is off": it's approved by now. Says when it goes,
+// or that it stays on this computer and why.
+async function cloudApproved(id) {
+  showToast('Approved. Handing it over…', 'info');
+  const r = await api('/api/cloud/hand-over', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ids: [id]})});
+  if (r && r.success && r.handed) showToast('Set. It goes ' + formatDate(r.first) + ', even if this PC is off.', 'success');
+  else {
+    const why = r && r.success ? Object.keys(r.left || {})[0] || 'it has changed' : failMsg(r, 'the cloud sender didn\'t answer');
+    showToast('Approved, but it needs this PC on: ' + why, 'error');
+  }
+  loadOutbox();
+}
+
 async function cloudTakeBack(id) {
   const r = await cloudPost('take-back', id ? {id} : {}, 'Couldn\'t take that back.');
   if (r) {
