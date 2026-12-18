@@ -78,6 +78,11 @@ AGENT_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", r"/api/offer"),                         # set the offer every new first email ends with
     ("POST", r"/api/outbox/[^/]+/rewrite"),          # rewrite one unsent email
     ("POST", r"/api/outbox/redraft"),                # write drafts again with current settings
+    # Emails the user already approved, sent by their own server while the
+    # computer is off. Approving, connecting an inbox and the settings stay yours.
+    ("GET", r"/api/cloud"),
+    ("POST", r"/api/cloud/hand-over"),
+    ("POST", r"/api/cloud/take-back"),
     ("POST", r"/api/contacts"),                      # add a person the user names; emails nobody
     ("POST", r"/api/companies/pick"),                # pick or skip companies; emails still wait for you
     ("GET", r"/api/companies/pick-setting"),
@@ -143,6 +148,9 @@ ROUTE_WORDS: tuple[tuple[str, str], ...] = (
     (r"/api/prospects/[^/]+", "Read one person"),
     (r"/api/conversations", "Read replies"),
     (r"/api/outbox", "Read the Outbox"),
+    (r"/api/cloud", "Check sending while this computer is off"),
+    (r"/api/cloud/hand-over", "Hand approved emails to your cloud sender"),
+    (r"/api/cloud/take-back", "Take emails back from your cloud sender"),
     (r"/api/signals", "Read signals"),
     (r"/api/discover/providers", "Read the sources for finding businesses"),
     (r"/api/inboxes", "Read inboxes"),

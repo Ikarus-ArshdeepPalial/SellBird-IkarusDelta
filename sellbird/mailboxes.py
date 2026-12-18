@@ -31,7 +31,7 @@ import json
 import logging
 import sqlite3
 from dataclasses import dataclass, field, fields
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 
 import aiosqlite
@@ -55,7 +55,7 @@ PER_INBOX_CAP_DEFAULT = 30
 # The sequence rows of a thread that haven't left yet, and the ones that have
 # (or may have: 'sending' is mid-send).
 _UNSENT = ("pending_review", "approved")
-_STARTED = ("sent", "sending")
+_STARTED = ("sent", "sending", "cloud")
 
 # Windows Credential Manager holds about 1280 characters. Only what a refresh
 # needs is stored; anything still too big is refused on every OS alike.
@@ -261,10 +261,11 @@ class MailboxStore(StateManager):
     # ── What routing reads from the outbox ──
 
     async def sent_since(self, mailbox_id: str, since_iso: str, kind: str | None = None) -> int:
-        """Emails this inbox sent since a naive UTC time."""
+        """Emails this inbox sent since a naive UTC time, and what the cloud
+        sender will send from it in the day from then."""
         query = ("SELECT COUNT(*) FROM outbox WHERE COALESCE(mailbox_id, '') = ?"
-                 " AND status = 'sent' AND sent_at >= ?")
-        args: tuple = (mailbox_id, since_iso)
+                 " AND ((status = 'sent' AND sent_at >= ?) OR (status = 'cloud' AND send_at < ?))")
+        args: tuple = (mailbox_id, since_iso, (datetime.fromisoformat(since_iso) + timedelta(days=1)).isoformat())
         if kind:
             query += " AND kind = ?"
             args += (kind,)

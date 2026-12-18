@@ -139,6 +139,8 @@ def test_the_allowlist_is_reads_estimates_pause_and_offer_proposals_only():
     # Moving a person's stage sends nothing, and recording a booking can only
     # stop email: neither lets the agent cause a send.
     allowed_posts = ("/api/discover/estimate", "/api/sending/pause", "/api/inboxes/[^/]+/pause",
+                     # Only emails the user approved (sellbird/cloud_send.py); setup stays theirs.
+                     "/api/cloud/hand-over", "/api/cloud/take-back",
                      # Pausing Sellbird stops work; starting it needs the user's Yes.
                      "/api/sellbird/stop", "/api/chat-approve/engine",
                      "/api/offer/suggest", "/api/offer/preview", "/api/offer/propose",

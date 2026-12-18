@@ -3620,12 +3620,13 @@ async def get_outbox_api(sent: str = "all"):
         approved = (await state.get_outbox(status="sending", limit=10)
                     + await state.get_outbox(status="approved", limit=50))
         by_you = await state.get_outbox(status="by_you", limit=200)
+        cloud = await state.get_outbox(status="cloud", limit=500)
         failed = await query_db(
             "SELECT * FROM outbox WHERE status IN ('failed','rejected','cancelled') "
             "ORDER BY updated_at DESC LIMIT 25")
         try:
             from sellbird.inbox_routes import annotate_outbox
-            inboxes = await annotate_outbox(pending + approved + by_you, failed)
+            inboxes = await annotate_outbox(pending + approved + by_you + cloud, failed)
         except Exception as e:
             # The Outbox still opens when the inboxes can't be read.
             logger.warning(
@@ -3643,6 +3644,8 @@ async def get_outbox_api(sent: str = "all"):
                 "SELECT COUNT(*) AS n FROM outbox WHERE status = 'pending_review'"))[0]["n"]),
             "approved": approved,
             "by_you": by_you,
+            "cloud": cloud,
+            "cloud_problem": await state.get_setting("cloud_problem") if cloud else "",
             "sent": (await query_db(
                 f"SELECT * FROM outbox WHERE status = 'sent' AND {SENT_SHOWS.get(sent, '1')} "
                 f"ORDER BY sent_at DESC LIMIT {25 if SENT_SHOWS.get(sent, '1') == '1' else 100}")),
@@ -4096,7 +4099,7 @@ async def _sellbird_committed_ids() -> set[str]:
     """
     from sellbird.state import MAYBE_SENT_PREFIX
     ids = {r["prospect_id"] for r in await query_db(
-        "SELECT DISTINCT prospect_id FROM outbox WHERE status IN ('approved', 'sending', 'sent') "
+        "SELECT DISTINCT prospect_id FROM outbox WHERE status IN ('approved', 'sending', 'sent', 'cloud') "
         "OR (status = 'failed' AND substr(error, 1, ?) = ?)",
         (len(MAYBE_SENT_PREFIX), MAYBE_SENT_PREFIX))}
     for row in await query_db(
@@ -4186,6 +4189,8 @@ async def clear_data(request: Request):
     from sellbird import progress
     if (await progress.overview(state))["running"]:
         return _refuse("A search or website reading is still running. Stop it or let it finish first.")
+    if await state.cloud_rows():
+        return _refuse("The cloud sender still has emails. Take them back first (Outbound, Waiting for you).")
     sending = await query_db("SELECT COUNT(*) AS n FROM outbox WHERE status = 'sending'")
     if sending and sending[0]["n"]:
         return _refuse("An email is being sent right now. Try again in a minute.")
@@ -4303,10 +4308,184 @@ async def outbox_reject(item_id: str):
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
 
 
+# ── Send while this computer is off (sellbird/cloud_send.py, email_server/) ──
+
+CLOUD_EVERY = 30               # seconds between looks for something to tell it
+CLOUD_READ_EVERY = 5 * 60      # and between reading what it sent
+_cloud_lock = asyncio.Lock()
+
+
+def _not_a_pane(request: Request):
+    """You or your agent through its own tools, but not a browser pane it opened."""
+    return None if getattr(request.state, "principal", "") == "agent" else _yours_alone(request)
+
+
+def _cloud_server():
+    from sellbird import cloud_send
+    return cloud_send.server_from(_read_env_file())
+
+
+def _cloud_sender(state):
+    """A Sender for its checks, inboxes and message building. It sends nothing here."""
+    from sellbird.agents.sender import Sender
+    from sellbird.config import load_config, load_env
+    return Sender(None, state, load_config(str(_resolve_config_file())), load_env())
+
+
+async def _cloud_sync(state) -> dict:
+    from sellbird import cloud_send
+    async with _cloud_lock:
+        sender = _cloud_sender(state)
+        return await cloud_send.sync(state, sender.config, _cloud_server(), sender._provider_of)
+
+
+async def _cloud_loop() -> None:
+    """Passes on a pause or a cancel soon after it happens, and reads what was sent."""
+    from sellbird import cloud_send
+    read_at = 0.0
+    while True:
+        try:
+            state = _state()
+            if DB_PATH.exists() and await state.cloud_rows() and (
+                    time.monotonic() - read_at > CLOUD_READ_EVERY or await cloud_send.needs_telling(state)):
+                read_at = time.monotonic()
+                await _cloud_sync(state)
+        except Exception as e:
+            logger.warning("Cloud sender: the check failed (%s)", type(e).__name__)
+        await asyncio.sleep(CLOUD_EVERY)
+
+
+@app.get("/api/cloud")
+async def get_cloud(request: Request):
+    """Whether the cloud sender is set up, and which inboxes may send from it."""
+    refused = _not_a_pane(request)
+    if refused:
+        return refused
+    from sellbird import cloud_send
+    state = _state()
+    await state.init_db()
+    server = _cloud_server()
+    env = _read_env_file()
+    out = {"on": server is not None, "address": env.get("SEND_ADDRESS", ""), "inboxes": [], "problem": "",
+           "owner": _owner_only(request) is None, "has_secret": len(env.get("SEND_SECRET", "")) >= sharing.SECRET_MIN}
+    if server is None:
+        return out
+    try:
+        there = {i["address"]: i for i in (await cloud_send.state_of(server))["inboxes"]}
+    except cloud_send.CloudError as e:
+        return {**out, "problem": str(e)}
+    for inbox in (await _cloud_sender(state)._load_inboxes()).inboxes.values():
+        address = inbox.address.strip().lower()
+        found = there.get(address)
+        gmail = getattr(inbox.provider, "name", "") == "gmail"
+        out["inboxes"].append({"address": address, "gmail": gmail, "connected": bool(found and not found["problem"]),
+                               "problem": (found or {}).get("problem", "")})
+    return out
+
+
+@app.post("/api/cloud/settings")
+async def set_cloud(request: Request):
+    """{"address": "https://...", "secret": "..."}. An empty address turns it
+    off; an empty secret keeps the saved one. Never sent back or logged."""
+    refused = _owner_only(request)
+    if refused:
+        return refused
+    from sellbird import cloud_send
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    if await state.cloud_rows():
+        return _refuse("The cloud sender still has emails. Take them all back first.")
+    secret = str(body.get("secret") or "").strip()
+    try:
+        address = sharing.clean_address(body.get("address"))
+    except ValueError:
+        return _refuse("Type the address like https://sellbird-send.your-name.workers.dev", 400)
+    if secret and not re.fullmatch(r"[A-Za-z0-9_+/=.-]{%d,256}" % sharing.SECRET_MIN, secret):
+        return _refuse(f"The secret is at least {sharing.SECRET_MIN} letters and numbers, with no spaces.", 400)
+    async with _env_lock:
+        if address:
+            server = cloud_send.server_from({"SEND_ADDRESS": address, "SEND_SECRET": secret or _read_env_file().get("SEND_SECRET", "")})
+            if server is None:
+                return _refuse("Paste the secret too: the same one the server has.", 400)
+            try:
+                await cloud_send.state_of(server)      # works before it's saved
+            except cloud_send.CloudError as e:
+                return _refuse(str(e), 400)
+        try:
+            _write_env_file({"SEND_ADDRESS": address, **({"SEND_SECRET": secret} if secret else {})})
+        except OSError as e:
+            logger.warning("Failed to write .env: %s", e)
+            return _refuse("Couldn't write the .env file.", 500)
+    await state.log_action("cloud_on" if address else "cloud_off", "user", {})
+    return {"success": True}
+
+
+@app.post("/api/cloud/connect")
+async def connect_cloud_inbox(request: Request):
+    """{"inbox": address}: opens Google on this computer, to allow sending from
+    it. The page follows GET /api/inboxes/connect/status."""
+    refused = _owner_only(request)
+    if refused:
+        return refused
+    from sellbird.inbox_routes import start_cloud_connect
+    server = _cloud_server()
+    if server is None:
+        return _refuse("Set up the cloud sender first.")
+    inbox = str((await _json_body(request)).get("inbox") or "").strip().lower()
+    state = _state()
+    await state.init_db()
+    known = {i.address.strip().lower() for i in (await _cloud_sender(state)._load_inboxes()).inboxes.values()}
+    if not inbox or inbox not in known:
+        return _refuse("That isn't one of your inboxes.", 400)
+    problem = await start_cloud_connect(inbox, server)
+    return _refuse(problem) if problem else {"success": True}
+
+
+@app.post("/api/cloud/hand-over")
+async def cloud_hand_over(request: Request):
+    """Give every approved first email to the cloud sender, with its time. Your
+    agent may too: it only ever takes what you approved."""
+    refused = _not_a_pane(request)
+    if refused:
+        return refused
+    from sellbird import cloud_send
+    server = _cloud_server()
+    if server is None:
+        return _refuse("Set up the cloud sender first.")
+    if _cloud_lock.locked():
+        return _refuse("It's already talking to the cloud sender. Try again in a moment.")
+    state = _state()
+    await state.init_db()
+    async with _cloud_lock:
+        try:
+            return {"success": True, **await cloud_send.hand_over(
+                _cloud_sender(state), server, by="agent" if _who(request) == "agent" else "user")}
+        except cloud_send.CloudError as e:
+            return _refuse(str(e))
+
+
+@app.post("/api/cloud/take-back")
+async def cloud_take_back(request: Request):
+    """{"id": one email} or {}: all of them. Approved here again, and sent
+    from here only once the server has confirmed it won't."""
+    refused = _not_a_pane(request)
+    if refused:
+        return refused
+    state = _state()
+    await state.init_db()
+    n = await state.take_back_from_cloud(str((await _json_body(request)).get("id") or "") or None)
+    if not n:
+        return _refuse("It's already sent, or back here.")
+    done = await _cloud_sync(state)
+    return {"success": True, "count": n, "sent": done["sent"], **({"warning": done["problem"]} if done["problem"] else {})}
+
+
 @app.post("/api/sending/{action}")
 async def sending_toggle(action: str, request: Request):
     if action not in ("pause", "resume"):
         return JSONResponse({"success": False, "message": "unknown action"}, status_code=400)
+    problem = ""
     # Pausing works from anywhere; turning sending back on is yours alone.
     refused = _yours_alone(request) if action == "resume" else None
     if refused:
@@ -4319,7 +4498,10 @@ async def sending_toggle(action: str, request: Request):
         else:
             await state.set_setting("sending_paused", "")
             await state.set_setting("bounce_count", "0")
-        return {"success": True}
+        # The cloud sender has to stop too, now and not at the next check.
+        if await state.cloud_rows():
+            problem = (await _cloud_sync(state))["problem"]
+        return {"success": True, **({"warning": problem} if problem else {})}
     except Exception as e:
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
 
@@ -4922,7 +5104,7 @@ async def get_calendar(start: str = "", days: int = 7, tz: int = 0):
                      "first_waiting": None, "first_scheduled": None} for day in labels}
         due = await query_db(
             "SELECT date(send_at, ?) AS d, status, COUNT(*) AS n, MIN(send_at) AS first "
-            "FROM outbox WHERE status IN ('pending_review', 'approved', 'sending') "
+            "FROM outbox WHERE status IN ('pending_review', 'approved', 'sending', 'cloud') "
             "AND date(send_at, ?) BETWEEN ? AND ? GROUP BY d, status",
             (shift, shift, labels[0], labels[-1]))
         for r in due:
@@ -4936,7 +5118,7 @@ async def get_calendar(start: str = "", days: int = 7, tz: int = 0):
             day["hours"] = []
         for r in await query_db(
                 "SELECT date(COALESCE(sent_at, send_at), ?) AS d, CAST(strftime('%H', COALESCE(sent_at, send_at), ?) AS INTEGER) AS h, "
-                "status, COUNT(*) AS n FROM outbox WHERE status IN ('pending_review', 'approved', 'sending', 'sent') "
+                "status, COUNT(*) AS n FROM outbox WHERE status IN ('pending_review', 'approved', 'sending', 'sent', 'cloud') "
                 "AND date(COALESCE(sent_at, send_at), ?) BETWEEN ? AND ? GROUP BY d, h, status",
                 (shift, shift, shift, labels[0], labels[-1])):
             if r["d"] not in out or r["h"] is None:
@@ -6856,7 +7038,8 @@ def start_dashboard(host: str = "127.0.0.1", port: int = 5555):
 
     async def _start_keeper():
         loop = asyncio.get_running_loop()
-        app.state.background = [loop.create_task(_keeper_loop()), loop.create_task(_after_update())]
+        app.state.background = [loop.create_task(_keeper_loop()), loop.create_task(_after_update()),
+                                loop.create_task(_cloud_loop())]
     app.router.on_startup.append(_start_keeper)
     try:
         uvicorn.run(app, host=bind, port=port, log_level="warning",

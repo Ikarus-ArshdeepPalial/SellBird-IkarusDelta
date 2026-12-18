@@ -67,6 +67,9 @@ def company_status(company: dict, prospects: list[dict], outbox: list[dict],
         return "Approved", f"Approved by you; first send due {when[:10]}" if when else "Approved by you"
     if "pending_review" in states:
         return "Draft waiting", "Email written, waiting for your review in the Outbox"
+    if "cloud" in states:
+        when = min((o.get("send_at") or "" for o in outbox if o.get("status") == "cloud"), default="")
+        return "Approved", f"Set to send without this computer, due {when[:10]}"
     if "by_you" in states:
         return "You send it", "You said you'd send this one yourself; Sellbird is waiting to see it in Sent"
 

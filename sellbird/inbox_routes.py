@@ -271,7 +271,7 @@ async def annotate_outbox(waiting: list[dict], stopped: list[dict]) -> list[dict
         owner = await store.owning_mailbox(item)
         newer = await store._rows(
             "SELECT 1 FROM outbox WHERE conversation_id = ? AND id != ? AND kind = 'reply'"
-            " AND created_at > ? AND status IN ('pending_review', 'approved', 'sending', 'sent')"
+            " AND created_at > ? AND status IN ('pending_review', 'approved', 'sending', 'sent', 'cloud')"
             " LIMIT 1", (item["conversation_id"], item["id"], item["created_at"])
         ) if item.get("conversation_id") else []
         item["resend"] = {"ready": inboxes.get(owner) is not None,
@@ -454,6 +454,43 @@ async def _run_oauth_connect(kind: str, address: str, name: str, warmup: str) ->
         _connect_job.update(state="failed", message=str(e))
     except Exception:
         logger.exception("Connecting an inbox failed")
+        _connect_job.update(state="failed", message="Connecting failed. See the dashboard log.")
+
+
+async def start_cloud_connect(address: str, server) -> str:
+    """Sign in on this computer, with the Google app Sellbird uses, for
+    permission to send only, and give that to the cloud sender
+    (sellbird.cloud_send). "" when it started, else why not."""
+    global _connect_task
+    config, env = _config_env()
+    problem = _connect_problem("gmail", env)
+    if problem:
+        return problem
+    if _connect_job.get("state") == "waiting":
+        return "A sign-in is already open in your browser. Finish that one first."
+    _connect_job.clear()
+    _connect_job.update(state="waiting", kind="cloud", address=address, message="")
+    _connect_task = asyncio.create_task(_run_cloud_connect(address, server, env))
+    return ""
+
+
+async def _run_cloud_connect(address: str, server, env) -> None:
+    from sellbird import cloud_send
+    from sellbird.integrations.gmail import run_auth_flow
+    got: dict = {}
+    try:
+        ok = await asyncio.to_thread(run_auth_flow, env.gmail_client_id, env.gmail_client_secret,
+                                     save=got.update, expected_address=address, send_only=True)
+        if not ok or not got:
+            _connect_job.update(state="failed", message=(
+                f"The sign-in didn't finish, sending wasn't allowed, or you signed in as someone other than {address}."))
+            return
+        await cloud_send.connect_inbox(server, address, env, got["refresh_token"])
+        _connect_job.update(state="connected", message="")
+    except cloud_send.CloudError as e:
+        _connect_job.update(state="failed", message=str(e))
+    except Exception:
+        logger.exception("Connecting an inbox to the cloud sender failed")
         _connect_job.update(state="failed", message="Connecting failed. See the dashboard log.")
 
 

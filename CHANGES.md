@@ -521,6 +521,22 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
 - `POST /api/prospects/{id}/remove` and `/restore` (not open to the agent), `state.remove_prospect`,
   `state.restore_prospect`. `tests/test_remove_contact.py`.
 
+## Built: send while the computer is off
+
+- `email_server/`: a Cloudflare Worker (`sellbird-send`) with a small database. Looks once a minute for what's due and sends
+  it from the same Gmail inbox, with send-only permission the user gives it per inbox (kept encrypted). Steps in its README.
+- Outbound → Approved and scheduled → **Send while this PC is off** → **Hand over**: every approved first email goes through
+  Sellbird's own checks, gets its signature, footer and tracking, and a time inside the send window and the daily limits, up
+  to 3 days ahead. Follow-ups and replies stay here: nobody reads replies while the computer is off.
+- **Never twice**: an email handed over carries `outbox.cloud_ref`, and nothing here may send it until the server has said what
+  became of it. One that may have gone out is never retried, there or here. Cancels, opt-outs, removals, a new address and
+  Pause reach the server within half a minute while the dashboard is open.
+- Status `cloud`, migration v32 (`cloud_ref`, `cloud_at`), `sellbird/cloud_send.py`, `/api/cloud*` (setup is the
+  owner's), `web/cloud.js`. `.env`: `SEND_ADDRESS`, `SEND_SECRET`. `GmailProvider.build_message`.
+- Your agent can hand over approved emails and take them back (`cloud_hand_over`, `cloud_take_back`, `cloud_send_status`). It
+  can't approve, connect an inbox or change the settings, and is told never to schedule email any other way.
+- `tests/test_email_server.py` (the Worker on a real SQLite database), `tests/test_cloud_send.py` (Sellbird against it).
+
 ## Built: emails you send yourself, and agents never change the code
 
 - **Sent folder sync** (`sellbird/sent_sync.py`, Gmail only): every cycle, also while paused, Sellbird reads what's new in
