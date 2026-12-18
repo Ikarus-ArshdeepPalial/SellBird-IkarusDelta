@@ -2594,4 +2594,5 @@ th.cc-act, td.cc-act { white-space: nowrap; }
 
 /* Over Approve: the cloud sender may send this one (cloud.js) */
 .cloud-tick { display: flex; align-items: center; gap: var(--sp-2); flex-basis: 100%; width: fit-content; font-size: var(--fs-ui); color: var(--text-2); cursor: pointer; }
+.sec > h2 .cloud-tick { flex-basis: auto; font-weight: 400; }
 .cloud-tick input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }

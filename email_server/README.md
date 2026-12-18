@@ -8,10 +8,13 @@ and the time. Then it hands the finished email over. When the computer is back o
 reads what was sent and carries on with opens, replies and follow-ups.
 
 **What it keeps:** each waiting email until it's sent, cancelled or given back, then only an
-id and the time. Google's permission for each inbox, encrypted; it can send, and can't read.
+id and the time. Google's permission for each inbox, encrypted; it can send, and see
+who wrote and when, but it can't read any email.
 
-**First emails only.** Nobody reads replies while the computer is off, so a follow-up could go
-to someone who already answered. Follow-ups wait for Sellbird.
+**Follow-ups are checked first.** Right before a follow-up goes, it looks whether that person, or
+anyone at their company, has written since. If they have, or it can't tell, nothing is sent and
+the email goes back to Sellbird. For this it may see who wrote and when, never what they wrote.
+A follow-up is handed over once the email before it has gone out.
 
 ## Set it up (once)
 

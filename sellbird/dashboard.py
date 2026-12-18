@@ -3733,9 +3733,13 @@ async def outbox_approve_all():
     try:
         state = _state()
         await state.init_db()
+        waiting = [r["id"] for r in await query_db(
+            "SELECT id FROM outbox WHERE status = 'pending_review' AND kind = 'sequence'")]
         n = await state.approve_outbox()
+        done = {r["id"] for r in await query_db("SELECT id FROM outbox WHERE status = 'approved'")}
+        # cold_ids: what the cloud sender may take, if that box is ticked.
         # Held ones (possible planted link or leak) are approved one by one.
-        return {"success": True, "approved": n, "held": await state.count_held_for_review()}
+        return {"success": True, "approved": n, "cold_ids": [i for i in waiting if i in done], "held": await state.count_held_for_review()}
     except Exception as e:
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
 
@@ -4354,7 +4358,7 @@ async def _cloud_sync(state) -> dict:
 async def _cloud_loop() -> None:
     """Passes on a pause or a cancel soon after it happens, and reads what was sent."""
     from sellbird import cloud_send
-    read_at = 0.0
+    read_at = tried_at = 0.0
     while True:
         try:
             state = _state()
@@ -4362,6 +4366,12 @@ async def _cloud_loop() -> None:
                     time.monotonic() - read_at > CLOUD_READ_EVERY or await cloud_send.needs_telling(state)):
                 read_at = time.monotonic()
                 await _cloud_sync(state)
+            # Follow-ups the user wants sent from there, once they can go over.
+            server = _cloud_server() if time.monotonic() - tried_at > CLOUD_READ_EVERY and DB_PATH.exists() else None
+            if server is not None:
+                tried_at = time.monotonic()
+                async with _cloud_lock:
+                    await cloud_send.hand_wanted(lambda: _cloud_sender(state), state, server)
         except Exception as e:
             logger.warning("Cloud sender: the check failed (%s)", type(e).__name__)
         await asyncio.sleep(CLOUD_EVERY)
@@ -4391,7 +4401,7 @@ async def get_cloud(request: Request):
         found = there.get(address)
         gmail = getattr(inbox.provider, "name", "") == "gmail"
         out["inboxes"].append({"address": address, "gmail": gmail, "connected": bool(found and not found["problem"]),
-                               "problem": (found or {}).get("problem", "")})
+                               "problem": (found or {}).get("problem", ""), "checks": bool((found or {}).get("checks"))})
     return out
 
 
@@ -4465,7 +4475,7 @@ async def connect_cloud_inbox(request: Request):
 
 @app.post("/api/cloud/hand-over")
 async def cloud_hand_over(request: Request):
-    """Give every approved first email to the cloud sender, with its time, or
+    """Give every approved sequence email to the cloud sender, with its time, or
     just {"ids": [...]}. Your agent may too: it only ever takes what you approved."""
     refused = _not_a_pane(request)
     if refused:
@@ -4497,7 +4507,10 @@ async def cloud_take_back(request: Request):
         return refused
     state = _state()
     await state.init_db()
-    n = await state.take_back_from_cloud(str((await _json_body(request)).get("id") or "") or None)
+    from sellbird import cloud_send
+    item_id = str((await _json_body(request)).get("id") or "") or None
+    await cloud_send.unwant(state, item_id)
+    n = await state.take_back_from_cloud(item_id)
     if not n:
         return _refuse("It's already sent, or back here.")
     done = await _cloud_sync(state)

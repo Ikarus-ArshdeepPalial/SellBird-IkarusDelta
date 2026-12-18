@@ -3298,7 +3298,7 @@ function renderDesk(items) {
   return '<section class="sec"><h2>Drafts' + (_desk.total > items.length
       ? ' <span class="hint" style="margin-left:0">the first ' + items.length + ' of ' + _desk.total + '</span>' : '') +
     ' <span class="h-right">' + onlyYou() +
-      (free && !_desk.paused ? '<button class="btn btn-primary btn-sm" onclick="outboxApproveAll()" ' +
+      (free && !_desk.paused ? cloudTick(_desk.items.find(cloudCan)) + '<button class="btn btn-primary btn-sm" onclick="outboxApproveAll()" ' +
         'title="Emails Sellbird held are left for you to approve one by one">Approve all ' + free + '</button>' : '') +
     '</span></h2><div class="drafts">' + items.map(renderDraft).join('') + '</div>' +
     '<p class="w-f" style="margin:0;padding:10px 20px 12px;border-top:1px solid var(--line)">Keys: <kbd>J</kbd> <kbd>K</kbd> move, ' +
@@ -3482,6 +3482,7 @@ async function outboxApproveAll() {
     ? ' ' + data.held + ' Sellbird held ' + (data.held === 1 ? 'is' : 'are') + ' left for you to read and approve one by one.'
     : ''), 'success');
   else showToast(failMsg(data, 'Approve-all failed.'), 'error');
+  if (data && data.success && _desk.cloud && _cloudTick && (data.cold_ids || []).length) await cloudApprovedAll(data.cold_ids);
   loadOutbox();
 }
 

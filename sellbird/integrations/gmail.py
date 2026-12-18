@@ -50,6 +50,8 @@ TOKEN_URL = "https://oauth2.googleapis.com/token"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 SCOPE = "https://www.googleapis.com/auth/gmail.modify"
 SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"
+# Who wrote and when, never the text: the cloud sender's reply check.
+SEE_WHO_SCOPE = "https://www.googleapis.com/auth/gmail.metadata"
 LOOPBACK_PORT = 8765
 MAX_INBOX_PAGES = 40
 # A full 7-day read runs at least this often, whatever the history says.
@@ -486,6 +488,16 @@ class GmailProvider(MailProvider):
             params["pageToken"] = data["nextPageToken"]
         raise GmailError("the Sent folder has too many pages to read")
 
+    async def heard_from(self, who: list[str], since: datetime) -> bool:
+        """Whether any of these addresses or domains wrote since then (naive
+        UTC). Raises when Gmail can't say."""
+        after = int(since.replace(tzinfo=timezone.utc).timestamp())
+        data = await self._request("GET", "/messages", params={
+            "q": "{" + " ".join(f"from:{w}" for w in who) + "}" + f" after:{after}", "maxResults": 1, "includeSpamTrash": "true"})
+        if not isinstance(data, dict):
+            raise GmailError("could not look for a reply")
+        return bool(data.get("messages"))
+
     async def sent_headers(self, msg_id: str) -> dict | None:
         """Who a sent message went to, its subject and when; None when it's
         gone, or isn't sent (still scheduled, a draft)."""
@@ -674,7 +686,7 @@ def run_auth_flow(client_id: str, client_secret: str, *,
     """One-time OAuth (installed-app loopback). Blocks until the browser
     round-trip completes; stores the refresh token for GmailProvider.
 
-    send_only: permission to send and nothing else, for the cloud sender
+    send_only: permission to send and to see who wrote, never what, for the cloud sender
     (sellbird.cloud_send). Give `save` and `expected_address` with it.
 
     `save` takes the token dict instead of the main mailbox's token file;
@@ -695,7 +707,7 @@ def run_auth_flow(client_id: str, client_secret: str, *,
         "client_id": client_id,
         "redirect_uri": redirect_uri,
         "response_type": "code",
-        "scope": f"openid email {SEND_SCOPE}" if send_only else SCOPE,
+        "scope": f"openid email {SEND_SCOPE} {SEE_WHO_SCOPE}" if send_only else SCOPE,
         "access_type": "offline",
         "prompt": "consent",
         "state": state,

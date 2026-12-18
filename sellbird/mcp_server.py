@@ -92,8 +92,8 @@ emails carry no tracking, skip Sellbird's checks and can reach someone twice. To
 email, or to have it go while the computer is off, call cloud_hand_over: it gives the emails
 the user approved to their own cloud sender, which sends them at their time with tracking.
 Sellbird then marks them sent itself and they show like any other sent email; never try to
-mark one sent. Only approved first emails go that way: follow-ups and replies wait until the
-computer is on. If it isn't set up or refuses, tell the user what it said and stop there; the
+mark one sent. Approved first emails and follow-ups go that way (a follow-up only if nobody
+wrote back); replies wait until the computer is on. If it isn't set up or refuses, tell the user what it said and stop there; the
 emails stay safely in Sellbird. (The user may still send one by hand with "I'll send this
 myself".)
 
@@ -1185,12 +1185,13 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
 
     @server.tool()
     async def cloud_hand_over() -> dict:
-        """Schedule email to go while the user's computer is off: gives every first email the
+        """Schedule email to go while the user's computer is off: gives every cold email the
         user has APPROVED to their own cloud sender, which sends each from their Gmail at its
         time, with tracking. Call it when they ask to schedule emails, send tonight, or are
         about to turn the computer off. This is the only way to schedule: never Gmail, a Gmail
         connector or a browser. It approves nothing: if emails still wait for approval, call
-        approve_emails first. Sellbird marks each one sent by itself, so there is nothing to
+        approve_emails first. A follow-up goes over once the email before it is out (by itself,
+        if it has to wait), and only sends if nobody wrote back. Sellbird marks each one sent by itself, so there is nothing to
         mark. Answer with how many go, the first and last time (UTC), and what stays and why."""
         return await guarded(lambda c: c.post("/api/cloud/hand-over", {}, timeout=300.0))
 
