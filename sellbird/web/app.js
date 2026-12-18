@@ -1141,16 +1141,21 @@ function needsItems(data) {
 }
 
 // Badge numbers from /api/today: the dock and the pills read the same ones.
+// The Outbox shows this many at a time, and its badges count those. How many there
+// are in all is said once, over the drafts.
+const DESK_PAGE = 100;
+function onDesk(n) { return Math.min(n || 0, DESK_PAGE); }
+
 function applyCounts(data) {
   const st = (data && data.stats) || {};
   navCount('nav-today', needsItems(data).filter(i => i.tone !== 'good').length);
-  navCount('nav-outbox', st.outbox_pending || 0);
+  navCount('nav-outbox', onDesk(st.outbox_pending));
   navCount('nav-conversations', st.needs_human || 0);
   navCount('nav-leads', st.leads_needing_you || 0);
   navCount('nav-mentions', st.mentions_new || 0);
   navCount('nav-signals', st.signals_proposed || 0);
   navCount('nav-social', st.social_waiting || 0);
-  navCount('nav-outbound', (st.outbox_pending || 0) + (st.needs_human || 0) + (st.social_waiting || 0));
+  navCount('nav-outbound', onDesk(st.outbox_pending) + (st.needs_human || 0) + (st.social_waiting || 0));
   navCount('nav-inbound', (st.leads_needing_you || 0) + (st.mentions_new || 0));
 }
 
@@ -2617,9 +2622,9 @@ async function loadOutbox() {
   if (_desk.i >= pending.length) _desk.i = Math.max(0, pending.length - 1);
   _desk.paused = !!data.paused;
   _desk.total = Math.max(pending.length, Number(data.pending_total) || 0);
-  navCount('nav-outbox', _desk.total);
+  navCount('nav-outbox', onDesk(_desk.total));
   if (!_report) await loadAgentReport();
-  outboxAnswer(_desk.total);
+  outboxAnswer(onDesk(_desk.total));
 
   actions.innerHTML = data.paused
     ? onlyYou() + '<button class="btn btn-primary btn-sm" onclick="sendingToggle(\'resume\')">Resume sending</button>'
@@ -3446,7 +3451,7 @@ async function outboxAct(id, action) {
   if (cloud) cloudApproved(id);
   else showToast(action === 'approve' ? 'Approved. It sends on schedule.' : 'Skipped. This email won\'t go out.', 'success');
   _desk.total = Math.max(_desk.items.length, (_desk.total || 0) - 1);
-  outboxCounts(_desk.total);
+  outboxCounts(onDesk(_desk.total));
   if (next) openDraft(next.id);
   if (row) {
     row.classList.add('leaving');
