@@ -6,7 +6,11 @@ still *send*), and any DNS name pointed at 127.0.0.1 can reach the port. So
 every request passes, in order:
 
 1. Host: one Host header naming a loopback address (``localhost``,
-   127.0.0.0/8, ``[::1]``) with an optional port. Anything else, including a
+   127.0.0.0/8, ``[::1]``) with an optional port, or the one shared address the
+   owner set up (``sellbird.sharing``). A visit to the shared address must carry
+   a signed note saying whose Google email it is, on every request, and that
+   email must be in People with access. Nothing else counts there: no token, no
+   pane, no approval cookie. Anything else, including a
    rebinding name that resolves to 127.0.0.1, is refused before the token is
    looked at.
 2. Browser provenance: a request carrying ``Origin`` must come from exactly
@@ -31,6 +35,10 @@ every request passes, in order:
    ``/api/approve/`` routes, only on a request with no token: a browser the
    person marked as theirs gets principal ``"approver"`` there and nowhere
    else (``sellbird/approvals.py``).
+   Teammates the owner added have tokens of their own
+   (``sellbird/people_access.py``). Full access is principal ``"user"`` with
+   ``request.state.person`` set; view only is principal ``"member"``, refused
+   here for everything but the reads in ``MEMBER_ROUTES``.
 5. Mutations with a body must be ``application/json``.
 
 Each token is created once in its own file, ``data/dashboard-token`` or
@@ -53,6 +61,7 @@ import errno
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -60,6 +69,10 @@ import stat
 import threading
 import time
 from pathlib import Path
+
+from sellbird import people_access, sharing
+
+logger = logging.getLogger("sellbird.dashboard")
 
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43,128}")
 _PORT_RE = re.compile(r":[0-9]{1,5}")
@@ -461,13 +474,19 @@ class DashboardGuard:
     request, and the security headers to every response."""
 
     def __init__(self, app, store: TokenStore, agent_store: TokenStore | None = None,
-                 panes: PaneSessions | None = None, approvers=None):
+                 panes: PaneSessions | None = None, approvers=None, people=None, record_person=None,
+                 share=None):
         self.app = app
         self.store = store
         self.agent_store = agent_store
         self.panes = panes
         # sellbird.approvals.ApproverDevices: browsers the person marked as theirs.
         self.approvers = approvers
+        # sellbird.people_access.People, and what notes a change one of them made.
+        self.people = people
+        self.record_person = record_person
+        # sellbird.sharing.Sharing: the address teammates open from anywhere.
+        self.share = share
 
     def _same_tokens_message(self) -> str:
         return (f"The agent token ({self.agent_store.path}) is the same as the dashboard "
@@ -507,10 +526,27 @@ class DashboardGuard:
         # 1. Host, before anything else.
         hosts = headers.get("host", [])
         host = parse_host(hosts[0]) if len(hosts) == 1 else None
-        if host is None or not is_loopback(host):
+        shared = None
+        if host is not None and not is_loopback(host) and self.share is not None and self.people is not None:
+            shared = self.share.get()
+            if shared is not None and shared.host != host:
+                shared = None
+        if host is None or not (shared or is_loopback(host)):
             return await deny(400, "bad_host",
                               "This dashboard only answers to localhost / 127.0.0.1.")
-        host_header = hosts[0].lower()
+        origin_here = f"https://{host}" if shared else f"http://{hosts[0].lower()}"
+        visitor = None
+        if shared:
+            email = sharing.email_from(headers.get(sharing.NOTE_HEADER, []), shared.secret)
+            if email is None:
+                return await deny(403, "share_note", "This visit didn't come through the shared address, or the "
+                                  "secret here and there aren't the same.", extra=[(sharing.WHY_HEADER, b"secret")])
+            visitor = self.people.by_email(email)
+            if visitor is None:
+                return await deny(403, "no_access", "You don't have access to this Sellbird.",
+                                  extra=[(sharing.WHY_HEADER, b"none")])
+            if path in (CARD_NAV_PATH, PANE_PATH):
+                return await deny(403, "only_here", "This only works on the computer Sellbird runs on.")
 
         # A card's click (CARD_NAV_PATH): its own rules, a pass in the body
         # instead of a token. Nothing else is reachable this way.
@@ -540,7 +576,7 @@ class DashboardGuard:
                       and headers.get("sec-fetch-mode", [""])[0] == "navigate"
                       and headers.get("sec-fetch-dest", [""])[0] == "document")
         origins = headers.get("origin", [])
-        if origins and (len(origins) != 1 or origins[0].lower() != f"http://{host_header}"):
+        if origins and (len(origins) != 1 or origins[0].lower() != origin_here):
             if not navigation:
                 return await deny(403, "cross_origin", "Cross-origin requests are refused.")
         site = headers.get("sec-fetch-site", [])
@@ -560,52 +596,63 @@ class DashboardGuard:
 
         # 3. Token (fail closed when it can't be loaded). The user's token is
         # checked first, so the UI never loads (or creates) the agent's.
-        authorization = headers.get("authorization", [])
-        try:
-            token = self.store.get()
-        except TokenError as e:
-            return await deny(503, "token_unavailable", str(e))
-        if bearer_ok(authorization, token):
-            # A copied token would give the agent the user's rights: refuse
-            # both until the agent's is recreated. Peek, so the UI's requests
-            # never create the agent token.
-            if self.agent_store is not None:
-                try:
-                    agent_token = self.agent_store.peek()
-                except TokenError:
-                    agent_token = None  # agent requests get the 503 themselves
-                if agent_token is not None and _same_token(agent_token, token):
-                    return await deny(503, "token_unavailable", self._same_tokens_message())
-            principal = "user"
+        person = visitor
+        if visitor is not None:
+            principal = "user" if visitor["role"] == "head" else "member"
         else:
-            principal = None
-            if self.agent_store is not None and authorization:
-                try:
-                    agent_token = self.agent_store.get()
-                except TokenError as e:
-                    return await deny(503, "token_unavailable", str(e))
-                if _same_token(agent_token, token):
-                    return await deny(503, "token_unavailable", self._same_tokens_message())
-                if bearer_ok(authorization, agent_token):
-                    principal = "agent"
-            # A pane the agent opened with a sign-in code: the person's own
-            # session in that pane, signed out with the agent switch.
-            if principal is None and self.panes is not None and self.panes.check(authorization):
-                principal = "pane"
-            # A remembered browser, and only on the approval routes: its cookie
-            # opens nothing else. Never with a token (that request is someone
-            # else's), and the cookie is SameSite=Strict on top of the
-            # provenance checks above.
-            if principal is None and not authorization and self.approvers is not None \
-                    and path.startswith("/api/approve/"):
-                from sellbird.approvals import cookie_from
-                if self.approvers.check(cookie_from(headers.get("cookie", []))):
-                    principal = "approver"
-            if principal is None:
-                return await deny(401, "unauthorized",
-                                  "Open the link printed by 'sellbird dashboard' to unlock.",
-                                  extra=[(b"www-authenticate", b'Bearer realm="sellbird"')])
+            authorization = headers.get("authorization", [])
+            try:
+                token = self.store.get()
+            except TokenError as e:
+                return await deny(503, "token_unavailable", str(e))
+            if bearer_ok(authorization, token):
+                # A copied token would give the agent the user's rights: refuse
+                # both until the agent's is recreated. Peek, so the UI's requests
+                # never create the agent token.
+                if self.agent_store is not None:
+                    try:
+                        agent_token = self.agent_store.peek()
+                    except TokenError:
+                        agent_token = None  # agent requests get the 503 themselves
+                    if agent_token is not None and _same_token(agent_token, token):
+                        return await deny(503, "token_unavailable", self._same_tokens_message())
+                principal = "user"
+            else:
+                principal = None
+                if self.agent_store is not None and authorization:
+                    try:
+                        agent_token = self.agent_store.get()
+                    except TokenError as e:
+                        return await deny(503, "token_unavailable", str(e))
+                    if _same_token(agent_token, token):
+                        return await deny(503, "token_unavailable", self._same_tokens_message())
+                    if bearer_ok(authorization, agent_token):
+                        principal = "agent"
+                # A pane the agent opened with a sign-in code: the person's own
+                # session in that pane, signed out with the agent switch.
+                if principal is None and self.panes is not None and self.panes.check(authorization):
+                    principal = "pane"
+                if principal is None and self.people is not None and authorization:
+                    person = self.people.check(authorization)
+                    if person is not None:
+                        principal = "user" if person["role"] == "head" else "member"
+                # A remembered browser, and only on the approval routes: its cookie
+                # opens nothing else. Never with a token (that request is someone
+                # else's), and the cookie is SameSite=Strict on top of the
+                # provenance checks above.
+                if principal is None and not authorization and self.approvers is not None \
+                        and path.startswith("/api/approve/"):
+                    from sellbird.approvals import cookie_from
+                    if self.approvers.check(cookie_from(headers.get("cookie", []))):
+                        principal = "approver"
+                if principal is None:
+                    return await deny(401, "unauthorized",
+                                      "Open the link printed by 'sellbird dashboard' to unlock.",
+                                      extra=[(b"www-authenticate", b'Bearer realm="sellbird"')])
         scope.setdefault("state", {})["principal"] = principal
+        scope["state"]["person"] = person
+        if principal == "member" and not people_access.member_may(method, path):
+            return await deny(403, "view_only", "You have view-only access, so you can't do this.")
 
         # 4. Mutations carry JSON or nothing.
         if method in _UNSAFE_METHODS:
@@ -615,4 +662,22 @@ class DashboardGuard:
                 return await deny(415, "unsupported_media_type",
                                   "Request bodies must be application/json.")
 
-        return await self.app(scope, receive, send_secured)
+        if person is None:
+            return await self.app(scope, receive, send_secured)
+        # Someone the owner added: what they change is logged under their name,
+        # by the route itself or, when it logs nothing, here.
+        seen = {"status": 500}
+
+        async def send_watched(message):
+            if message["type"] == "http.response.start":
+                seen["status"] = message["status"]
+            await send_secured(message)
+
+        with people_access.acting(person) as who:
+            await self.app(scope, receive, send_watched)
+            words = people_access.words_for(method, path)
+            if words and seen["status"] < 400 and not who["logged"] and self.record_person is not None:
+                try:
+                    await self.record_person(words)
+                except Exception:
+                    logger.warning("Couldn't log what a person did", exc_info=True)

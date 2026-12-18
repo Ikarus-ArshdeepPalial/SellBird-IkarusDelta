@@ -278,6 +278,7 @@ class MicrosoftProvider(MailProvider):
         in_reply_to: str = "",
         headers=(),
         pixel_url: str = "",
+        track_link=None,
     ) -> SendResult:
         """Draft, then send, so the RFC Message-ID is known (bounces and
         replies are matched on it). A reply is drafted with createReply on
@@ -291,7 +292,7 @@ class MicrosoftProvider(MailProvider):
             return SendResult(ok=False, error=f"signature: {e}"[:300])
         content = {
             "subject": subject,
-            "body": ({"contentType": "HTML", "content": render_html(body, sig, pixel_url)} if needs_html(body, sig, pixel_url)
+            "body": ({"contentType": "HTML", "content": render_html(body, sig, pixel_url, track_link)} if needs_html(body, sig, pixel_url)
                      else {"contentType": "Text", "content": plain_body(body, sig)}),
             "toRecipients": [{"emailAddress": {"address": to_email}}],
         }

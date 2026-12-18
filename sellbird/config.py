@@ -204,6 +204,7 @@ class TrackingConfig(BaseModel):
     """Open tracking (channels.email.tracking). Off unless enabled and url set."""
     enabled: bool = False
     url: str = ""     # your tracking server, e.g. https://t.example.com
+    clicks: bool = False   # links go through the server too (needs enabled)
 
     @field_validator("url")
     @classmethod

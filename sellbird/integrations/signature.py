@@ -240,8 +240,9 @@ def signature_problem(config) -> str:
     return ""
 
 
-def render_html(body: str, sig: "Signature | None", pixel: str = "") -> str:
-    """The email as HTML: Sellbird's text, then the logo."""
+def render_html(body: str, sig: "Signature | None", pixel: str = "", link=None) -> str:
+    """The email as HTML: Sellbird's text, then the logo. ``link`` gives the
+    address a link really goes to (click tracking); its words never change."""
     if sig is None:
         sig = Signature(data=b"", mime="", filename="", content_id="", width=0, height=0,
                         alt="", link="", direction="auto")
@@ -260,10 +261,10 @@ def render_html(body: str, sig: "Signature | None", pixel: str = "") -> str:
                        f'height="{pic.height}" alt="{html.escape(pic.alt)}" '
                        f'style="display:block;border:0;max-width:100%;width:{pic.width}px;height:auto"></p>')
         else:
-            out.append(f'<p style="margin:0 0 1em 0">{_paragraph(p.replace(chr(0), ""))}</p>')
+            out.append(f'<p style="margin:0 0 1em 0">{_paragraph(p.replace(chr(0), ""), link)}</p>')
     if sig.lines:
         out.append('<p style="margin:0 0 1em 0;color:#555555">'
-                   + _paragraph("\n".join(sig.lines)) + "</p>")
+                   + _paragraph("\n".join(sig.lines), link) + "</p>")
     text = "\n".join(out)
     img = ""
     if sig.has_logo:
@@ -273,7 +274,7 @@ def render_html(body: str, sig: "Signature | None", pixel: str = "") -> str:
             f'style="display:block;border:0;width:{sig.width}px;height:auto">'
         )
         if sig.link:
-            img = f'<a href="{html.escape(sig.link)}">{img}</a>'
+            img = f'<a href="{html.escape(link(sig.link) if link else sig.link)}">{img}</a>'
         img = f'<div style="margin-top:1.5em">{img}</div>\n'
     if footer:
         img += ('<p style="margin:1.5em 0 0 0;color:#888888;font-size:12px">'
@@ -297,13 +298,13 @@ def render_html(body: str, sig: "Signature | None", pixel: str = "") -> str:
     )
 
 
-def set_body(msg: EmailMessage, body: str, sig: Signature | None, pixel: str = ""):
+def set_body(msg: EmailMessage, body: str, sig: Signature | None, pixel: str = "", link=None):
     """Plain text alone, or with a signature: plain text plus an HTML
     alternative that carries the logo as an inline image."""
     msg.set_content(plain_body(body, sig))
     if not needs_html(body, sig, pixel):
         return
-    msg.add_alternative(render_html(body, sig, pixel), subtype="html")
+    msg.add_alternative(render_html(body, sig, pixel, link), subtype="html")
     for part in inline_parts(body, sig):
         maintype, subtype = part.mime.split("/")
         msg.get_payload()[-1].add_related(
@@ -324,15 +325,15 @@ def _plain_marks(text: str) -> str:
                         else f"{m.group(1).strip()} ({m.group(2)})", text)
 
 
-def _paragraph(text: str) -> str:
+def _paragraph(text: str, link=None) -> str:
     """One paragraph as HTML: links you added on words, then bold, then any
     other web address made clickable."""
     out, pos = [], 0
     for m in _LINK_RE.finditer(text):
-        out.append(_bold(_autolink(text[pos:m.start()])))
-        out.append(f'<a href="{html.escape(m.group(2))}">{html.escape(m.group(1).strip(), quote=False)}</a>')
+        out.append(_bold(_autolink(text[pos:m.start()], link)))
+        out.append(f'<a href="{html.escape(link(m.group(2)) if link else m.group(2))}">{html.escape(m.group(1).strip(), quote=False)}</a>')
         pos = m.end()
-    out.append(_bold(_autolink(text[pos:])))
+    out.append(_bold(_autolink(text[pos:], link)))
     return "".join(out).replace("\n", "<br>\n")
 
 
@@ -340,14 +341,14 @@ def _bold(escaped: str) -> str:
     return re.sub(r"\[b\]([^\[\]\n]{1,300}?)\[/b\]", r"<b>\1</b>", escaped)
 
 
-def _autolink(text: str) -> str:
+def _autolink(text: str, link=None) -> str:
     out, pos = [], 0
     for m in _URL.finditer(text):
         url = m.group(0).rstrip(_URL_TRAILING)
         if len(url) <= len("https://"):
             continue
         out.append(html.escape(text[pos:m.start()], quote=False))
-        out.append(f'<a href="{html.escape(url)}">{html.escape(url, quote=False)}</a>')
+        out.append(f'<a href="{html.escape(link(url) if link else url)}">{html.escape(url, quote=False)}</a>')
         pos = m.start() + len(url)
     out.append(html.escape(text[pos:], quote=False))
     return "".join(out)

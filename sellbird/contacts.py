@@ -41,10 +41,12 @@ def clean_email(email) -> str:
     return email
 
 
-async def _never_email_reason(state, config, email: str) -> str:
+async def never_email_reason(state, config, email: str, shown: str = "") -> str:
+    """Why ``email`` may never be written to, or "". ``shown`` names it in the reason."""
     reason = await state.is_suppressed(email)
+    shown = shown or email
     if reason:
-        return f"{email} is on your never-email list ({str(reason).replace('_', ' ')})"
+        return f"{shown} is on your never-email list ({str(reason).replace('_', ' ')})"
     if config is not None:
         from sellbird.config import live_do_not_contact
         from sellbird.gate import do_not_contact_match
@@ -53,7 +55,7 @@ async def _never_email_reason(state, config, email: str) -> str:
         except Exception:
             entry = ""
         if entry:
-            return f"{email} is covered by your do-not-contact list ({entry})"
+            return f"{shown} is covered by your do-not-contact list ({entry})"
     return ""
 
 
@@ -111,11 +113,20 @@ async def _company_for(state, company_id: str, company_name: str, email: str) ->
 
 
 async def add_contact(state, env, config=None, *, company_id: str = "", company_name: str = "",
-                      first_name: str = "", last_name: str = "", email: str = "", title: str = "",
-                      phone: str = "", linkedin_url: str = "", note: str = "", check: bool = True,
-                      by: str = "you") -> dict:
-    """Add one person. Returns {prospect_id, company_id, email_status, message};
-    raises ContactError with the reason when nothing was added."""
+                      by: str = "you", **fields) -> dict:
+    """Add one person (``fields``: what check_person takes). Returns
+    {prospect_id, company_id, email_status, message}; raises ContactError with
+    the reason when nothing was added."""
+    person = await check_person(state, env, config, **fields)
+    cid, cname = await _company_for(state, company_id, company_name, person[0].email)
+    return await save_person(state, person, cid, cname, by=by)
+
+
+async def check_person(state, env, config=None, *, first_name: str = "", last_name: str = "", email: str = "",
+                       title: str = "", phone: str = "", linkedin_url: str = "", note: str = "",
+                       check: bool = True) -> tuple[Prospect, str]:
+    """(the person, how you got it), ready for save_person. Saves nothing;
+    raises ContactError when they can't be added."""
     first, last, title = _text(first_name, 60), _text(last_name, 60), _text(title)
     if not first or not last:
         raise ContactError("Type their first and last name")
@@ -125,7 +136,7 @@ async def add_contact(state, env, config=None, *, company_id: str = "", company_
     linkedin_url = str(linkedin_url or "").strip()
     if linkedin_url and not _LINKEDIN_RE.match(linkedin_url):
         raise ContactError("The LinkedIn link should start with https://www.linkedin.com/")
-    blocked = await _never_email_reason(state, config, email)
+    blocked = await never_email_reason(state, config, email)
     if blocked:
         raise ContactError(blocked)
     existing = await state.get_prospect_by_email(email)
@@ -134,23 +145,28 @@ async def add_contact(state, env, config=None, *, company_id: str = "", company_
         raise ContactError(f"{email} is already in People ({who}"
                            f"{', ' + existing.company if existing.company else ''})")
     status = await _grade(email, env, check)
-    cid, cname = await _company_for(state, company_id, company_name, email)
-    prospect = Prospect(
-        company_id=cid, first_name=first, last_name=last, email=email,
+    return Prospect(
+        first_name=first, last_name=last, email=email,
         email_status=status, email_verified=status == "verified",
-        phone=_text(phone, 40), linkedin_url=linkedin_url, title=title, company=cname,
-        source=SOURCE_CHECKED if check else SOURCE_UNCHECKED)
+        phone=_text(phone, 40), linkedin_url=linkedin_url, title=title,
+        source=SOURCE_CHECKED if check else SOURCE_UNCHECKED), str(note or "").strip()[:NOTE_MAX]
+
+
+async def save_person(state, person: tuple[Prospect, str], cid: str, cname: str, by: str = "you") -> dict:
+    prospect, note = person
+    prospect.company_id, prospect.company = cid, cname
+    status = prospect.email_status
     prospect_id = await state.add_prospect(prospect)
     company = await state.get_company(cid)
     if company is not None and company.pick_status == "waiting":
         await state.set_company_pick([cid], "pick")     # adding someone is picking it
-    note = str(note or "").strip()[:NOTE_MAX]
     if note:
         await state.set_deal(prospect_id, notes=f"How you got it: {note}")
     await state.log_action("contact_added", by, {
-        "prospect_id": prospect_id, "company_id": cid, "checked": bool(check), "email_status": status})
+        "prospect_id": prospect_id, "company_id": cid, "checked": prospect.source == SOURCE_CHECKED,
+        "email_status": status})
     return {"prospect_id": prospect_id, "company_id": cid, "email_status": status,
-            "message": f"Added {first} {last}. " + status_words(status)}
+            "message": f"Added {prospect.full_name()}. " + status_words(status)}
 
 
 async def change_email(state, env, config=None, *, prospect_id: str, email: str,
@@ -165,7 +181,7 @@ async def change_email(state, env, config=None, *, prospect_id: str, email: str,
         raise ContactError("That's the address they already have")
     if await state.is_suppressed(prospect.email or "") == "opted_out":
         raise ContactError(f"{prospect.full_name()} opted out: Sellbird won't email them at any address")
-    blocked = await _never_email_reason(state, config, email)
+    blocked = await never_email_reason(state, config, email)
     if blocked:
         raise ContactError(blocked)
     other = await state.get_prospect_by_email(email)

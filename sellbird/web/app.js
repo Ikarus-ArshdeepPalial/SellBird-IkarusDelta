@@ -128,6 +128,7 @@ const STATUS = {
   removed:        ['Removed', 'idle'],
   rejected:       ['Rejected', 'idle'],
   cancelled:      ['Cancelled', 'idle'],
+  by_you:         ['You send it', 'waiting'],
   // signals
   proposed:       ['Waiting on you', 'waiting'],
   confirmed:      ['Confirmed', 'good'],
@@ -334,7 +335,7 @@ function logLine(e) {
   if (e.times > 1) text += ' <span class="muted">(' + e.times + ' times)</span>';
   const you = e.who === 'you';
   return '<div class="logrow"><span class="lt">' + relTime(e.at) + '</span>' +
-    '<span class="mk' + (you ? ' you' : '') + '" title="' + (you ? 'You' : escHtml(agentName())) + '">' +
+    '<span class="mk' + (you ? ' you' : '') + '" title="' + (you ? saidBy('You', e.details) : escHtml(agentName())) + '">' +
       (you ? CHECK_SVG : SPARK_SVG) + '</span>' +
     '<span class="lb">' + text +
       (e.via === 'sellbird' ? '<span class="ls">Through Sellbird</span>' : '') + '</span></div>';
@@ -447,7 +448,8 @@ function sourceLabel(s) {
 const AGENT_ICONS = {scout: 'discover', writer: 'pen', sender: 'campaigns', handler: 'message',
                      analyst: 'usage', user: 'contacts', main: 'refresh'};
 // One plain sentence per logged action, from the details each agent records.
-function actionText(a) {
+function actionText(a) { return saidBy(actionWords(a), a.details); }
+function actionWords(a) {
   const d = a.details || {};
   const who = escHtml(d.prospect_email || d.prospect || d.to || '');
   const camp = escHtml(d.campaign_name || d.campaign || '');
@@ -469,8 +471,22 @@ function actionText(a) {
     case 'reply_after_opt_out': return who + ' wrote again after opting out · no reply sent';
     case 'escalation': return 'Flagged ' + who + ' for you' + (d.reason ? ' · ' + escHtml(d.reason) : '');
     case 'bounce': return 'Email to ' + who + ' bounced';
+    case 'sent_by_you': return d.what === 'draft' ? 'You sent email ' + escHtml(String(d.step || 1)) + ' to ' + who + ' yourself'
+      : d.what === 'reply' ? 'You answered ' + who + ' yourself' : 'You emailed ' + who + ' yourself · Sellbird\'s emails to them stopped';
+    case 'by_you': return 'You chose to send an email yourself';
+    case 'by_you_undone': return 'You gave an email back to Sellbird';
     case 'manual_send': return 'You marked a contact as emailed by hand';
     case 'manual_send_undone': return 'You undid a hand-sent mark';
+    case 'person_call': return 'You ' + escHtml(d.what || 'made a change');
+    case 'access_added': return 'You gave ' + escHtml(d.name) + (d.role === 'head' ? ' full access' : ' view-only access');
+    case 'access_changed': return 'You changed ' + escHtml(d.name) + ' to ' + (d.role === 'head' ? 'full access' : 'view only');
+    case 'access_email': return 'You changed the email ' + escHtml(d.name) + ' signs in with';
+    case 'share_on': return 'You let people on the list open Sellbird from anywhere';
+    case 'share_off': return 'You turned off opening Sellbird from anywhere';
+    case 'access_new_link': return 'You made a new link for ' + escHtml(d.name);
+    case 'access_removed': return 'You removed ' + escHtml(d.name) + '’s access';
+    case 'update_started': return 'You updated Sellbird';
+    case 'outbox_inbox': return 'You chose the inbox an email goes from';
     case 'outbox_edited': return 'You edited a draft';
     case 'outbox_approved': return 'You approved an email' + (d.via === 'link' ? ' from your approval link' : '');
     case 'outbox_rejected': return 'You chose not to send an email' + (d.via === 'link' ? ' (from your approval link)' : '');
@@ -543,6 +559,7 @@ async function api(path, opts) {
       // pass that body on so the toast can show it. Reads stay null.
       if (!opts || !opts.method || opts.method === 'GET') return null;
       const body = await r.json().catch(() => null);
+      if (body && body.error === 'view_only' && !isViewOnly()) loadMe();   // changed while this tab was open
       return body && typeof body === 'object' ? {success: false, ...body} : null;
     }
     return await r.json();
@@ -556,6 +573,8 @@ async function api(path, opts) {
 let _locked = false;
 
 async function lockIfRefused(r) {
+  // From the shared address: signed out, or taken off the list. Its own page says so.
+  if (isShared() && (r.status === 401 || r.headers.get('x-sellbird-access'))) { location.reload(); return true; }
   if (r.status !== 401 && r.status !== 503) {
     if (r.ok && _locked) hideLock();
     return false;
@@ -603,6 +622,7 @@ function unlockWithToken(event) {
     return;
   }
   hideLock();
+  loadMe();
   loadCurrentTab();
   loadSellbirdStatus();
 }
@@ -675,6 +695,8 @@ const SCREENS = {
   inboxes:       {place: 'setup', parent: 'setup'},
   settings:      {place: 'setup', parent: 'setup'},
   controls:      {place: 'setup', parent: 'setup'},
+  appsettings:   {place: 'setup', parent: 'setup'},
+  access:        {place: 'setup', parent: 'setup'},
   activity:      {place: 'setup', parent: 'setup'},
   events:        {place: 'setup', parent: 'setup'},
   texting:       {place: 'setup', parent: 'setup'},
@@ -751,6 +773,7 @@ const _scrollAt = {};   // where each screen was scrolled to, for Back
 function showTab(id, opts) {
   opts = opts || {};
   id = screenId(id);
+  if (isViewOnly()) id = viewOnlyScreen(id);
   const changed = id !== currentTab;
   if (changed) _scrollAt[currentTab] = window.scrollY;
   currentTab = id;
@@ -868,7 +891,9 @@ function loadCurrentTab() {
     case 'usage': loadUsage(); break;
     case 'settings': loadSettings(); loadSendingModeCard(); break;
     case 'company': loadCompany(); break;
-    case 'controls': loadSellbirdStatus(); loadLogs(); loadClearDataCard(); break;
+    case 'controls': loadSellbirdStatus(); loadLogs(); break;
+    case 'appsettings': loadUpdate(); loadClearDataCard(); break;
+    case 'access': loadPeople(); break;
   }
 }
 
@@ -1059,7 +1084,7 @@ async function loadToday() {
     panel.classList.toggle('attn', needs > 0);
     panel.querySelector('h2').innerHTML = 'Needs you' + (needs ? '<span class="h-right">' + onlyYou() + '</span>' : '');
     // Everything waiting for a yes, approvable in one place.
-    api('/api/approvals').then(a => {
+    if (!isViewOnly()) api('/api/approvals').then(a => {
       if (!a || !a.total) return;
       const h = panel.querySelector('h2');
       if (h && !h.querySelector('.apv-open')) h.insertAdjacentHTML('beforeend',
@@ -2548,8 +2573,13 @@ async function loadUsage() {
 // the approval ladder exists to prevent. One email fills the pane; the rest
 // wait in the rail.
 
+// Recently sent, narrowed by what tracking says (SENT_SHOWS in dashboard.py).
+const SENT_FILTERS = [['all', 'All'], ['opened', 'Opened'], ['not_opened', 'Not opened'], ['clicked', 'Clicked a link'], ['bounced', 'Bounced']];
+let _sentShow = 'all';
+function sentFilter(k) { _sentShow = k; loadOutbox(); }
+
 async function loadOutbox() {
-  const [data, mode] = await Promise.all([api('/api/outbox'), api('/api/sending-mode')]);
+  const [data, mode] = await Promise.all([api('/api/outbox?sent=' + _sentShow), api('/api/sending-mode')]);
   _sendingMode = mode && !mode.error ? mode : null;
   const banner = document.getElementById('outbox-banner');
   const desk = document.getElementById('outbox-desk');
@@ -2567,7 +2597,9 @@ async function loadOutbox() {
   _desk.items = pending;
   _desk.footer = data.footer || '';
   _desk.testTo = data.test_to || '';
+  _desk.sendAs = data.test_to || '';
   _desk.sign = data.sign || {};
+  _desk.inboxes = data.inboxes || [];
   // Keep the desk on the draft being edited even if the list shifted.
   const editingAt = _desk.editing ? pending.findIndex(p => p.id === _desk.editing) : -1;
   if (editingAt >= 0) _desk.i = editingAt;
@@ -2615,10 +2647,11 @@ async function loadOutbox() {
     '</div>';
 
   // Each group is a panel: a title, its count, one action.
-  const table = (title, rows, cols, action) => {
-    if (!rows || !rows.length) return '';
-    let h = '<section class="sec"><h2>' + title + ' <span class="h-right"><span class="count">' + rows.length + '</span>' + (action || '') + '</span></h2>' +
-      '<div class="table-scroll flat"><table class="nowrap clip"><thead><tr>' +
+  const table = (title, rows, cols, action, filter) => {
+    if (!rows || (!rows.length && !filter)) return '';
+    let h = '<section class="sec"><h2>' + title + ' <span class="h-right"><span class="count">' + (filter ? filter.n : rows.length) + '</span>' + (action || '') + '</span></h2>' + (filter ? filter.bar : '');
+    if (!rows.length) return h + '<p class="muted">None.</p></section>';
+    h += '<div class="table-scroll flat"><table class="nowrap clip"><thead><tr>' +
       cols.map(c => '<th>' + c[0] + '</th>').join('') + '</tr></thead><tbody>';
     for (const r of rows) {
       // A row opens that person's page (the "To" cell is the link).
@@ -2629,16 +2662,32 @@ async function loadOutbox() {
   };
   const go = (label, fn) => '<button type="button" class="linkq" onclick="' + fn + '">' + label + icon('chevron', 'chev') + '</button>';
 
+  // The filter shows once there is something to tell apart.
+  const sc = data.sent_counts || {};
+  const tells = sc.opened || sc.not_opened || sc.clicked || sc.bounced;
+  const sentBar = tells || _sentShow !== 'all' ? {n: sc[_sentShow] || 0, bar: '<div class="chips" role="group" aria-label="Filter sent emails">' +
+    SENT_FILTERS.filter(f => f[0] !== 'clicked' || sc.clicked || _sentShow === 'clicked').map(f =>
+      '<button type="button" class="chip-btn' + (f[0] === _sentShow ? ' on' : '') + '" aria-pressed="' + (f[0] === _sentShow) +
+      '" onclick="sentFilter(\'' + f[0] + '\')">' + f[1] + ' <b>' + (sc[f[0]] || 0) + '</b></button>').join('') + '</div>'} : null;
+
+  const mine = data.by_you || [];
   list.innerHTML = '<div class="secs one">' +
     table('Approved and scheduled', data.approved, [
       ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Step', r => r.step], ['Subject', r => r.subject],
+      ['From', r => fromCell(r), true, true],
       ['Sends', r => r.status === 'sending' ? badge(r.status) : escHtml(formatDate(r.send_at)), true, true],
     ], go('See the calendar', "goTab('calendar')")) +
-    table('Recently sent', data.sent, [
+    table('You\'re sending these', mine, [
       ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Step', r => r.step], ['Subject', r => r.subject],
-      ['Sent', r => formatDate(r.sent_at), true],
+      ['', r => '<a class="btn btn-secondary btn-sm" target="_blank" rel="noopener noreferrer" href="' + safeHref(gmailLink(r)) + '">Open in Gmail</a> ' +
+        '<button type="button" class="btn btn-ghost btn-sm" onclick="byYou(' + jsq(r.id) + ',false)">Let Sellbird send it</button>', false, true],
+    ]) + (mine.length ? '<p class="form-note" style="margin-top:-12px">Send or schedule these from Gmail. Sellbird never sends them, and marks each one sent when it shows up in your Sent folder. ' +
+      'Once scheduled in Gmail, only Gmail can stop it: pausing Sellbird doesn\'t.</p>' : '') +
+    table('Recently sent', data.sent, [
+      ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Step', r => r.step || '—'], ['Subject', r => r.subject],
+      ['Sent', r => formatDate(r.sent_at) + (r.sent_by === 'you' ? ' · by you' : ''), true],
       ['Opened', r => openedCell(r), true, true],
-    ], go('Open the numbers', "openStat('sent')")) +
+    ], go('Open the numbers', "openStat('sent')"), sentBar) +
     table('Didn\'t send', data.failed, [
       ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Status', r => badge(r.status), false, true],
       ['Reason', r => r.error, true], ['Updated', r => formatDate(r.updated_at), true],
@@ -2648,23 +2697,94 @@ async function loadOutbox() {
   _failedRows = data.failed || [];
 }
 
-// ── Send again: a failed email goes back for approval (POST /api/outbox/{id}/resend) ──
+// ── Which inbox an email leaves from (from_inbox, sellbird/inbox_routes.py) ──
+// A first email can change inbox, and its follow-ups go with it. Anything
+// later in a thread stays on the address that started it.
+function inboxLabel(b) {
+  if (b.problem) return b.address + ' · ' + (/paused/.test(b.problem) ? 'paused' : 'not connected');
+  return b.address + ' · ' + (b.cap ? b.left + ' of ' + b.cap + ' left today' : 'warming up, 0 a day for now');
+}
+
+function inboxSelect(it) {
+  const f = it.from_inbox;
+  const all = (_desk.inboxes || []).filter(b => !f.pool || f.pool.includes(b.id) || b.id === f.id);
+  const here = all.some(b => b.id === f.id);
+  return '<select class="form-input from-pick" aria-label="Send from" onchange="chooseInbox(' + jsq(it.id) + ', this)">' +
+    (here ? '' : '<option value="" selected disabled>' + escHtml((f.address || 'Its inbox') + ' · removed') + '</option>') +
+    all.map(b => '<option value="' + escHtml(b.id) + '"' + (b.id === f.id ? ' selected' : '') +
+      (b.problem && b.id !== f.id ? ' disabled' : '') + '>' + escHtml(inboxLabel(b)) + '</option>').join('') + '</select>';
+}
+
+function canPickInbox(it) {
+  const f = it.from_inbox;
+  return !!f && f.can_choose && it.status !== 'sending' &&
+    (_desk.inboxes || []).some(b => b.id !== f.id && !b.problem && (!f.pool || f.pool.includes(b.id)));
+}
+
+function draftFrom(it) {
+  const f = it.from_inbox;
+  if (!f) return '';
+  if (canPickInbox(it)) return '<div class="draft-from"><span>From</span>' + inboxSelect(it) +
+    '<span>Its follow-ups go from here too.</span></div>';
+  const locked = !f.can_choose && (_desk.inboxes || []).length > 1
+    ? ' · ' + (it.kind === 'reply' ? 'the address they wrote to' : 'same as the first email') : '';
+  return '<p class="draft-to">From ' + escHtml(f.address || 'your main mailbox') + escHtml(locked) +
+    (f.problem ? ' <span class="from-bad">Waiting: ' + escHtml(f.problem) + '</span>' : '') + '</p>';
+}
+
+function fromCell(r) {
+  const f = r.from_inbox;
+  if (!f) return '';
+  if (!f.problem) return escHtml(f.address);
+  return (canPickInbox(r) ? inboxSelect(r) : escHtml(f.address)) +
+    '<div class="from-bad">Waiting: ' + escHtml(f.problem) + '</div>';
+}
+
+async function chooseInbox(id, sel) {
+  sel.disabled = true;
+  const res = await api('/api/outbox/' + encodeURIComponent(id) + '/inbox', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({inbox: sel.value})});
+  if (!res || !res.success) showToast(failMsg(res, 'Couldn\'t change the inbox.'), 'error');
+  else showToast(res.message, 'success');
+  loadOutbox();
+}
+
+// ── Send again: clicking it is your approval, so it goes to Approved and scheduled (POST /api/outbox/{id}/resend) ──
 let _failedRows = [];
 const MAYBE_SENT = 'may have gone out: ';   // state.MAYBE_SENT_PREFIX: never sent twice
 function canResend(r) {
+  if (r.resend) return true;   // cancelled because its inbox was removed
   return r.status === 'failed' && !String(r.error || '').startsWith(MAYBE_SENT);
 }
 
 function resendOpen(id) {
   const r = _failedRows.find(x => x.id === id);
   if (!r) return;
+  if (r.resend && !r.resend.ready) {
+    inboxDialog(inboxDialogHead('Send again', escHtml(r.to_email || '')) +
+      '<div class="modal-body"><div class="dlg-form"><p class="dlg-text">Connect <b>' +
+        escHtml(r.resend.address || 'its address') + '</b> again first, as your main mailbox or another inbox. ' +
+        'It isn\'t sent from a different address, because they\'d hear from a stranger.</p>' +
+      '<div class="form-actions dlg-actions"><button type="button" class="btn btn-primary btn-sm" ' +
+        'onclick="closeInboxDialog();goTab(\'inboxes\')">Open Inboxes</button>' +
+        '<button type="button" class="btn btn-ghost btn-sm" onclick="closeInboxDialog()">Cancel</button></div></div></div>');
+    return;
+  }
+  const reply = r.kind === 'reply';
+  const answered = !r.resend || !reply ? ''
+    : r.resend.answered ? 'There\'s already a newer answer to this person. Sending this one too means they get two.'
+      : 'If you already answered them yourself, don\'t send this one, or they get two answers.';
   const risky = /'risky'/.test(r.error || '');
   const soon = new Date(Date.now() + 60 * 60 * 1000);
   const local = new Date(soon.getTime() - soon.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   inboxDialog(inboxDialogHead('Send again', escHtml(r.to_email || '')) +
     '<div class="modal-body"><form class="dlg-form" onsubmit="resendSave(' + jsq(id) + ');return false" novalidate>' +
-      '<p class="dlg-text">It goes back to <b>Waiting for you</b> unchanged. Once you approve it, Sellbird sends it ' +
-        'inside your sending hours and daily limit, and its follow-ups come back, timed from when it goes out.</p>' +
+      '<p class="dlg-text">This approves it as it reads below. It goes to <b>Approved and scheduled</b>, and Sellbird sends it ' +
+        (reply ? 'in the same conversation.' : 'inside your sending hours and daily limit, and its follow-ups come back, ' +
+          'timed from when it goes out.') + '</p>' +
+      '<div class="dlg-mail"><div class="subject">' + escHtml(r.subject || '(no subject)') + '</div>' +
+        '<div class="body">' + mailBody(r.body) + '</div></div>' +
+      (answered ? '<div class="notice wait">' + escHtml(answered) + '</div>' : '') +
       (risky ? '<div class="notice wait">It failed because the address is catch-all. Turn on <b>Catch-all addresses</b> ' +
         'in Set up, Limits and rules first, or it fails again.</div>' : '') +
       '<div class="dlg-option"><span class="form-label">When</span>' +
@@ -2674,7 +2794,7 @@ function resendOpen(id) {
           '<span>At a time I pick</span></label></div>' +
       '<div id="rs-at-box" hidden><label class="form-group"><span class="form-label">Send at (your time)</span>' +
         '<input class="form-input" id="rs-at" type="datetime-local" value="' + local + '"></label></div>' +
-      '<div class="form-actions dlg-actions"><button type="submit" class="btn btn-primary btn-sm" id="rs-go">Send again</button>' +
+      '<div class="form-actions dlg-actions"><button type="submit" class="btn btn-primary btn-sm" id="rs-go">Approve and send</button>' +
         '<button type="button" class="btn btn-ghost btn-sm" onclick="closeInboxDialog()">Cancel</button></div>' +
     '</form></div>');
 }
@@ -2705,12 +2825,32 @@ async function resendSave(id) {
   loadOutbox();
 }
 
+// A filled-in Gmail window for an email you send yourself. Schedule it there.
+function gmailLink(r) {
+  const body = String(r.body || '').trimEnd(), foot = _desk.footer || '';
+  const from = (r.from_inbox || {}).address || _desk.sendAs || '';
+  return 'https://mail.google.com/mail/?view=cm&fs=1' + (from ? '&authuser=' + encodeURIComponent(from) : '') +
+    '&to=' + encodeURIComponent(r.to_email || '') + '&su=' + encodeURIComponent(r.subject || '') +
+    '&body=' + encodeURIComponent(body + (foot && !body.endsWith(foot) ? '\n\n' + foot : ''));
+}
+
+async function byYou(id, on) {
+  if (on && deskBusy()) return;
+  const d = await api('/api/outbox/' + encodeURIComponent(id) + '/by-you', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({on})});
+  if (!d || !d.success) showToast(failMsg(d, 'Couldn\'t change that.'), 'error');
+  else showToast(on ? 'Yours to send. It\'s under "You\'re sending these", with Open in Gmail.' : 'Back to waiting for your approval.', 'success');
+  loadOutbox();
+}
+
 // Opens a tracked email had (sellbird/tracking.py): "—" when it wasn't tracked.
 function openedCell(r) {
+  if (r.bounced_at) return '<span class="mini t-bad">Bounced</span>';
   if (!r.track_id) return '<span title="Not tracked">—</span>';
-  const n = r.open_count || 0;
-  if (!n) return 'Not yet';
-  return escHtml(formatDate(r.last_opened_at || r.first_opened_at)) + (n > 1 ? ' · ' + n + ' times' : '');
+  const n = r.open_count || 0, c = r.click_count || 0;
+  const clicks = c ? (c === 1 ? '1 click' : c + ' clicks') : '';
+  if (!n) return clicks || 'Not yet';
+  return escHtml(formatDate(r.last_opened_at || r.first_opened_at)) + (n > 1 ? ' · ' + n + ' times' : '') + (clicks ? ' · ' + clicks : '');
 }
 
 // A short "What [agent] did here": the writing and sending lines of the log.
@@ -2765,79 +2905,199 @@ function renderDeskContext(ctx) {
   '</div>';
 }
 
-// ── Clear business and people data (Engine page) ──
-// Two steps: "Clear data…" shows what goes and what stays, then the word
-// "clear" must be typed before the button works. The server checks it too.
-let _clearArmed = false, _clearBusy = false, _clearPreview = null;
+// ── Updating Sellbird (GET/POST /api/update, sellbird/updater.py) ──
+// The chip in the top bar appears when a newer version is on GitHub. One click
+// on Update: the dashboard closes, comes back on the new version (or the old
+// one, if the new one doesn't work) and this page reloads by itself.
+let _update = null, _updateFollow = null;
 
-const _CLEAR_LABELS = {companies: 'businesses', prospects: 'people', outbox: 'emails',
-  conversations: 'conversations', campaigns: 'campaigns', observations: 'signals found',
-  leads: 'leads', texts: 'texts', mentions: 'mentions', meetings: 'meetings'};
+async function loadUpdate() {
+  if (_updateFollow || isViewOnly()) return;
+  const d = await api('/api/update');
+  if (!d) return;
+  _update = d;
+  const chip = document.getElementById('update-chip');
+  if (chip) chip.hidden = !(d.supported && d.available);
+  const card = document.getElementById('update-card');
+  if (card) card.innerHTML = updateCard(d);
+  if (d.running) updateFollow(d.instance);   // started from another tab
+}
+
+function updateTrouble(d) {
+  const l = d.last;
+  if (!l || !['failed', 'rolled_back', 'broken'].includes(l.state)) return '';
+  return '<div class="notice wait"><b>The last update didn\'t work.</b> ' + escHtml(l.message || '') + '</div>';
+}
+
+function updateCard(d) {
+  const line = !d.supported ? escHtml(d.problem || 'This copy can\'t update itself.')
+    : d.available ? plural(d.count, 'change is', 'changes are') + ' waiting.'
+      : d.problem ? escHtml(d.problem) : 'Sellbird is up to date.';
+  return '<h2>Updates</h2><p class="muted">' + line + '</p>' +
+    (d.version ? '<p class="muted">Your version: ' + escHtml(d.version) + '</p>' : '') + updateTrouble(d) +
+    (d.supported ? '<div class="btn-group">' + (d.available
+      ? '<button class="btn btn-primary btn-sm" onclick="updateOpen()">See what\'s new</button>' : '') +
+      '<button class="btn btn-secondary btn-sm" onclick="updateCheck(this)">Check for updates</button></div>' : '');
+}
+
+async function updateCheck(btn) {
+  btn.disabled = true;
+  const r = await api('/api/update/check', {method: 'POST'});
+  btn.disabled = false;
+  if (!r || !r.success) { showToast(failMsg(r, 'Couldn\'t check for updates.'), 'error'); return; }
+  await loadUpdate();
+  if (!r.available && !r.problem) showToast('Sellbird is up to date.', 'success');
+}
+
+function updateOpen() {
+  const d = _update;
+  if (!d || !d.available) return;
+  const more = d.count > d.changes.length && d.changes.length >= 20 ? '<li>and more</li>' : '';
+  inboxDialog(inboxDialogHead('Update Sellbird', 'A new version is ready') +
+    '<div class="modal-body"><div class="dlg-form">' + updateTrouble(d) +
+      '<div><span class="form-label">What\'s new</span><ul class="update-list">' +
+        d.changes.map(c => '<li>' + escHtml(c) + '</li>').join('') + more + '</ul></div>' +
+      (d.problem ? '<div class="notice bad">' + escHtml(d.problem) + '</div>'
+        : '<p class="dlg-text">Sellbird pauses, updates and opens again, usually within a minute or two. Your contacts, ' +
+          'emails, settings and keys stay as they are. If the new version doesn\'t open, the old one comes back.</p>') +
+      '<div class="form-actions dlg-actions">' +
+        (d.problem ? '' : '<button type="button" class="btn btn-primary btn-sm" id="up-go" onclick="updateStart()">Update now</button>') +
+        '<button type="button" class="btn btn-ghost btn-sm" onclick="closeInboxDialog()">Later</button></div>' +
+    '</div></div>');
+}
+
+async function updateStart() {
+  const btn = document.getElementById('up-go');
+  if (btn) btn.disabled = true;
+  const r = await api('/api/update', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                      body: JSON.stringify({target: _update.target})});
+  if (r && r.success) { updateFollow(_update.instance); return; }
+  closeInboxDialog();
+  showToast(failMsg(r, 'Couldn\'t start the update.'), 'error');
+  loadUpdate();
+}
+
+// Follow it to the end. No answer means the dashboard is closed for the moment.
+function updateFollow(before) {
+  if (_updateFollow) return;
+  const began = Date.now();
+  inboxDialog(inboxDialogHead('Updating Sellbird', 'Keep this page open') +
+    '<div class="modal-body"><div class="dlg-form"><p class="dlg-text update-step" role="status">' +
+      '<span class="spinner" aria-hidden="true"></span><span id="up-step">Getting ready</span></p></div></div>');
+  let slow = false, busy = false;
+  _updateFollow = setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    const d = await api('/api/update');
+    busy = false;
+    const step = document.getElementById('up-step');
+    if (!d) {
+      if (step) step.textContent = slow ? 'Still working. If this page doesn\'t come back, start Sellbird the way you usually do.'
+        : 'Installing the new version';
+      slow = Date.now() - began > 5 * 60 * 1000;
+      return;
+    }
+    if (d.running) { if (step) step.textContent = (d.last && d.last.step) || 'Working'; return; }
+    clearInterval(_updateFollow);
+    _updateFollow = null;
+    if (d.instance !== before && d.last && d.last.state === 'done') {
+      if (step) step.textContent = 'Updated. Opening it now';
+      location.reload();
+      return;
+    }
+    _update = d;
+    closeInboxDialog();
+    showToast((d.last && d.last.message) || 'The update didn\'t finish.', 'error');
+    loadUpdate();
+  }, 1500);
+}
+
+// ── Clear data (App settings) ──
+// Deletes everyone Sellbird found. The dialog says how many, then wants the
+// dashboard token typed again and the word "clear". The server checks both,
+// and copies the database to data/backups first.
+let _clearPreview = null, _clearBusy = false;
+
+const _CLEAR_LABELS = {companies: ['business', 'businesses'], prospects: ['person', 'people'], outbox: ['email', 'emails'],
+  conversations: ['conversation', 'conversations'], campaigns: ['campaign', 'campaigns'], observations: ['signal', 'signals'],
+  leads: ['lead', 'leads'], texts: ['text', 'texts'], mentions: ['mention', 'mentions'], meetings: ['meeting', 'meetings']};
+
+// "42 people, 35 businesses and 60 emails"
+function clearWhat(p) {
+  const parts = Object.keys(_CLEAR_LABELS).filter(k => p.counts[k]).map(k =>
+    '<b>' + Number(p.counts[k]).toLocaleString() + '</b> ' + _CLEAR_LABELS[k][p.counts[k] === 1 ? 0 : 1]);
+  if (!parts.length) return '<b>' + Number(p.total).toLocaleString() + '</b> ' + (p.total === 1 ? 'record' : 'records');
+  return parts.length === 1 ? parts[0] : parts.slice(0, -1).join(', ') + ' and ' + parts[parts.length - 1];
+}
 
 function clearDataCard() {
   const p = _clearPreview;
-  const counts = (p && p.counts) || {};
-  const shown = Object.keys(_CLEAR_LABELS).filter(k => counts[k])
-    .map(k => '<b>' + Number(counts[k]).toLocaleString() + '</b> ' + _CLEAR_LABELS[k]);
-  const what = !p ? 'Couldn’t count what would be cleared.'
-    : (p.total ? 'Now: ' + shown.join(', ') + (shown.length ? '' : Number(p.total).toLocaleString() + ' rows') + '.'
-      : 'Nothing to clear.');
-  let html = '<h2>Clear test data</h2>' +
+  return '<h2>Clear data</h2>' +
     '<p class="muted">Deletes every business and person Sellbird found, with their emails, conversations, ' +
-      'campaigns, signals, leads and runs. Keeps your config and YAML files, settings, signal choices, ' +
-      'inboxes, usage, the activity log and the never-email list. Emails sent in the last 24 hours stay, ' +
-      'so the daily send limit still counts them.</p>' +
-    '<p class="muted">' + what + '</p>';
-  if (_clearArmed) {
-    html += '<div class="convo-actions mode-confirm"><span class="muted">This can’t be undone. ' +
-        'Stop Sellbird first. Type <b>clear</b> to confirm.</span>' +
-      '<input class="form-input" id="clear-confirm" autocomplete="off" aria-label="Type clear to confirm" ' +
-        'oninput="document.getElementById(\'clear-go\').disabled = this.value.trim().toLowerCase() !== \'clear\'" ' +
-        'onkeydown="if (event.key === \'Enter\' && this.value.trim().toLowerCase() === \'clear\') clearData()">' +
-      '<button class="btn btn-danger btn-sm" id="clear-go" disabled onclick="clearData()">Delete all data</button>' +
-      '<button class="btn btn-ghost btn-sm" onclick="_clearArmed=false;renderClearDataCard()">Cancel</button></div>';
-  } else {
-    html += '<div class="convo-actions"><button class="btn btn-secondary btn-sm"' +
-      (p && p.total ? '' : ' disabled') + ' onclick="_clearArmed=true;renderClearDataCard()">Clear data…</button></div>';
-  }
-  return html;
-}
-
-function renderClearDataCard() {
-  const el = document.getElementById('clear-data-card');
-  if (!el) return;
-  el.innerHTML = clearDataCard();
-  const input = document.getElementById('clear-confirm');
-  if (input) input.focus();
+      'campaigns, signals and leads. Your settings, keys, inboxes, activity log and never-email list stay. ' +
+      'Emails sent in the last 24 hours stay too, so the daily limit still counts them.</p>' +
+    '<p class="muted">' + (!p ? 'Couldn\'t count what would be deleted.' : p.total ? 'Now: ' + clearWhat(p) + '.' : 'There\'s nothing to clear.') + '</p>' +
+    '<div class="btn-group"><button class="btn btn-danger btn-sm"' + (p && p.total ? '' : ' disabled') +
+      ' onclick="clearOpen()">Clear data…</button></div>';
 }
 
 async function loadClearDataCard() {
+  const box = document.getElementById('clear-data-card');
+  if (box) box.hidden = !!_me && !isOwner();     // the owner's alone
+  if (_me && !isOwner()) return;
   const p = await api('/api/data/clear');
   _clearPreview = p && !p.error && p.counts ? p : null;
-  renderClearDataCard();
+  const el = document.getElementById('clear-data-card');
+  if (el) el.innerHTML = clearDataCard();
+}
+
+async function clearOpen() {
+  await loadClearDataCard();      // the numbers as they are now
+  const p = _clearPreview;
+  if (!p || !p.total) return;
+  if (p.running) {
+    inboxDialog(inboxDialogHead('Clear data', 'Pause Sellbird first') +
+      '<div class="modal-body"><div class="dlg-form"><p class="dlg-text">Sellbird is working right now. Pause it, then clear the data.</p>' +
+      '<div class="form-actions dlg-actions"><button type="button" class="btn btn-primary btn-sm" ' +
+        'onclick="closeInboxDialog();goTab(\'controls\')">Open Start and pause</button>' +
+        '<button type="button" class="btn btn-ghost btn-sm" onclick="closeInboxDialog()">Cancel</button></div></div></div>');
+    return;
+  }
+  inboxDialog(inboxDialogHead('Clear data', 'Deletes everyone Sellbird found') +
+    '<div class="modal-body"><form class="dlg-form" onsubmit="clearData();return false" novalidate autocomplete="off">' +
+      '<div class="notice bad">This deletes ' + clearWhat(p) + '.</div>' +
+      '<p class="dlg-text">A backup is saved in <b>data/backups</b> first. There\'s no undo button: whoever set up Sellbird can restore it from there.</p>' +
+      '<label class="form-group"><span class="form-label">Your dashboard token</span>' +
+        '<input class="form-input" id="clear-token" type="password" autocomplete="off" spellcheck="false" oninput="clearReady()">' +
+        '<span class="form-hint">It\'s in the file data/dashboard-token in your Sellbird folder. The link you open Sellbird with works too.</span></label>' +
+      '<label class="form-group"><span class="form-label">Type <b>clear</b> to confirm</span>' +
+        '<input class="form-input" id="clear-confirm" autocomplete="off" autocapitalize="off" spellcheck="false" oninput="clearReady()"></label>' +
+      '<div class="form-actions dlg-actions"><button type="submit" class="btn btn-danger btn-sm" id="clear-go" disabled>Delete all data</button>' +
+        '<button type="button" class="btn btn-ghost btn-sm" onclick="closeInboxDialog()">Cancel</button></div>' +
+    '</form></div>');
+}
+
+function clearReady() {
+  const val = id => ((document.getElementById(id) || {}).value || '').trim();
+  const ok = !!val('clear-token') && val('clear-confirm').toLowerCase() === 'clear' && !_clearBusy;
+  const go = document.getElementById('clear-go');
+  if (go) go.disabled = !ok;
+  return ok;
 }
 
 async function clearData() {
-  if (_clearBusy) return;
-  const input = document.getElementById('clear-confirm');
-  const confirmWord = input ? input.value.trim().toLowerCase() : '';
-  if (confirmWord !== 'clear') return;
+  if (!clearReady()) return;
+  const body = {token: document.getElementById('clear-token').value.trim(),
+                confirm: document.getElementById('clear-confirm').value.trim()};
   _clearBusy = true;
-  document.querySelectorAll('#clear-data-card button').forEach(b => { b.disabled = true; });
-  try {
-    const res = await api('/api/data/clear', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({confirm: confirmWord}),
-    });
-    if (res && res.success) {
-      _clearArmed = false;
-      showToast('Cleared ' + Number(res.total || 0).toLocaleString() + ' rows. Your config is untouched.', 'success');
-    } else {
-      showToast(failMsg(res, 'Couldn’t clear the data.'), 'error');
-    }
-  } finally {
-    _clearBusy = false;
-  }
+  clearReady();
+  const res = await api('/api/data/clear', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                            body: JSON.stringify(body)});
+  _clearBusy = false;
+  clearReady();
+  if (!res || !res.success) { showToast(failMsg(res, 'Couldn\'t clear the data.'), 'error'); return; }
+  closeInboxDialog();
+  showToast('Data cleared. The backup is ' + res.backup + '.', 'success');
   loadClearDataCard();
 }
 
@@ -2995,6 +3255,8 @@ function renderDraft(it) {
       '<button class="btn btn-sm" onclick="deskEdit(' + jsq(it.id) + ')">Edit <kbd>E</kbd></button>' +
       '<button class="btn btn-ghost btn-sm" onclick="outboxAct(' + jsq(it.id) + ',\'reject\')">Skip <kbd>R</kbd></button>' +
       '<button class="btn btn-ghost btn-sm" onclick="testOpen(' + jsq(it.id) + ')">Send me a test</button>' +
+      (it.kind === 'sequence' ? '<button class="btn btn-ghost btn-sm" onclick="byYou(' + jsq(it.id) + ',true)" ' +
+        'title="Send or schedule it from Gmail. Sellbird leaves it alone and notices when it goes">I\'ll send this myself</button>' : '') +
       (it.kind === 'sequence' ? '<button class="btn btn-ghost btn-sm" onclick="redraft(' + jsq(it.id) + ')" ' +
         'title="Drop this draft and have Sellbird write it again with your current offer and rules">Write again</button>' : '') +
       onlyYou();
@@ -3013,7 +3275,7 @@ function renderDraft(it) {
       (held ? '<div class="banner wait">' + icon('alert') + '<div><b>Sellbird held this instead of sending it</b>' +
         '<p>' + escHtml(held) + '. Read it first: text from a website or an email can try to steer what Sellbird writes.</p></div></div>' : '') +
       '<p class="draft-to">To ' + escHtml(it.to_email) + ' · sends ' + escHtml(formatDate(it.send_at)) + '</p>' +
-      draft + edSign(_desk.sign, it.kind, unsaved.body) +
+      draftFrom(it) + draft + edSign(_desk.sign, it.kind, unsaved.body) +
       '<div class="draft-acts">' + acts + '</div>' +
     '</div></div></div></div></div>';
 }
@@ -3139,13 +3401,14 @@ function deskGo(n) {
 document.addEventListener('keydown', e => {
   if (currentTab !== 'outbox' || e.metaKey || e.ctrlKey || e.altKey) return;
   if (_desk.editing) {
-    const typing = /^(input|textarea)$/i.test(e.target.tagName || '') || e.target.isContentEditable;
+    const typing = /^(input|textarea|select)$/i.test(e.target.tagName || '') || e.target.isContentEditable;
     if (e.key === 'Escape') { e.preventDefault(); deskEdit(null); }
     else if (!typing && 'jkare'.includes(e.key.toLowerCase())) { e.preventDefault(); deskBusy(); }
     return;
   }
   const tag = (e.target.tagName || '').toLowerCase();
-  if (tag === 'input' || tag === 'textarea' || e.target.isContentEditable) return;
+  // A select too: typing a letter in the inbox list must never approve.
+  if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target.isContentEditable) return;
   const at = Math.max(0, _desk.items.findIndex(x => x.id === _desk.open));
   const cur = _desk.items[at];
   const k = e.key.toLowerCase();
@@ -3194,8 +3457,8 @@ function outboxAnswer(pending) {
   setStatus('outbox', pending ? toneBadge('warn', pending + ' waiting') : toneBadge('good', 'All approved'),
     pending
       ? agentWho() + ' wrote ' + plural(pending, 'email', 'emails') + ' that ' + (pending === 1 ? 'is' : 'are') +
-        ' waiting for you. Each one says why that person, so you can decide in a minute.'
-      : 'Nothing is waiting for you. ' + agentName() + ' adds drafts here as it writes them.');
+        (isViewOnly() ? ' waiting for approval.' : ' waiting for you. Each one says why that person, so you can decide in a minute.')
+      : (isViewOnly() ? 'Nothing is waiting for approval. ' : 'Nothing is waiting for you. ') + agentName() + ' adds drafts here as it writes them.');
 }
 
 async function outboxApproveAll() {
@@ -3239,7 +3502,7 @@ async function loadCompanies() {
   if (!data.length) {
     if (tools) tools.hidden = true;
     el.innerHTML = emptyState(icon('companies'), 'No companies yet',
-      'Confirm your <b>Signals</b>, then <b>Find businesses</b>, both under Set up. ' +
+      'Add one you know with <b>Add company</b>. Or confirm your <b>Signals</b>, then <b>Find businesses</b>, both under Set up. ' +
       'OpenStreetMap is free and needs no account.');
     return;
   }
@@ -3558,6 +3821,7 @@ function companyInfoCard(company, profile) {
     row('Website', link(website, c.domain || website)) +
     row('Sector', escHtml(c.industry)) +
     row('Area', escHtml(c.location)) +
+    row('Your note', escHtml(c.notes).replace(/\n/g, '<br>')) +
     row('Why selected', escHtml(reg.why_selected || (company.fit_reasons || []).join(' · '))) +
     row('Status', '<b>' + escHtml(reg.status || company.register_status || '') + '</b>' +
       (reg.why_not_contacted || company.register_why ? ': ' + escHtml(reg.why_not_contacted || company.register_why) : '')) +
@@ -3567,13 +3831,88 @@ function companyInfoCard(company, profile) {
     row('Tech on website', escHtml(by('TECH_STACK').map(o => o.value_text).slice(0, 1).join(''))) +
     row('Other signals', other.slice(0, 8).map(o => escHtml(o.label) + ': ' +
       escHtml(o.value_text || String(o.value_num))).join('<br>')) +
-    row('Found via', c.source_url ? link(c.source_url, 'search result') + ' · ' + escHtml(c.source || '') : escHtml(c.source || '')) +
+    row('Found via', c.source_url ? link(c.source_url, 'search result') + ' · ' + escHtml(c.source || '') : c.source === 'added_by_you' ? 'Added by you' : escHtml(c.source || '')) +
     row('First found', escHtml((c.created_at || '').slice(0, 10))) +
     '</tbody></table></div>';
   return html;
 }
 
 let _companyIndex = -1;
+
+// ── Adding a company yourself (sellbird/companies_added.py) ──
+
+function companyFormHtml() {
+  const opt = ' <span class="muted">(optional)</span>';
+  const f = (id, label, type, extra) => '<div class="form-group"><label class="form-label" for="ca-' + id + '">' + label +
+    '</label><input class="form-input" id="ca-' + id + '" type="' + (type || 'text') + '" autocomplete="off" ' + (extra || '') + '></div>';
+  return '<form onsubmit="submitCompany();return false" novalidate>' +
+    '<div class="form-row">' + f('website', 'Website', 'text', 'inputmode="url" spellcheck="false" placeholder="example.com" onchange="lookUpCompany()"') +
+      f('name', 'Company name', 'text', 'maxlength="120" placeholder="Filled in from their website"') + '</div>' +
+    '<p class="form-note" id="ca-found" role="status" hidden></p>' +
+    '<label class="check-line"><input type="checkbox" id="ca-nosite" onchange="companyNoSite(this.checked)"> <span>They have no website</span></label>' +
+    f('location', 'Location' + opt, 'text', 'maxlength="120" placeholder="Denver, CO"') +
+    '<div class="form-group"><label class="form-label" for="ca-notes">What should Sellbird know about them?' + opt + '</label>' +
+      '<textarea class="form-input" id="ca-notes" rows="2" maxlength="1000" placeholder="Met at a trade show, they want 3D for their sofas. Sellbird uses this when it writes to them."></textarea></div>' +
+    '<details id="ca-person"><summary>Add someone who works there' + '<span class="muted" id="ca-person-opt"> (optional)</span></summary>' +
+      '<div class="form-row">' + f('first', 'First name') + f('last', 'Last name') + '</div>' +
+      '<div class="form-row">' + f('email', 'Email', 'email') + f('title', 'Job title', 'text', 'placeholder="Owner, Founder, Head of sales…"') + '</div>' +
+      checkBoxHtml('ca-check') + '</details>' +
+    '<div class="form-actions"><button type="submit" class="btn btn-primary btn-sm" id="ca-save">Add company</button>' +
+    '<button type="button" class="btn btn-ghost btn-sm" onclick="toggleCompanyForm(false)">Cancel</button></div>' +
+    '<p class="form-note">Sellbird reads their site, finds people and writes to them. Every email waits for your approval.</p></form>';
+}
+
+function toggleCompanyForm(show) {
+  const box = document.getElementById('company-form');
+  box.hidden = show === undefined ? !box.hidden : !show;
+  box.innerHTML = box.hidden ? '' : companyFormHtml();
+  if (!box.hidden) document.getElementById('ca-website').focus();
+}
+
+function companyNoSite(on) {
+  const site = document.getElementById('ca-website');
+  site.disabled = on;
+  if (on) site.value = '';
+  document.getElementById('ca-found').hidden = true;
+  document.getElementById('ca-name').placeholder = on ? '' : 'Filled in from their website';
+  document.getElementById('ca-person').open = on;
+  document.getElementById('ca-person-opt').textContent = on ? ' (needed: there is no website to find people on)' : ' (optional)';
+  document.getElementById(on ? 'ca-name' : 'ca-website').focus();
+}
+
+// Left the website field: read the name off their site, unless one was typed.
+async function lookUpCompany() {
+  const site = document.getElementById('ca-website'), name = document.getElementById('ca-name');
+  const note = document.getElementById('ca-found'), typed = site.value.trim();
+  if (name.dataset.found && name.value === name.dataset.found) name.value = '';
+  note.hidden = !typed;
+  if (!typed) return;
+  note.textContent = 'Looking at their website…';
+  const d = await api('/api/companies/look', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({website: typed})});
+  if (!site.isConnected || site.value.trim() !== typed) return;
+  if (!d || !d.success) { note.textContent = failMsg(d, 'Couldn\'t look at that website.'); return; }
+  note.hidden = !d.known;
+  if (d.known) note.textContent = d.name + ' is already in Sellbird. Adding it opens that one.';
+  if (!name.value.trim()) { name.value = d.name; name.dataset.found = d.name; }
+}
+
+async function submitCompany() {
+  const v = id => document.getElementById('ca-' + id).value.trim();
+  const nosite = document.getElementById('ca-nosite').checked;
+  if (!nosite && !v('website')) { showToast('Type the company\'s website, or tick "They have no website".', 'error'); return; }
+  const payload = {website: v('website'), no_website: nosite, name: v('name'), location: v('location'), notes: v('notes'),
+    contact: {first_name: v('first'), last_name: v('last'), email: v('email'), title: v('title'), check: document.getElementById('ca-check').checked}};
+  const btn = document.getElementById('ca-save');
+  btn.disabled = true; btn.textContent = 'Adding…';
+  const d = await api('/api/companies', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+  btn.disabled = false; btn.textContent = 'Add company';
+  if (!d || !d.success) { showToast(failMsg(d, 'Couldn\'t add it. Is the dashboard still running?'), 'error'); return; }
+  showToast(d.message, d.exists || d.email_status === 'guess' ? 'info' : 'success');
+  toggleCompanyForm(false);
+  await loadCompanies();
+  const i = _companies.findIndex(c => c.id === d.company_id);
+  if (i >= 0) showCompanyContacts(i);
+}
 
 async function showCompanyContacts(index) {
   const company = _companies[index];
@@ -4563,6 +4902,9 @@ function openInbox(i) {
     '<button class="btn btn-secondary" onclick="saveInboxName(' + id + ')">Save</button></div>' +
     '<div class="form-hint">The name people see in From.</div></div>';
   body += '<div class="modal-section"><h4>Remove this inbox</h4><p>Sellbird stops sending from it, and threads it started end. Its sign-in stays in your keychain.</p>' +
+    (Number(ib.emails_waiting) ? '<div class="notice wait" style="margin-top:8px"><b>' +
+      plural(Number(ib.emails_waiting), 'email is', 'emails are') + ' waiting to go from this inbox.</b> ' +
+      'Connect the same address again, here or as your main mailbox, to keep them.</div>' : '') +
     '<div class="inline-edit" style="margin-top:8px"><input class="form-input" id="ib-confirm" placeholder="Type ' + escHtml(ib.address) + ' to confirm">' +
     '<button class="btn btn-danger" onclick="removeInbox(' + id + ')">Remove</button></div></div>';
 
@@ -5384,6 +5726,9 @@ function setupHtml(st, engine, mode, setup) {
     sec('su-account', 'Account', '<div class="w">' +
       row('controls', 'Start and pause', 'Start or pause Sellbird finding, writing and sending, and read what it did',
           engine ? (running ? 'Working' : 'Paused') : '', running ? 'good' : '') +
+      (isOwner() ? row('access', 'People with access', 'Give a teammate their own link: full access, or view only', '', '') : '') +
+      row('appsettings', 'App settings', 'Update Sellbird, and clear the data it has collected',
+          _update && _update.supported && _update.available ? 'Update ready' : '', 'wait') +
       row('events', 'Events and webhooks', 'Send every reply, new lead, booking and stage change to the tools you already use', '', '') +
       row('activity', 'Activity', 'Every action Sellbird took, newest first', '', '') +
       row('help', 'Help', 'How it works, where files live, and fixes for the usual problems', '', '') +
@@ -5404,7 +5749,7 @@ function setupHtml(st, engine, mode, setup) {
 }
 
 const SETUP_ICONS = {company: 'company', campaigns: 'campaigns', signals: 'signals', discover: 'discover', leads: 'inboxes', mentionsetup: 'message',
-                     inboxes: 'inboxes', settings: 'settings', controls: 'controls', activity: 'activity', help: 'help',
+                     inboxes: 'inboxes', settings: 'settings', controls: 'controls', appsettings: 'download', access: 'contacts', activity: 'activity', help: 'help',
                      events: 'arrow', suite: 'sparkle', texting: 'message', records: 'check', neveremail: 'flag',
                      limits: 'alert', agent: 'sparkle'};
 
@@ -6274,6 +6619,7 @@ function limitsHtml(d) {
       (paused ? '<button class="btn btn-primary btn-sm" onclick="limitsToggle(\'resume\')">Turn sending back on</button>'
               : '<button class="btn btn-danger btn-sm" onclick="limitsToggle(\'pause\')">Pause all sending</button>') +
       '</div></div></section>' +
+    '<div class="secs-col">' +
     '<section class="sec"><h2>What sends on its own</h2><div class="w">' +
       '<div class="row"><div class="grow"><p class="t">Email autopilot</p><p class="s">' +
         (auto ? 'On. Emails Sellbird writes go out on schedule, inside the limits here. Ones that link to a site that is not yours still wait for you.'
@@ -6284,6 +6630,15 @@ function limitsHtml(d) {
       r('Anything your agent writes', 'Never on its own say-so. It can draft and propose. It cannot approve, send or resume.', 'Never', 'good') +
       '<p class="w-f">' + (auto ? 'Turning autopilot off works at once.' : 'Autopilot is turned on under <b>Sending and keys</b>, by typing its name.') +
       ' There is no other rule that sends without you.</p></div></section>' +
+    // Text limits sits under this one, not under the much longer Email limits.
+    (t ? '<section class="sec"><h2>Text limits</h2><div class="w">' +
+      r('Texting', t.enabled ? 'Approved texts go out each cycle.' : 'Nothing sends while it is off.', t.enabled ? 'On' : 'Off', t.enabled ? 'good' : '') +
+      le('text_quiet_hours', 'Quiet hours', 'Their local time when Sellbird knows it, else yours. <code>texting.quiet_hours</code>',
+        escHtml(t.quiet_start) + ' to ' + escHtml(t.quiet_end)) +
+      le('reply_to_inbound', 'Replies to people who text you first', 'Their message counts as the record. A reply still waits for you. <code>texting.reply_to_inbound</code>',
+        t.reply_to_inbound ? 'Allowed' : 'Needs a recorded yes') +
+      '<p class="w-f">Texting itself is turned on under <b>Texting and consent</b>. The consent rules cannot be turned off.</p></div></section>' : '') +
+    '</div>' +
     '<section class="sec"><h2>Email limits</h2><div class="w">' +
       le('max_daily_sends', 'Emails a day', 'Across every inbox. <code>channels.email.max_daily_sends</code>', escHtml(String(d.max_daily_sends))) +
       le('per_inbox_daily_cap', 'Per inbox, a day', 'A new inbox ramps up to this. <code>channels.email.per_inbox_daily_cap</code>', escHtml(String(d.per_inbox_daily_cap))) +
@@ -6304,13 +6659,6 @@ function limitsHtml(d) {
         (d.tracking || {}).enabled ? 'On' : 'Off') +
       '<p class="w-f">Press <b>Edit</b> to change one. Sellbird saves it to ' + file + ' (keeping a backup) and uses it from its next cycle. ' +
       'Only you can change these: your agent can\'t.</p></div></section>' +
-    (t ? '<section class="sec"><h2>Text limits</h2><div class="w">' +
-      r('Texting', t.enabled ? 'Approved texts go out each cycle.' : 'Nothing sends while it is off.', t.enabled ? 'On' : 'Off', t.enabled ? 'good' : '') +
-      le('text_quiet_hours', 'Quiet hours', 'Their local time when Sellbird knows it, else yours. <code>texting.quiet_hours</code>',
-        escHtml(t.quiet_start) + ' to ' + escHtml(t.quiet_end)) +
-      le('reply_to_inbound', 'Replies to people who text you first', 'Their message counts as the record. A reply still waits for you. <code>texting.reply_to_inbound</code>',
-        t.reply_to_inbound ? 'Allowed' : 'Needs a recorded yes') +
-      '<p class="w-f">Texting itself is turned on under <b>Texting and consent</b>. The consent rules cannot be turned off.</p></div></section>' : '') +
     '</div>';
 }
 
@@ -6319,6 +6667,7 @@ function trackSub(tr) {
   let s = 'A 1x1 picture from your own tracking server shows when an email was opened. A hint, not a fact: ' +
     'Apple Mail opens everything, Outlook often blocks pictures. <code>channels.email.tracking</code>';
   if (tr.url) s += '<br>Server: ' + escHtml(tr.url);
+  if (tr.enabled) s += '<br>Link clicks: ' + (tr.clicks ? 'on' : 'off');
   if (tr.enabled && !tr.secret_set) s += '<br><span class="t-waiting">TRACK_SECRET isn\'t in .env, so opens can\'t be read back.</span>';
   else if (tr.problem) s += '<br><span class="t-waiting">' + escHtml(tr.problem) + '</span>';
   return s;
@@ -6385,6 +6734,8 @@ function limitEditor(key) {
       const tr = d.tracking || {};
       return limCheck('lim-on', 'Track opens', !!tr.enabled,
           'Every email Sellbird sends carries the picture, which makes it HTML. Best turned on after warmup.') +
+        limCheck('lim-clicks', 'Track link clicks too', !!tr.clicks, 'Needs Track opens. Links in your emails go through the tracking server first. ' +
+          'Spam filters can dislike that in cold email, more so on a workers.dev address, so watch your replies after turning it on. The opt-out line is never changed.') +
         '<div class="lim-grid">' + limField('lim-url', 'Tracking server address', 'url', tr.url || '',
           'placeholder="https://t.example.com" spellcheck="false"') + '</div>' +
         '<p class="s">Set up the server from the <code>track_server</code> folder (its README), and put TRACK_SECRET in .env.</p>';
@@ -6429,7 +6780,7 @@ async function limitSave(key) {
   else if (key === 'quiet_hours') value = {start: v('lim-start'), end: v('lim-end'), timezone: v('lim-tz')};
   else if (key === 'text_quiet_hours') value = {start: v('lim-start'), end: v('lim-end')};
   else if (key === 'send_to_risky' || key === 'reply_to_inbound') value = on('lim-on');
-  else if (key === 'track_opens') value = {on: on('lim-on'), url: v('lim-url')};
+  else if (key === 'track_opens') value = {on: on('lim-on'), url: v('lim-url'), clicks: on('lim-clicks')};
   else if (key === 'follow_ups') {
     const n = parseInt(v('lim-len'), 10) || 1;
     const days = [];
@@ -6610,7 +6961,43 @@ async function loadPerson() {
   const typing = document.activeElement && el.contains(document.activeElement) &&
     ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName);
   _person = d;
-  if (!typing) el.innerHTML = personHtml(d);
+  if (typing) return;
+  // "Show all" lists stay open through a refresh.
+  const open = [...el.querySelectorAll('details[open][data-k]')].map(x => x.dataset.k);
+  el.innerHTML = personHtml(d);
+  el.querySelectorAll('details[data-k]').forEach(x => { x.open = open.includes(x.dataset.k); });
+}
+
+// What's known about one sent email: did it arrive, was it opened, which links
+// were clicked (sellbird/tracking.py). Nothing for an email that hasn't gone.
+function trackHtml(e) {
+  if (e.status !== 'sent') return '';
+  const row = (k, v) => '<div><dt>' + k + '</dt><dd>' + v + '</dd></div>';
+  const times = n => n === 1 ? 'Once' : n + ' times';
+  // Each time, behind one click so the box stays about as tall as the email.
+  const list = (key, label, evs) => '<details data-k="' + escHtml(e.id + key) + '"><summary>' + label + '</summary><ul>' + evs.map(ev =>
+    '<li>' + escHtml(formatDate(ev.at)) + (ev.auto ? ' <span class="muted">mail scanner, not counted</span>' : '') + '</li>').join('') + '</ul></details>';
+  const evs = e.events || [], opens = evs.filter(x => x.kind === 'open'), n = e.open_count || 0;
+  // A box like the email's own, named after it.
+  const box = inner => '<div class="thread-email trk-box"><div class="te-head">' + icon('usage') + '<b>' +
+    (e.kind === 'own' ? 'Your email' : e.kind === 'reply' ? 'Reply' : 'Email ' + escHtml(String(e.step))) + '</b><span>tracking</span></div><div class="trk-in">' + inner + '</div></div>';
+  let h = '<dl class="trk">' + row('Sent', escHtml(formatDate(e.sent_at))) +
+    row('Delivery', e.bounced_at ? '<span class="mini t-bad">Bounced</span>' : '<span class="mini t-good" title="Nothing came back. Gmail doesn\'t confirm delivery, so it can still be in spam.">No bounce</span>');
+  if (e.bounced_at) h += row('Came back', escHtml(formatDate(e.bounced_at)));
+  if (!e.track_id) return box(h + row('Opened', '<span class="muted">Not tracked</span>') + '</dl>');
+  if (e.bounced_at && !n && !e.click_count) return box(h + '</dl>');
+  h += row('Opened', n ? '<b>' + times(n) + '</b>' : 'Not yet');
+  if (n > 1) h += row('First', escHtml(formatDate(e.first_opened_at))) + row('Last', escHtml(formatDate(e.last_opened_at)));
+  else if (n) h += row('When', escHtml(formatDate(e.last_opened_at)));
+  h += '</dl>';
+  if (opens.length > 1) h += '<div class="trk-list">' + list('o', 'Every open', opens) + '</div>';
+  const links = e.track_links || [];
+  if (links.length) h += '<div class="trk-list"><p>Links</p>' + links.map((u, i) => {
+    const mine = evs.filter(x => x.kind === 'click' && x.link === i), real = mine.filter(x => !x.auto).length;
+    return '<div class="trk-link"><span title="' + escHtml(u) + '">' + escHtml(String(u).replace(/^https?:\/\/(www\.)?/i, '').replace(/\/$/, '')) + '</span>' +
+      (real ? '<b>' + (real === 1 ? '1 click' : real + ' clicks') + '</b>' : '<span class="muted">Not clicked</span>') + '</div>' + (mine.length ? list('c' + i, 'When', mine) : '');
+  }).join('') + '</div>';
+  return box(h);
 }
 
 function personHtml(d) {
@@ -6623,22 +7010,30 @@ function personHtml(d) {
 
   // Emails and replies, in the order they happened.
   const items = (d.emails || []).map(e => ({ts: e.sent_at || e.send_at || e.created_at, email: e}));
-  (d.conversations || []).forEach(c => (c.thread || []).forEach(m => items.push({ts: m.timestamp, msg: m})));
+  // A reply Sellbird sent is both an email and a line in the conversation: show
+  // the email, which has the tracking.
+  const flat = s => String(s || '').replace(/\s+/g, ' ').trim();
+  const sentBodies = (d.emails || []).filter(e => e.status === 'sent').map(e => flat(e.body));
+  (d.conversations || []).forEach(c => (c.thread || []).forEach(m => {
+    const text = flat(m.content);
+    const twin = m.sender !== 'prospect' && text ? sentBodies.findIndex(b => b.startsWith(text)) : -1;
+    if (twin >= 0) sentBodies.splice(twin, 1);
+    else items.push({ts: m.timestamp, msg: m});
+  }));
   items.forEach(it => { it.key = +parseTs(it.ts); });
   items.sort((a, b) => (isNaN(a.key) ? Infinity : a.key) - (isNaN(b.key) ? Infinity : b.key));
+  const turn = (left, right) => '<div class="talk-row"><div class="thread">' + left + '</div><div class="talk-side">' + right + '</div></div>';
   const thread = items.map(it => {
     if (it.email) {
       const e = it.email;
-      return '<div class="thread-email"><div class="te-head">' + icon('campaigns') +
-        '<b>' + (e.kind === 'reply' ? 'Reply' : 'Email ' + escHtml(String(e.step))) + '</b><span>' + escHtml(e.subject) + '</span>' +
-        badge(e.status) + (e.status === 'sent' && e.track_id ? '<span class="te-when">' +
-          (e.open_count ? 'Opened ' + escHtml(relTime(e.last_opened_at || e.first_opened_at)) + (e.open_count > 1 ? ' · ' + e.open_count + '×' : '') : 'Not opened yet') +
-          '</span>' : '') + '<span class="te-when">' + relTime(it.ts) + '</span></div>' +
-        '<div class="te-body">' + mailBody(e.body) + '</div></div>';
+      return turn('<div class="thread-email"><div class="te-head">' + icon('campaigns') +
+        '<b>' + (e.kind === 'own' ? 'Your email' : e.kind === 'reply' ? 'Reply' : 'Email ' + escHtml(String(e.step))) + '</b><span>' + escHtml(e.subject) + '</span>' +
+        badge(e.status) + (e.sent_by === 'you' ? '<span class="tag">Sent by you</span>' : '') + '<span class="te-when">' + relTime(it.ts) + '</span></div>' +
+        '<div class="te-body">' + mailBody(e.body) + '</div></div>', trackHtml(e));
     }
     const m = it.msg, sent = m.sender !== 'prospect';
-    return '<div class="thread-msg ' + (sent ? 'sent' : 'received') + '"><div class="sender">' +
-      (sent ? 'Sellbird' : escHtml(p.first_name || 'Them')) + ' &middot; ' + relTime(m.timestamp) + '</div>' + escHtml(m.content) + '</div>';
+    return turn('<div class="thread-msg ' + (sent ? 'sent' : 'received') + '"><div class="sender">' +
+      (sent ? 'Sellbird' : escHtml(p.first_name || 'Them')) + ' &middot; ' + relTime(m.timestamp) + '</div>' + escHtml(m.content) + '</div>', '');
   }).join('');
 
   const texts = (d.texts || []).map(t => {
@@ -6679,28 +7074,28 @@ function personHtml(d) {
       '</div></div>' +
     (d.suppressed ? '<div class="banner bad">' + icon('alert') + '<div><b>Never emailed</b><p>' +
       escHtml(own(NEVER_WORDS, d.suppressed) || d.suppressed) + '. See Set up, Opt-outs and bounces.</p></div></div>' : '') +
-    '<div class="secs">' +
+    '<div class="secs one">' +
     '<section class="sec"><h2>The deal</h2><div class="w pad">' +
-      '<div class="form-row"><div class="form-group"><label class="form-label" for="pd-stage">Stage</label>' +
+      '<div class="form-row deal-row"><div class="form-group"><label class="form-label" for="pd-stage">Stage</label>' +
         '<select class="form-input" id="pd-stage"' + (optedOut ? ' disabled' : '') + ' onchange="personStage(this.value)">' +
         Object.keys(stageNames()).map(k => '<option value="' + k + '"' + (k === stage ? ' selected' : '') + '>' + escHtml(stageNames()[k]) + '</option>').join('') +
         '</select></div>' +
       '<div class="form-group"><label class="form-label" for="pd-value">Worth</label>' +
-        '<input class="form-input" id="pd-value" inputmode="numeric" autocomplete="off" placeholder="0" value="' + (p.deal_value ? escHtml(String(p.deal_value)) : '') + '"></div></div>' +
-      '<div class="form-group"><label class="form-label" for="pd-next">Next step</label>' +
-        '<input class="form-input" id="pd-next" maxlength="300" placeholder="Send the quote by Friday" value="' + escHtml(p.next_step || '') + '"></div>' +
+        '<input class="form-input" id="pd-value" inputmode="numeric" autocomplete="off" placeholder="0" value="' + (p.deal_value ? escHtml(String(p.deal_value)) : '') + '"></div>' +
+      '<div class="form-group deal-next"><label class="form-label" for="pd-next">Next step</label>' +
+        '<input class="form-input" id="pd-next" maxlength="300" placeholder="Send the quote by Friday" value="' + escHtml(p.next_step || '') + '"></div></div>' +
       '<div class="form-group"><label class="form-label" for="pd-notes">Notes</label>' +
-        '<textarea class="form-input" id="pd-notes" rows="3" maxlength="4000">' + escHtml(p.deal_notes || '') + '</textarea></div>' +
+        '<textarea class="form-input" id="pd-notes" rows="2" maxlength="4000">' + escHtml(p.deal_notes || '') + '</textarea></div>' +
       '<div class="btn-group" style="margin-top:0"><button class="btn btn-primary btn-sm" onclick="savePersonDeal()">Save</button>' +
         (optedOut ? '' : '<button class="btn btn-secondary btn-sm" onclick="personMeeting()">A meeting is booked</button>') + '</div>' +
-      '<p class="form-hint">Your agent keeps this up to date too. Moving a stage sends nothing. A booked meeting stops their follow-ups.</p></div>' +
-      '<h2>Calls and texts</h2><div class="w">' + consentRow('sms', 'Texts') + consentRow('call', 'Calls') +
+      '<p class="form-hint">Your agent keeps this up to date too. Moving a stage sends nothing. A booked meeting stops their follow-ups.</p></div></section>' +
+    '<section class="sec talk"><div class="talk-head"><h2>Emails and replies</h2><h2>Tracking</h2></div>' +
+      (thread || '<div class="pad"><p class="muted">Nothing has been written to them yet.</p></div>') + '</section></div>' +
+    '<div class="secs talk-more"><section class="sec"><h2>Calls and texts</h2><div class="w">' + consentRow('sms', 'Texts') + consentRow('call', 'Calls') +
         (d.phone_blocked ? r('Do not contact', d.phone_blocked === 'opted_out' ? 'They replied STOP.' : 'Added by hand.', 'Blocked', 'bad') : '') +
         '<p class="w-f">A yes is recorded under Set up, Texting and consent.</p></div>' +
-      '<h2>Stage history</h2><div class="w">' + (meetings + history || none('Nothing yet', 'They were found and have not moved since.')) + '</div></section>' +
-    '<section class="sec"><h2>Emails and replies</h2><div class="w pad"><div class="thread">' +
-      (thread || '<p class="muted">Nothing has been written to them yet.</p>') + '</div></div>' +
-      (texts ? '<h2>Texts</h2><div class="w pad"><div class="thread">' + texts + '</div></div>' : '') +
+      (texts ? '<h2>Texts</h2><div class="w pad"><div class="thread">' + texts + '</div></div>' : '') + '</section>' +
+    '<section class="sec"><h2>Stage history</h2><div class="w">' + (meetings + history || none('Nothing yet', 'They were found and have not moved since.')) + '</div>' +
       (p.personalization_notes ? '<h2>What Sellbird found</h2><div class="w pad"><p class="notes">' + escHtml(p.personalization_notes) + '</p></div>' : '') +
     '</section></div>';
 }
@@ -7216,7 +7611,8 @@ function goToPage(page) {
 }
 async function listenForGoTo() {
   for (;;) {
-    if (_locked) { await new Promise(r => setTimeout(r, 3000)); continue; }
+    // The agent's cards turn the owner's tabs and the agent's pane, never a teammate's.
+    if (_locked || !_me || _me.name) { await new Promise(r => setTimeout(r, _me ? 3000 : 300)); continue; }
     const d = await api('/api/navigate/next?after=' + _navSeq + '&tab=' + NAV_TAB);
     if (!d || typeof d.seq !== 'number') { await new Promise(r => setTimeout(r, 3000)); continue; }
     const first = _navSeq < 0;
@@ -7236,20 +7632,25 @@ showTab(fromHash(), {fromHash: true, focus: false, initial: true});
 // Remember this browser for approval links, once, if it's your own sign-in
 // (the server ignores a pane the agent opened, and stops after "Forget all").
 (async () => {
-  if (!(await approverThisBrowser())) await approverFetch('/api/approver/auto', 'POST');
+  if (!isShared() && !(await approverThisBrowser())) await approverFetch('/api/approver/auto', 'POST');
 })();
 setTimeout(() => document.body.classList.remove('first-load'), 700);
+loadMe();
 loadSellbirdStatus();
 loadAgentReport();
 listenForGoTo();
 // The agent chip and the answer lines: what the agent did, kept fresh.
-setInterval(() => { if (!document.hidden && !_locked) loadAgentReport(); }, 30000);
+// Less often from the shared address, where every request counts towards a free daily limit.
+const CALM = isShared() ? 4 : 1;
+setInterval(() => { if (!document.hidden && !_locked) loadAgentReport(); }, 30000 * CALM);
+setInterval(() => { if (!document.hidden && !_locked) loadUpdate(); }, 15 * 60 * 1000);
 
 // Agent status: quick poll (not while locked: it would only be refused)
-setInterval(() => { if (!_locked) loadSellbirdStatus(); }, 8000);
+setInterval(() => { if (!_locked && !(isShared() && document.hidden)) loadSellbirdStatus(); }, 8000 * CALM);
 // A long job (finding businesses, reading websites) in the top bar, from any page.
 loadJobChip();
-setInterval(() => { if (!document.hidden && !_locked) loadJobChip(); }, 6000);
+loadUpdate();
+setInterval(() => { if (!document.hidden && !_locked) loadJobChip(); }, 6000 * CALM);
 
 
 // Nav counts stay live wherever you are, so "something needs me" is visible
@@ -7259,7 +7660,7 @@ setInterval(async () => {
   const data = await api('/api/today');
   if (!data || data.error) return;
   applyCounts(data);
-}, 20000);
+}, 20000 * CALM);
 
 // Data tabs: auto-refresh live views without clobbering anything in progress.
 // Outbox, settings and help are deliberately excluded — re-rendering the desk
@@ -7279,7 +7680,7 @@ setInterval(() => {
     case 'usage': loadUsage(); break;
     case 'controls': loadLogs(); break;
   }
-}, 15000);
+}, 15000 * CALM);
 
 
 // ── Your company (sellbird.offer): what Sellbird writes from, and the offer ──

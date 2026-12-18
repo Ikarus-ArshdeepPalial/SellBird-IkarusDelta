@@ -67,6 +67,8 @@ def company_status(company: dict, prospects: list[dict], outbox: list[dict],
         return "Approved", f"Approved by you; first send due {when[:10]}" if when else "Approved by you"
     if "pending_review" in states:
         return "Draft waiting", "Email written, waiting for your review in the Outbox"
+    if "by_you" in states:
+        return "You send it", "You said you'd send this one yourself; Sellbird is waiting to see it in Sent"
 
     # The Writer picks up only 'new' contacts. A 'queued' one has had its
     # drafts staged; with nothing pending (above), they were stopped.
@@ -100,7 +102,8 @@ def company_status(company: dict, prospects: list[dict], outbox: list[dict],
         return "Not contacted", "Website read, but no named person or usable email on it." + form
     if company.get("profile_checked_at"):
         return "Not processed yet", "Website read; Sellbird hasn't looked for contacts here yet." + form
-    return "Not processed yet", "Found by search; website not read yet"
+    how = "Added by you" if company.get("source") == "added_by_you" else "Found by search"
+    return "Not processed yet", f"{how}; " + ("website not read yet" if company.get("domain") else "no website to read")
 
 
 async def build_register(query_db, config, company_id: str | None = None) -> list[dict]:
@@ -137,7 +140,8 @@ async def build_register(query_db, config, company_id: str | None = None) -> lis
         fit, reasons = company_fit(c, ps, obs, config, dnc)
         status, why = company_status(c, ps, by_o.get(cid, []), obs, dnc, send_to_risky)
         sector, area = c.get("industry") or "", c.get("location") or ""
-        found = f"Found via {c['source']}" if c.get("source") else ""
+        found = ("Added by you" if c.get("source") == "added_by_you"
+                 else f"Found via {c['source']}" if c.get("source") else "")
         rows.append({
             # id and fit_reasons are for the dashboard; the CSV leaves them out.
             "id": cid,

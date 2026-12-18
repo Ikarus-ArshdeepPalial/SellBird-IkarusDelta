@@ -21,6 +21,7 @@ import logging
 import time
 import webbrowser
 from collections.abc import Callable
+from datetime import datetime, timezone
 from email.message import EmailMessage, Message
 from email.utils import formataddr, parseaddr
 
@@ -243,6 +244,7 @@ class GmailProvider(MailProvider):
         in_reply_to: str = "",
         headers=(),
         pixel_url: str = "",
+        track_link=None,
     ) -> SendResult:
         try:
             sig = load_signature(self.config)
@@ -258,7 +260,7 @@ class GmailProvider(MailProvider):
         if in_reply_to:
             msg["In-Reply-To"] = in_reply_to
             msg["References"] = in_reply_to
-        set_body(msg, body, sig, pixel_url)
+        set_body(msg, body, sig, pixel_url, track_link)
 
         raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
         payload: dict = {"raw": raw}
@@ -441,6 +443,63 @@ class GmailProvider(MailProvider):
             if msg:
                 out.append(msg)
         return out, str(marker)
+
+    # ── The Sent folder (sellbird.sent_sync): mail the user sent themselves ──
+
+    async def read_sent(self, marker: str) -> tuple[list[str], str]:
+        """(ids of mail that reached Sent since ``marker``, the new marker).
+        With no marker, or one Gmail no longer has, the last 7 days. Gmail's
+        history says when mail *arrived* in Sent, so an email scheduled days
+        ago is seen when it goes, whatever date it carries."""
+        fresh = await self._current_history_id()
+        if not fresh:
+            raise GmailError("no history marker")
+        ids = await self._sent_ids("/history", {
+            "startHistoryId": marker, "historyTypes": ["messageAdded", "labelAdded"],
+            "labelId": "SENT", "maxResults": 500}) if marker else None
+        if ids is None:
+            ids = await self._sent_ids("/messages", {"q": "in:sent newer_than:7d", "maxResults": 500}) or []
+        return ids, fresh
+
+    async def _sent_ids(self, path: str, params: dict) -> list[str] | None:
+        ids: dict[str, None] = {}
+        for page in range(1, MAX_INBOX_PAGES + 1):
+            data = await self._request("GET", path, params=dict(params), not_found=_GONE)
+            if data is _GONE:
+                return None
+            if not isinstance(data, dict):
+                raise GmailError(f"sent page {page}: could not read it")
+            for entry in data.get("messages") or []:
+                ids[entry["id"]] = None
+            for record in data.get("history") or []:
+                for entry in (record.get("messagesAdded") or []) + (record.get("labelsAdded") or []):
+                    ids[_entry_id(entry, page)] = None
+            if not data.get("nextPageToken"):
+                return list(ids)
+            params["pageToken"] = data["nextPageToken"]
+        raise GmailError("the Sent folder has too many pages to read")
+
+    async def sent_headers(self, msg_id: str) -> dict | None:
+        """Who a sent message went to, its subject and when; None when it's
+        gone, or isn't sent (still scheduled, a draft)."""
+        data = await self._request("GET", f"/messages/{msg_id}", not_found=_GONE, params={
+            "format": "metadata", "metadataHeaders": ["To", "Subject", "Message-ID"]})
+        if data is _GONE:
+            return None
+        if not isinstance(data, dict):
+            raise GmailError("could not read a sent message")
+        if "SENT" not in (data.get("labelIds") or []):
+            return None
+        h = {x.get("name", "").lower(): x.get("value", "") for x in (data.get("payload") or {}).get("headers") or []}
+        sent_at = datetime.fromtimestamp(int(data["internalDate"]) / 1000, timezone.utc).replace(tzinfo=None)
+        return {"to": h.get("to", ""), "subject": h.get("subject", ""), "message_id": h.get("message-id", ""),
+                "thread_ref": data.get("threadId", ""), "sent_at": sent_at}
+
+    async def sent_text(self, msg_id: str) -> str:
+        data = await self._request("GET", f"/messages/{msg_id}", params={"format": "full"})
+        if not isinstance(data, dict):
+            raise GmailError("could not read a sent message")
+        return (self._extract_text(data.get("payload") or {}) or data.get("snippet", ""))[:5000]
 
     async def _read_week(self, limit: int, prune: bool = True) -> list[InboundMessage]:
         """The complete 7-day inbox, or raise. ``limit`` is a page size,

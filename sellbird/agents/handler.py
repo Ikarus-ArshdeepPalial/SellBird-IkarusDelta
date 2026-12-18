@@ -1339,6 +1339,8 @@ class Handler:
         prospect = None
         if outbox_item:
             prospect = await self.state.get_prospect(outbox_item["prospect_id"])
+            await self.state.update_outbox_item(
+                outbox_item["id"], bounced_at=datetime.now(timezone.utc).replace(tzinfo=None).isoformat())
 
         if prospect:
             await self.state.update_prospect_email(

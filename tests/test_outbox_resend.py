@@ -1,4 +1,4 @@
-"""Send again: a failed email goes back to wait for approval at the time
+"""Send again: a failed email is approved and queued for the time
 chosen, its cancelled follow-ups come back, and one that may already have
 gone out is never sent twice."""
 
@@ -25,7 +25,7 @@ async def _failed_first_with_cancelled_follow_up(state):
 
 
 @pytest.mark.asyncio
-async def test_send_again_waits_for_approval_and_brings_follow_ups_back(state):
+async def test_send_again_is_your_approval_and_brings_follow_ups_back(state):
     _, _, first, follow = await _failed_first_with_cancelled_follow_up(state)
     later = (datetime.now(timezone.utc) + timedelta(days=1)).replace(tzinfo=None).isoformat()
 
@@ -33,17 +33,16 @@ async def test_send_again_waits_for_approval_and_brings_follow_ups_back(state):
 
     assert ok and why == "" and revived == 1
     again = await state.get_outbox_item(first["id"])
-    assert again["status"] == "pending_review" and again["error"] == ""
+    assert again["status"] == "approved" and again["approved_by"] == "you" and again["error"] == ""
     assert again["send_at"] == later
     back = await state.get_outbox_item(follow["id"])
-    assert back["status"] == "pending_review" and back["error"] == ""
+    assert back["status"] == "pending_review" and back["error"] == ""   # never approved
 
 
 @pytest.mark.asyncio
 async def test_after_approval_it_sends_and_the_follow_up_waits_for_its_gap(state):
     _, _, first, follow = await _failed_first_with_cancelled_follow_up(state)
     await state.resend_outbox_item(first["id"], _now_iso())
-    await state.approve_outbox(first["id"])
     await state.approve_outbox(follow["id"])
     provider = FakeProvider()
     sender = make_sender(state, provider)

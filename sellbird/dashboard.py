@@ -37,6 +37,7 @@ from sellbird import agent_policy  # noqa: E402
 from sellbird import dashboard_auth as auth  # noqa: E402
 from sellbird.paths import PACKAGE_ROOT, PROJECT_ROOT, is_checkout  # noqa: E402
 from sellbird import storage  # noqa: E402
+from sellbird import updater  # noqa: E402
 from sellbird.pidfile import LOCK_FILE, loop_lock_held, pid_alive  # noqa: E402
 from sellbird.textio import read_user_text  # noqa: E402
 from sellbird.workspace_home import NotOnHosted, require_self_hosted, use_home  # noqa: E402
@@ -48,6 +49,7 @@ LOG_FILE = PROJECT_ROOT / "data" / "sellbird.log"
 TOKEN_FILE = PROJECT_ROOT / "data" / "dashboard-token"
 AGENT_TOKEN_FILE = PROJECT_ROOT / "data" / "agent-token"
 APPROVER_DEVICES_FILE = PROJECT_ROOT / "data" / "approver-devices"
+PEOPLE_FILE = PROJECT_ROOT / "data" / "dashboard-people.json"
 
 
 def _resolve_config_file() -> Path:
@@ -71,6 +73,10 @@ pane_sessions = auth.PaneSessions()
 # Browsers the person marked as theirs, for approving from a link (sellbird/approvals.py).
 from sellbird.approvals import ApproverDevices  # noqa: E402
 approver_devices = ApproverDevices(APPROVER_DEVICES_FILE)
+# Teammates with a token of their own: full access or view only.
+from sellbird import sharing  # noqa: E402
+from sellbird.people_access import People, PeopleError  # noqa: E402
+people_store = People(PEOPLE_FILE)
 AGENT_ACCESS_KEY = "agent_access"   # 'off' cuts the agent off; anything else is on
 
 
@@ -102,11 +108,22 @@ async def _note_agent_client(name: str) -> None:
     _agent_client_seen = name
 
 
+# The address teammates open from anywhere (sellbird/sharing.py), read live from .env.
+share_settings = sharing.Sharing(lambda: ENV_FILE, lambda: _read_env_file())
+
+
+async def _record_person_change(words: str) -> None:
+    state = _state()
+    await state.init_db()
+    await state.log_action("person_call", "user", {"what": words})
+
+
 # Innermost first: the guard (added next) sets the principal before this runs.
 app.add_middleware(agent_policy.AgentPolicy, is_off=_agent_is_off, record=_record_agent_request,
                    client_seen=_note_agent_client)
 app.add_middleware(auth.DashboardGuard, store=token_store, agent_store=agent_token_store,
-                   panes=pane_sessions, approvers=approver_devices)
+                   panes=pane_sessions, approvers=approver_devices, people=people_store,
+                   record_person=_record_person_change, share=share_settings)
 
 
 class home_middleware:
@@ -1238,6 +1255,44 @@ async def get_companies():
     return rows[:COMPANIES_TAB_LIMIT]
 
 
+@app.post("/api/companies")
+async def add_company_route(request: Request):
+    """Add a company yourself: {"website"} or {"no_website": true, "name"},
+    and optionally "name", "location", "notes" and "contact" (as POST
+    /api/contacts takes it; needed when there's no website). One that's
+    already here is said, not copied. Sends nothing."""
+    from sellbird import companies_added, contacts
+    body = await _json_body(request)
+    given = body.get("contact") if isinstance(body.get("contact"), dict) else {}
+    contact = {k: str(given.get(k) or "") for k in ("first_name", "last_name", "email", "title", "phone", "linkedin_url")}
+    contact["check"] = _flag(given.get("check"))
+    state = _state()
+    await state.init_db()
+    try:
+        result = await companies_added.add_company(
+            state, _contact_env(), _events_config(), website=str(body.get("website") or ""),
+            no_website=body.get("no_website") is True, name=str(body.get("name") or ""),
+            location=str(body.get("location") or ""), notes=str(body.get("notes") or ""),
+            contact=contact, by=_who(request))
+    except contacts.ContactError as e:
+        return JSONResponse({"success": False, "message": f"{e}."}, status_code=400)
+    return {"success": True, **result}
+
+
+@app.post("/api/companies/look")
+async def look_at_website(request: Request):
+    """{"website"}: the company's name as its own site gives it, and whether
+    it's already in Sellbird. Saves nothing."""
+    from sellbird import companies_added, contacts
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    try:
+        return {"success": True, **await companies_added.look(state, body.get("website"))}
+    except contacts.ContactError as e:
+        return JSONResponse({"success": False, "message": f"{e}."}, status_code=400)
+
+
 @app.post("/api/companies/pick")
 async def pick_companies_route(request: Request):
     """{"ids": [...], "action": "pick" | "skip" | "wait"}. Pick: Sellbird works
@@ -1475,6 +1530,8 @@ async def _keep_engine() -> str:
     """One check: while the person wants Sellbird working and it isn't, start it.
     Returns what it did ("", "started", "gave_up", "setup")."""
     import time
+    if updater.in_progress():
+        return ""                  # it starts again when the update is done
     state = _state()
     await state.init_db()
     if await state.get_setting(ENGINE_WANTED_KEY) != "on" or _check_sellbird_pid():
@@ -1511,6 +1568,8 @@ async def _launch_engine() -> dict:
     """Start Sellbird's heartbeat loop as a subprocess."""
     global _sellbird_process, _sellbird_started_at
 
+    if updater.in_progress():
+        return {"success": False, "message": "Sellbird is updating. It starts again by itself."}
     if _check_sellbird_pid():
         return {"success": False, "message": "Sellbird is already running."}
     from sellbird import main as engine_main
@@ -1557,9 +1616,14 @@ async def _launch_engine() -> dict:
 @app.post("/api/sellbird/stop")
 async def stop_sellbird():
     """Pause Sellbird: stop the engine, and keep it stopped until someone starts it."""
+    await _set_wanted("off")
+    return await _stop_engine()
+
+
+async def _stop_engine() -> dict:
+    """Stop the engine now, without changing whether the person wants it working."""
     global _sellbird_process, _sellbird_started_at
 
-    await _set_wanted("off")
     pid = _check_sellbird_pid()
     if not pid:
         return {"success": True, "message": "Sellbird is paused."}
@@ -1601,6 +1665,122 @@ async def stop_sellbird():
     PID_FILE.unlink(missing_ok=True)
 
     return {"success": True}
+
+
+# ── Updating from GitHub (sellbird/updater.py, sellbird/update_runner.py) ──
+
+UPDATE_SEND_WAIT = 90          # seconds an email being sent gets to finish
+_update_task: asyncio.Task | None = None
+
+
+@app.get("/api/update")
+async def get_update():
+    """Whether a newer version is there, what's in it, and how an update that
+    is running (or the last one) went. Looks at GitHub at most once an hour."""
+    last = updater.read_status()
+    running = updater.in_progress()
+    info = {} if running else await asyncio.to_thread(updater.check)
+    return {**info, "running": running, "instance": INSTANCE_ID,
+            "last": {k: last.get(k) for k in ("state", "step", "message", "at")} if last else None}
+
+
+@app.post("/api/update/check")
+async def check_update(request: Request):
+    refused = _yours_alone(request)
+    if refused:
+        return refused
+    if updater.in_progress():
+        return _refuse("Sellbird is updating now.", 409)
+    return {"success": True, **await asyncio.to_thread(updater.check, True)}
+
+
+@app.post("/api/update")
+async def start_update(request: Request):
+    """Update to the version the person saw ({"target": commit}). Answers at
+    once; the page follows GET /api/update until the new version opens."""
+    global _update_task
+    refused = _yours_alone(request)
+    if refused:
+        return refused
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    target = body.get("target") if isinstance(body, dict) else None
+    if updater.in_progress() or (_update_task and not _update_task.done()):
+        return _refuse("Sellbird is updating already.", 409)
+    if _discovery_busy():
+        return _refuse("A search or website reading is running. Update when it has finished.", 409)
+    info = await asyncio.to_thread(updater.check, True)
+    if not info["supported"] or info["problem"]:
+        return _refuse(info["problem"] or "This copy can't update itself.", 409)
+    if not info["available"]:
+        return _refuse("Sellbird is up to date.", 409)
+    if target != info["target"]:
+        return _refuse("A newer version just came out. Check what's new, then update.", 409)
+    if updater.in_progress() or (_update_task and not _update_task.done()):
+        return _refuse("Sellbird is updating already.", 409)
+    updater.mark("Waiting for emails being sent")
+    _update_task = asyncio.create_task(_run_update(target))
+    return {"success": True}
+
+
+async def _emails_going_out() -> bool:
+    rows = await query_db("SELECT 1 FROM outbox WHERE status = 'sending' LIMIT 1")
+    return bool(rows)
+
+
+async def _run_update(target: str) -> None:
+    """Let the email being sent finish (the Sender starts no new one while an
+    update is marked), stop the engine, hand over to the runner, and close."""
+    import time
+    engine = False
+    try:
+        state = _state()
+        await state.init_db()
+        until, quiet = time.monotonic() + UPDATE_SEND_WAIT, 0
+        while quiet < 3:               # three looks in a row with nothing going out
+            quiet = 0 if await _emails_going_out() else quiet + 1
+            if time.monotonic() > until:
+                updater.mark_failed("An email is still being sent. Try again in a few minutes.")
+                return
+            await asyncio.sleep(1)
+        engine = _check_sellbird_pid() is not None
+        if engine:
+            updater.mark("Pausing Sellbird")
+            stopped = await _stop_engine()
+            if not stopped.get("success"):
+                updater.mark_failed(stopped.get("message") or "Couldn't pause Sellbird.")
+                return
+        from sellbird import dashboard_instance
+        here = dashboard_instance.read(DB_PATH.parent)
+        if here is None or here.instance != INSTANCE_ID:
+            raise RuntimeError("this dashboard's address isn't recorded")
+        await state.log_action("update_started", "you", {"to": target[:12]})
+        await asyncio.to_thread(updater.launch, target=target, db=DB_PATH, host=here.host,
+                                port=here.port, instance=INSTANCE_ID, engine=engine)
+    except Exception as e:
+        logger.warning("Couldn't start the update: %s", e)
+        updater.mark_failed("Couldn't start the update. Nothing was changed.")
+        if engine:
+            await _launch_engine()
+        return
+    signal.raise_signal(signal.SIGINT)   # as Ctrl+C: uvicorn closes, the runner waits for it
+
+
+async def _after_update() -> None:
+    """In the dashboard an update opened: once the runner is happy with it,
+    start Sellbird again if it was working before."""
+    while updater.in_progress():
+        await asyncio.sleep(1)
+    if not updater.take_engine_restart() or _check_sellbird_pid():
+        return
+    out = await _launch_engine()
+    if out.get("success") and sys.platform == "darwin" and shutil.which("caffeinate"):
+        # Sellbird.app keeps the Mac awake while the engine works; so does this.
+        subprocess.Popen(["caffeinate", "-i", "-w", str(out["pid"])],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 @app.get("/api/sellbird/logs")
@@ -2745,6 +2925,118 @@ def _yours_alone(request: Request):
     return None
 
 
+def _owner_only(request: Request):
+    """Only whoever holds the main dashboard token: not an agent's pane, and not
+    a teammate with full access (sellbird/people_access.py)."""
+    if getattr(request.state, "principal", "") != "user" or getattr(request.state, "person", None):
+        return _refuse("Only the owner can do this, with the main dashboard link.", 403)
+    return None
+
+
+# ── People with access (sellbird/people_access.py) ──
+
+
+@app.get("/api/me")
+async def get_me(request: Request):
+    """Who this tab is signed in as, so the page shows what they can use."""
+    person = getattr(request.state, "person", None)
+    if person:
+        return {"role": person["role"], "name": person["name"]}
+    return {"role": "owner" if getattr(request.state, "principal", "") == "user" else "pane", "name": ""}
+
+
+@app.get("/api/people")
+async def get_people(request: Request):
+    refused = _owner_only(request)
+    if refused:
+        return refused
+    try:
+        people, problem = people_store.listing(), ""
+    except PeopleError as e:
+        people, problem = [], str(e)
+    env = _read_env_file()
+    return {"people": people, **({"problem": problem} if problem else {}),
+            "share": {"on": share_settings.get() is not None, "address": env.get("SHARE_ADDRESS", ""),
+                      "has_secret": len(env.get("SHARE_SECRET", "")) >= sharing.SECRET_MIN}}
+
+
+@app.post("/api/people/share")
+async def set_share(request: Request):
+    """{"address": "https://...", "secret": "..."}: let the people on the list in
+    from anywhere, through the shared address. An empty address turns it off; an
+    empty secret keeps the saved one. The secret is never sent back or logged."""
+    refused = _owner_only(request)
+    if refused:
+        return refused
+    body = await _json_body(request)
+    try:
+        address = sharing.clean_address(body.get("address"))
+    except ValueError as e:
+        return _refuse(str(e), 400)
+    secret = str(body.get("secret") or "").strip()
+    if secret and not re.fullmatch(r"[A-Za-z0-9_+/=.-]{%d,256}" % sharing.SECRET_MIN, secret):
+        return _refuse(f"The secret is at least {sharing.SECRET_MIN} letters and numbers, with no spaces.", 400)
+    async with _env_lock:
+        if address and not secret and len(_read_env_file().get("SHARE_SECRET", "")) < sharing.SECRET_MIN:
+            return _refuse("Paste the secret too: the same one the address has.", 400)
+        try:
+            _write_env_file({"SHARE_ADDRESS": address, **({"SHARE_SECRET": secret} if secret else {})})
+        except OSError as e:
+            logger.warning("Failed to write .env: %s", e)
+            return _refuse("Couldn't write the .env file.", 500)
+    state = _state()
+    await state.init_db()
+    await state.log_action("share_on" if address else "share_off", "user", {})
+    return {"success": True, "on": share_settings.get() is not None}
+
+
+async def _people_change(request: Request, action: str, change, with_token: bool = False):
+    """Run one change the owner asked for, and log it. A new token goes out
+    once, in this answer, and is never logged."""
+    refused = _owner_only(request)
+    if refused:
+        return refused
+    try:
+        result = change(await _json_body(request))
+    except PeopleError as e:
+        return _refuse(str(e), 400)
+    person, token = result if with_token else (result, None)
+    state = _state()
+    await state.init_db()
+    await state.log_action(action, "user", {"name": person["name"], "role": person["role"]})
+    return {"success": True, "person": person, **({"token": token} if token else {})}
+
+
+@app.post("/api/people")
+async def add_person_access(request: Request):
+    return await _people_change(request, "access_added",
+                                lambda b: people_store.add(b.get("name"), b.get("role"), b.get("email")),
+                                with_token=True)
+
+
+@app.post("/api/people/{person_id}/role")
+async def set_person_role(person_id: str, request: Request):
+    return await _people_change(request, "access_changed",
+                                lambda b: people_store.set_role(person_id, b.get("role")))
+
+
+@app.post("/api/people/{person_id}/email")
+async def set_person_email(person_id: str, request: Request):
+    return await _people_change(request, "access_email",
+                                lambda b: people_store.set_email(person_id, b.get("email")))
+
+
+@app.post("/api/people/{person_id}/link")
+async def new_person_link(person_id: str, request: Request):
+    return await _people_change(request, "access_new_link",
+                                lambda b: people_store.new_token(person_id), with_token=True)
+
+
+@app.delete("/api/people/{person_id}")
+async def remove_person_access(person_id: str, request: Request):
+    return await _people_change(request, "access_removed", lambda b: people_store.remove(person_id))
+
+
 @app.get("/api/agents/connect")
 async def agents_connect_list(request: Request):
     """The agents found on this machine and whether Sellbird is in each."""
@@ -2794,6 +3086,9 @@ async def pane_code(request: Request):
     if getattr(request.state, "principal", "") == "pane":
         return _refuse("A browser pane can't make sign-in links. Ask your agent, "
                        "or use your own dashboard link.", 403)
+    # A pane would outlive a teammate's own link, so they can't make one.
+    if getattr(request.state, "person", None):
+        return _owner_only(request)
     code = pane_sessions.mint()
     if code is None:
         return _refuse("Too many sign-in links are open. Wait two minutes and try again.", 429)
@@ -3043,7 +3338,9 @@ async def get_limits():
         "follow_up_days_set": bool(config.writer.follow_up_days),
         "tracking": {"enabled": bool(email.tracking.enabled), "url": email.tracking.url,
                      "secret_set": bool(os.getenv("TRACK_SECRET", "").strip()),
-                     "problem": await state.get_setting("tracking_problem") or ""},
+                     "clicks": bool(email.tracking.clicks),
+                     "problem": await state.get_setting("tracking_problem")
+                     or (email.tracking.clicks and await state.get_setting("tracking_clicks_problem")) or ""},
         "quiet_hours": {"start": usage.quiet_hours.start, "end": usage.quiet_hours.end,
                         "timezone": usage.quiet_hours.timezone},
         "send_window": ({"start": window.start, "end": window.end,
@@ -3296,34 +3593,64 @@ async def _with_context(items: list[dict]) -> list[dict]:
     return items
 
 
+# Recently sent, by what tracking says. A click means they saw it, even with
+# pictures blocked.
+SENT_SHOWS = {
+    "all": "1",
+    "opened": "open_count > 0",
+    "not_opened": "track_id != '' AND COALESCE(open_count, 0) = 0 AND COALESCE(click_count, 0) = 0 "
+                  "AND bounced_at IS NULL",
+    "clicked": "click_count > 0",
+    "bounced": "bounced_at IS NOT NULL",
+}
+
+
 @app.get("/api/outbox")
-async def get_outbox_api():
-    """Outbox queue + kill-switch state for the Outbox tab."""
+async def get_outbox_api(sent: str = "all"):
+    """Outbox queue + kill-switch state for the Outbox tab. ``sent`` picks
+    which sent emails to list (SENT_SHOWS)."""
     try:
         state = _state()
         await state.init_db()
         # A send cut off mid-way shows up under Didn't send even when Sellbird
         # isn't running.
         await state.fail_stale_sending_outbox()
+        pending = await _with_context(await state.get_outbox(status="pending_review", limit=100))
+        # Mail going out right now leads the list.
+        approved = (await state.get_outbox(status="sending", limit=10)
+                    + await state.get_outbox(status="approved", limit=50))
+        by_you = await state.get_outbox(status="by_you", limit=200)
+        failed = await query_db(
+            "SELECT * FROM outbox WHERE status IN ('failed','rejected','cancelled') "
+            "ORDER BY updated_at DESC LIMIT 25")
+        try:
+            from sellbird.inbox_routes import annotate_outbox
+            inboxes = await annotate_outbox(pending + approved + by_you, failed)
+        except Exception as e:
+            # The Outbox still opens when the inboxes can't be read.
+            logger.warning(
+                f"Outbox: couldn't read the inboxes ({type(e).__name__})")
+            inboxes = []
         return {
             **_compliance_view(),
+            "inboxes": inboxes,
             "test_to": _send_as(),
             "sign": _sign_view(),
             "paused": await state.get_setting("sending_paused"),
-            "pending": await _with_context(
-                await state.get_outbox(status="pending_review", limit=100)),
+            "pending": pending,
             # The list stops at 100; the count is every one waiting.
             "pending_total": int((await query_db(
                 "SELECT COUNT(*) AS n FROM outbox WHERE status = 'pending_review'"))[0]["n"]),
-            # Mail going out right now leads the list.
-            "approved": (await state.get_outbox(status="sending", limit=10)
-                         + await state.get_outbox(status="approved", limit=50)),
+            "approved": approved,
+            "by_you": by_you,
             "sent": (await query_db(
-                "SELECT * FROM outbox WHERE status = 'sent' "
-                "ORDER BY sent_at DESC LIMIT 25")),
-            "failed": (await query_db(
-                "SELECT * FROM outbox WHERE status IN ('failed','rejected','cancelled') "
-                "ORDER BY updated_at DESC LIMIT 25")),
+                f"SELECT * FROM outbox WHERE status = 'sent' AND {SENT_SHOWS.get(sent, '1')} "
+                f"ORDER BY sent_at DESC LIMIT {25 if SENT_SHOWS.get(sent, '1') == '1' else 100}")),
+            "sent_counts": (await query_db(
+                "SELECT " + ", ".join(f"COUNT(CASE WHEN {where} THEN 1 END) AS \"{name}\""
+                                      for name, where in SENT_SHOWS.items())
+                + " FROM outbox WHERE status = 'sent'"))[0],
+            "failed": failed,
         }
     except Exception as e:
         return {"error": str(e)}
@@ -3411,7 +3738,8 @@ async def outbox_approve(item_id: str):
 
 @app.post("/api/outbox/{item_id}/resend")
 async def outbox_resend(item_id: str, request: Request):
-    """Send a failed email again: it waits for your approval, then goes out
+    """Send a failed email again (or one whose inbox was removed, once that
+    address is connected again): asking for it is your approval, so it goes out
     at the time you chose (or as soon as your limits allow), inside your
     sending hours and daily limit. Its cancelled follow-ups come back too."""
     try:
@@ -3435,15 +3763,26 @@ async def outbox_resend(item_id: str, request: Request):
     await state.init_db()
     item = await state.get_outbox_item(item_id)
     was = str((item or {}).get("error") or "")
+    from sellbird.state import INBOX_REMOVED
+    inbox_back = False
+    if item and item.get("status") == "cancelled" and was == INBOX_REMOVED:
+        from sellbird.agents.sender import STOP_STATUSES
+        from sellbird.inbox_routes import inbox_is_back
+        from sellbird.mailboxes import MailboxStore
+        person = await state.get_prospect(item.get("prospect_id") or "")
+        if item.get("kind") == "sequence" and person and person.status in STOP_STATUSES:
+            return _refuse("They already replied or stopped, so Sellbird won't send them this.")
+        inbox_back = await inbox_is_back(MailboxStore(db_path=str(DB_PATH)), item)
     ok, why, revived = await state.resend_outbox_item(
-        item_id, when.astimezone(timezone.utc).replace(tzinfo=None).isoformat())
+        item_id, when.astimezone(timezone.utc).replace(tzinfo=None).isoformat(),
+        inbox_back=inbox_back)
     if not ok:
         return _refuse(why)
     await state.log_action(action_type="outbox_resend", agent="you",
                            details={"outbox_id": item_id, "follow_ups": revived})
-    msg = "It waits for your approval in Waiting for you"
-    msg += (", then goes out at the time you chose." if raw and when > now + timedelta(minutes=1)
-            else ", then goes out as soon as your sending hours and daily limit allow.")
+    msg = "It's in Approved and scheduled"
+    msg += (", and goes out at the time you chose." if raw and when > now + timedelta(minutes=1)
+            else ", and goes out as soon as your sending hours and daily limit allow.")
     if revived:
         msg += f" {revived} follow-up{'s' if revived != 1 else ''} came back with it."
     try:
@@ -3817,20 +4156,31 @@ async def clear_data_preview(request: Request):
     state = _state()
     await state.init_db()
     counts = await state.clearable_counts()
-    return {"counts": counts, "total": sum(counts.values())}
+    return {"counts": counts, "total": sum(counts.values()),
+            "running": _check_sellbird_pid() is not None}
+
+
+def _token_matches(given) -> bool:
+    """The dashboard token typed again, or the unlock link that carries it."""
+    text = str(given or "").strip().rpartition("token=")[2]
+    return hmac.compare_digest(text.encode("utf-8", "replace"), token_store.get().encode("ascii"))
 
 
 @app.post("/api/data/clear")
 async def clear_data(request: Request):
-    """Delete all business and people data: {"confirm": "clear"}."""
-    refused = _yours_alone(request)
+    """Delete all business and people data, after a backup:
+    {"token": your dashboard token again, "confirm": "clear"}."""
+    refused = _owner_only(request)
     if refused:
         return refused
     body = await _json_body(request)
     if str(body.get("confirm") or "").strip().lower() != "clear":
         return _refuse('Type "clear" to confirm.', 400)
+    # Being signed in isn't enough for this: someone at an unlocked computer is too.
+    if not _token_matches(body.get("token")):
+        return _refuse("That isn't your dashboard token. Nothing was deleted.", 403)
     if _check_sellbird_pid():
-        return _refuse("Stop Sellbird first, then clear the data.")
+        return _refuse("Pause Sellbird first, then clear the data.")
     state = _state()
     await state.init_db()
     from sellbird import progress
@@ -3839,10 +4189,15 @@ async def clear_data(request: Request):
     sending = await query_db("SELECT COUNT(*) AS n FROM outbox WHERE status = 'sending'")
     if sending and sending[0]["n"]:
         return _refuse("An email is being sent right now. Try again in a minute.")
+    try:
+        backup = await asyncio.to_thread(state.back_up_before_clear, DB_PATH.parent / "backups")
+    except Exception as e:
+        logger.warning("Clear data: no backup could be made: %s", e)
+        return _refuse("Couldn't make a backup, so nothing was deleted. Check there is free disk space.", 500)
     deleted = await state.clear_business_data()
     total = sum(deleted.values())
     await state.log_action("data_cleared", "dashboard", {"deleted": deleted, "total": total})
-    return {"success": True, "deleted": deleted, "total": total}
+    return {"success": True, "deleted": deleted, "total": total, "backup": f"data/backups/{backup.name}"}
 
 
 @app.post("/api/prospects/{prospect_id}/sent")
@@ -3903,7 +4258,7 @@ async def mark_prospect_sent(prospect_id: str, request: Request):
                 return {"success": True, "sent": True, "status": current}
             previous = await state.get_setting(key) or "queued"
             await state.update_prospect_status(
-                prospect_id, previous if previous in HAND_SENDABLE_STATUSES else "queued")
+                prospect_id, previous if previous in (*HAND_SENDABLE_STATUSES, "contacted") else "queued")
             await state.delete_setting(key)
             # What marking sent cancelled comes back for review, never straight out.
             changed = await state.restore_hand_cancelled_outbox(
@@ -3920,6 +4275,20 @@ async def mark_prospect_sent(prospect_id: str, request: Request):
         return {"success": True, "sent": sent}
     except Exception as e:
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
+
+
+@app.post("/api/outbox/{item_id}/by-you")
+async def outbox_by_you(item_id: str, request: Request):
+    """{"on": true}: you'll send this email from your own mailbox. Sellbird
+    never sends it, and waits to see it in Sent. {"on": false}: back to
+    waiting for your approval. Sends nothing."""
+    on = _flag((await _json_body(request)).get("on"))
+    state = _state()
+    await state.init_db()
+    if not await state.set_by_you(item_id, on):
+        return _refuse("That email is already sending or sent." if on else "That email isn't one you're sending.")
+    await state.log_action("by_you" if on else "by_you_undone", _who(request), {"outbox_id": item_id})
+    return {"success": True}
 
 
 @app.post("/api/outbox/{item_id}/reject")
@@ -5083,9 +5452,9 @@ async def approver_this_browser(request: Request):
 @app.post("/api/approver/remember")
 async def remember_approver_browser(request: Request):
     """Mark this browser as one the person approves with. Yours alone: a pane
-    the agent opened, or the agent, must never become an approver."""
+    the agent opened, the agent, or a teammate must never become an approver."""
     from sellbird import approvals
-    refused = _yours_alone(request)
+    refused = _owner_only(request)
     if refused:
         return refused
     token = approver_devices.register(request.headers.get("user-agent", ""))
@@ -5108,7 +5477,8 @@ APPROVER_AUTO_KEY = "approver_auto"
 async def auto_remember_approver_browser(request: Request):
     """Called by the dashboard on load when this browser isn't remembered yet."""
     from sellbird import approvals
-    if getattr(request.state, "principal", "") != "user":
+    # Nor a teammate: a remembered browser would still approve once they're removed.
+    if _owner_only(request):
         return {"success": True, "remembered": False}
     state = _state()
     await state.init_db()
@@ -6466,6 +6836,9 @@ def start_dashboard(host: str = "127.0.0.1", port: int = 5555):
     """Start the dashboard server (loopback only, token required)."""
     import uvicorn
 
+    if updater.blocks_start():
+        raise DashboardSetupError("Sellbird is updating. It opens by itself when it's done.")
+    os.environ.pop(updater.START_ENV, None)
     try:
         bind = _check_loopback_bind(host)
         url = dashboard_url(host, port)
@@ -6482,10 +6855,12 @@ def start_dashboard(host: str = "127.0.0.1", port: int = 5555):
     dashboard_instance.write(DB_PATH.parent, host=bind, port=port, instance=INSTANCE_ID)
 
     async def _start_keeper():
-        asyncio.get_running_loop().create_task(_keeper_loop())
+        loop = asyncio.get_running_loop()
+        app.state.background = [loop.create_task(_keeper_loop()), loop.create_task(_after_update())]
     app.router.on_startup.append(_start_keeper)
     try:
         uvicorn.run(app, host=bind, port=port, log_level="warning",
                     proxy_headers=False, server_header=False, date_header=False)
     finally:
+        app.router.on_startup.remove(_start_keeper)
         dashboard_instance.remove(DB_PATH.parent, instance=INSTANCE_ID)

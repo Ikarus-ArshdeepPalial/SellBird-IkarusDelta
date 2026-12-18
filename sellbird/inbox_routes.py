@@ -26,6 +26,7 @@ from sellbird.mailboxes import (
     check_provider_allows_inboxes, connect_oauth_mailbox, connect_smtp_mailbox, load_inboxes,
 )
 from sellbird.secrets import SecretStore, SecretStoreUnavailable
+from sellbird.state import INBOX_REMOVED
 
 logger = logging.getLogger("sellbird.inbox_routes")
 
@@ -85,6 +86,7 @@ async def list_inboxes():
     main = get_mail_provider(config, env) if native else None
     inboxes = await load_inboxes(store, config, env, main)
     rows = {r["id"]: r for r in await store.list_mailboxes()}
+    waiting = await store.waiting_by_inbox()
     out = []
     for inbox in inboxes.inboxes.values():
         row = rows.get(inbox.id, {})
@@ -107,6 +109,8 @@ async def list_inboxes():
             "cap_is_yours": row.get("cap_override") is not None,
             "cold_sent_today": inbox.sent_today,
             "first_emails_waiting": max(0, inbox.queued_first),
+            "emails_waiting": sum(n for m, n in waiting.items()
+                                  if inboxes.resolve(m) == inbox.id),
             "warmup_started_at": row.get("warmup_started_at") or "",
             "connect_hint": (MAIN_CONNECT_HINTS.get((email.provider or "").strip().lower(), "")
                              if inbox.main and not inbox.connected else ""),
@@ -201,11 +205,108 @@ async def remove_inbox(mailbox_id: str, request: Request):
     if row is None:
         return _refuse("No connected inbox with that id.", 404)
     if (await _body(request)).get("confirm") != row["address"]:
-        return _refuse("Type the inbox's address to confirm: threads it started end.")
+        return _refuse("Type the inbox's address to confirm: threads it started end "
+                       "unless you connect the same address again.")
     await store.retire(row["id"])
     await store.log_action(action_type="inbox_removed", agent="you",
                            details={"inbox": row["address"]})
     return {"success": True}
+
+
+# ── The Outbox: which inbox each email leaves from ──
+
+async def _outbox_inboxes(store: MailboxStore):
+    """(every inbox now, address by id with removed ones) for the Outbox, or
+    None when Instantly sends (it has no inboxes of yours)."""
+    from sellbird.integrations.mail_provider import NATIVE_PROVIDERS, get_mail_provider
+    config, env = _config_env()
+    if (config.channels.email.provider or "").strip().lower() not in NATIVE_PROVIDERS:
+        return None
+    inboxes = await load_inboxes(store, config, env, get_mail_provider(config, env))
+    addresses = {r["id"]: r["address"] for r in await store.list_mailboxes(include_retired=True)}
+    return inboxes, addresses
+
+
+async def inbox_is_back(store: MailboxStore, item: dict) -> bool:
+    """Whether the inbox an email was cancelled for is connected again."""
+    found = await _outbox_inboxes(store)
+    return bool(found) and found[0].get(await store.owning_mailbox(item)) is not None
+
+
+def _inbox_problem(inbox) -> str:
+    if inbox is None:
+        return "its inbox was removed"
+    if not inbox.connected:
+        return f"{inbox.address or 'the main mailbox'} isn't connected"
+    return f"{inbox.address} is paused" if inbox.paused_reason else ""
+
+
+async def annotate_outbox(waiting: list[dict], stopped: list[dict]) -> list[dict]:
+    """Put `from_inbox` on every waiting email and `resend` on the ones whose
+    inbox was removed, and return the inboxes a first email can leave from."""
+    store = _store()
+    found = await _outbox_inboxes(store)
+    if found is None:
+        return []
+    inboxes, addresses = found
+    for item in waiting:
+        owner = await store.owning_mailbox(item)
+        inbox = inboxes.get(owner)
+        first = item.get("kind") == "sequence" and int(item.get("step") or 1) <= 1
+        # Sellbird's own pick moves by itself when it can't send; yours, and
+        # any started thread, waits for that inbox.
+        stuck = _inbox_problem(inbox) if item.get("inbox_chosen") or not first else ""
+        pool = inboxes.pools.get(item.get("campaign_id") or "")
+        item["from_inbox"] = {
+            "id": MAIN_PATH if inbox is not None and inbox.main else owner,
+            "address": inbox.address if inbox is not None else addresses.get(owner, ""),
+            "can_choose": first,
+            "chosen": bool(item.get("inbox_chosen")),
+            "problem": stuck,
+            "pool": [m or MAIN_PATH for m in pool] if pool else None,
+        }
+    for item in stopped:
+        if item.get("status") != "cancelled" or item.get("error") != INBOX_REMOVED:
+            continue
+        owner = await store.owning_mailbox(item)
+        newer = await store._rows(
+            "SELECT 1 FROM outbox WHERE conversation_id = ? AND id != ? AND kind = 'reply'"
+            " AND created_at > ? AND status IN ('pending_review', 'approved', 'sending', 'sent')"
+            " LIMIT 1", (item["conversation_id"], item["id"], item["created_at"])
+        ) if item.get("conversation_id") else []
+        item["resend"] = {"ready": inboxes.get(owner) is not None,
+                          "address": addresses.get(owner, ""), "answered": bool(newer)}
+    return [{"id": MAIN_PATH if i.main else i.id, "address": i.address, "left": i.cold_left,
+             "cap": i.cap, "problem": _inbox_problem(i)} for i in inboxes.inboxes.values()]
+
+
+@router.post("/api/outbox/{item_id}/inbox")
+async def choose_outbox_inbox(item_id: str, request: Request):
+    """Choose the inbox a first email and its follow-ups leave from."""
+    store = _store()
+    await store.init_db()
+    item = await store.get_outbox_item(item_id)
+    if not item:
+        return _refuse("That email isn't in the Outbox.", 404)
+    if item.get("kind") != "sequence" or int(item.get("step") or 1) > 1:
+        return _refuse("Only a first email can change inbox. The rest of the thread "
+                       "stays on the address that started it.")
+    found = await _outbox_inboxes(store)
+    wanted = (await _body(request)).get("inbox")
+    inbox = found[0].inboxes.get(MAIN if wanted == MAIN_PATH else wanted) \
+        if found and isinstance(wanted, str) and wanted else None
+    if inbox is None:
+        return _refuse("That inbox isn't connected.")
+    problem = _inbox_problem(inbox)
+    if problem:
+        return _refuse(f"You can't send from that inbox now: {problem}.")
+    if inbox.id not in {i.id for i in found[0].eligible(item.get("campaign_id") or "")}:
+        return _refuse("This campaign doesn't send from that inbox. Change its inboxes first.")
+    if not await store.choose_inbox(item, inbox.id):
+        return _refuse("That email already went out or isn't waiting any more.", 409)
+    await store.log_action(action_type="outbox_inbox", agent="you",
+                           details={"outbox_id": item_id, "inbox": inbox.address})
+    return {"success": True, "message": f"It and its follow-ups go from {inbox.address}."}
 
 
 @router.post("/api/campaigns/{campaign_id}/inboxes")

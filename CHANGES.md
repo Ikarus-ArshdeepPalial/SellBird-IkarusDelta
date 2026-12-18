@@ -503,8 +503,8 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
 ## Built: Send again for failed emails
 
 - Outbound → Waiting for you → Didn't send: **Send again** on a failed email (not one that may have gone out).
-  It goes back to Waiting for you unchanged, at "as soon as allowed" or a time you pick; once approved it
-  sends inside the sending hours, daily limit and warmup ramp. Follow-ups cancelled because it wasn't sent
+  The dialog shows the email; confirming approves it and puts it in Approved and scheduled, at "as soon as
+  allowed" or a time you pick. It sends inside the sending hours, daily limit and warmup ramp. Follow-ups cancelled because it wasn't sent
   come back, timed from when it actually goes out (`Sender._follow_up_order`). A catch-all failure reminds
   you to turn on Catch-all addresses first.
 - `POST /api/outbox/{id}/resend` (not open to the agent), `state.resend_outbox_item`.
@@ -520,3 +520,106 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
   removal cancelled wait for approval again. `removed` is a stop status at send time too.
 - `POST /api/prospects/{id}/remove` and `/restore` (not open to the agent), `state.remove_prospect`,
   `state.restore_prospect`. `tests/test_remove_contact.py`.
+
+## Built: emails you send yourself, and agents never change the code
+
+- **Sent folder sync** (`sellbird/sent_sync.py`, Gmail only): every cycle, also while paused, Sellbird reads what's new in
+  Sent of each connected Gmail inbox. Sellbird's own draft sent by hand (or scheduled in Gmail) is marked sent at its real
+  time and its follow-ups carry on; an answer to someone who replied joins the conversation and drops the drafted answer;
+  the user's own email goes on the person's page and stops the rest of Sellbird's emails to them (Undo on People brings
+  them back). Mail to people who aren't in Sellbird: headers only, nothing kept.
+- **I'll send this myself** on a waiting email: status `by_you`. Sellbird never sends it, its follow-ups wait, and **Open in
+  Gmail** fills in the email for Schedule send. `POST /api/outbox/{id}/by-you`, not open to the agent.
+- **Agents never change Sellbird's code**: said in the MCP instructions and at the top of `CLAUDE.md`. Development is on `dev`.
+- Migration v31 (`outbox.sent_by`). `tests/test_sent_sync.py`.
+
+## Built: add a company yourself
+
+- Companies → **Add company**. Only the website is needed: the name is read off their site (`POST /api/companies/look`)
+  and can be changed. Optional: location, a note, and someone who works there. A company with **no website** needs a
+  name and a person, since there is no site to find people on.
+- It's already chosen, so it never waits to be picked, and it's read and searched for people before the ones a search
+  found. One that's already here (same domain) opens instead of being copied. The never-email list wins.
+- The note goes to the Writer as background for first emails, and shows on the company's card.
+- `sellbird/companies_added.py`, `POST /api/companies` (not open to the agent). `tests/test_companies_added.py`.
+
+## Built: tracking per email, bounces and link clicks
+
+- A person's page: the deal across the top, then emails and replies with each sent email's tracking beside it
+  (delivery, how often and every time it was opened, each link and its clicks), then calls, texts and stage history.
+  A reply Sellbird sent shows once, not also as a conversation line.
+- Every open is kept (`track_events`), not only the count. The first read after updating asks the server for all
+  of them again, so older emails get their times too; nothing is counted twice.
+- A bounce marks the email it came back for (`outbox.bounced_at`). "No bounce" isn't proof of delivery.
+- Recently sent: All, Opened, Not opened, Clicked a link, Bounced (`GET /api/outbox?sent=`).
+- Link clicks, off by default (`channels.email.tracking.clicks`, in the Track opens dialog): links in the HTML part go
+  through `/c/<id>/<n>/<signature>` on the tracking server. Signed, so the server can't be used to send people
+  elsewhere. Links stay untouched until the server has answered for clicks. The opt-out line is never changed.
+  Known scanners and clicks in the first minute aren't counted. **The tracking server needs an update first**
+  (`track_server/README.md`).
+- Migration v30. `tests/test_open_tracking.py`, `tests/test_track_server.py`.
+
+## Built: a removed inbox's email isn't lost, and choosing the inbox
+
+- Remove an extra inbox and connect the **same address as the main mailbox**: its waiting emails, follow-ups and
+  replies now leave from the main mailbox, in the same threads, and its sent count carries over
+  (`Inboxes.aliases`, worked out each cycle; nothing is rewritten). Connecting it again as an extra inbox already
+  worked. A different address never takes over a started thread.
+- **Send again** also shows on emails cancelled with "its inbox was removed". It works once that address is
+  connected again, and brings the follow-ups cancelled for the same reason back as they were (approved ones stay approved).
+  It's refused for a sequence email to someone who already replied, and warns about a second answer.
+- Removing an inbox says how many emails are waiting on it.
+- **From** on every waiting email. A first email can be given another inbox (`POST /api/outbox/{id}/inbox`, not
+  open to the agent); its follow-ups go with it. Caps, warmup, pauses and the campaign's inboxes still apply.
+  Migration v29 (`outbox.inbox_chosen`): an inbox you chose is never swapped; if it's removed or paused the email
+  waits and Approved and scheduled says why.
+- `tests/test_inbox_choice.py`.
+
+## Built: update button
+
+- Branches: work on `dev`, merge to `main` when it's tested. `main` is what the team gets.
+- A clone on `main` looks at GitHub once an hour. When `main` is ahead, **Update Sellbird** shows in the top bar, and
+  Set up → App settings has an Updates card. The dialog lists the new commits' first lines, so write those for the
+  team to read. A copy on any other branch is never touched.
+- One click: no new email starts, the one being sent finishes, Sellbird pauses, the dashboard closes, the database and
+  config are backed up (the last 3 in `data/update/backups/`), the code fast-forwards to the commit that was shown,
+  packages install if `requirements.txt` changed, the new version is checked and opened. If a step fails, the old
+  code, packages and database come back. Sellbird starts sending again only after the dashboard answers.
+- Settings saved in the tracked `sellbird.yaml` move to `sellbird.local.yaml`. Any other edited file, or commits made
+  on that computer, stop the update and say so.
+- `sellbird/updater.py` (checks, starts it), `sellbird/update_runner.py` (runs while Sellbird is closed, standard
+  library only; log in `data/update/update.log`). `GET /api/update`, `POST /api/update/check`, `POST /api/update`: yours
+  alone, not the agent's. `tests/test_updater.py`.
+
+## Built: App settings, and a safer Clear data
+
+- New Set up → **App settings** page: Updates, then Clear data (was "Clear test data" on Start and pause).
+- Clear data asks for the dashboard token again (or the unlock link) and the word `clear`; the server checks both.
+  It copies the database to `data/backups/before-clear-*.db` first (the last 3 are kept) and deletes nothing if that
+  fails. The dialog says how much goes. Sellbird must be paused. `tests/test_clear_data.py`.
+
+## Built: People with access
+
+- Set up → **People with access** (owner only): add a teammate by name and get their own link, shown once. Change
+  their access, make a new link, or remove them; each counts at once, also in tabs already open.
+- **Full access** does what the owner does, except manage people, clear the data, remember an approval browser or make
+  an agent pane link (the last two would outlive being removed). **View only** gets the reads in `MEMBER_ROUTES` and
+  nothing else: no Set up, keys, logs or CSV downloads. The server enforces it; `web/access.js` hides the buttons.
+- What a teammate does is in Activity under their name (`by_person`), also for routes that log nothing themselves.
+- `sellbird/people_access.py`, the guard in `sellbird/dashboard_auth.py`, `GET /api/me`, `/api/people`. Names, roles and
+  token digests are in `data/dashboard-people.json`; a damaged file lets only the owner in. `tests/test_people_access.py`.
+- Still loopback only: the links work on the computer Sellbird runs on until the tunnel is built.
+
+## Started: opening Sellbird from anywhere
+
+- `share_server/`: a Cloudflare Worker, `sellbird-app.<account>.workers.dev`. Visitors sign in with Google; only company
+  emails (`ALLOWED_DOMAINS`) pass, checked on every request, then a private tunnel (Workers VPC, beta) takes them
+  to the computer. Each request carries a one-minute signed note with the email (`X-Sellbird-Share`) for Sellbird to
+  check. A missing setting refuses everyone. Cloudflare's own email code needed a card, so it isn't used.
+  Steps in `share_server/README.md`. `tests/test_share_server.py`.
+- **One list**: Set up → People with access, now with each person's Google email. Sellbird checks the note and looks the
+  email up there on every request, so adding and removing someone happens only there. No link to send.
+- **Open from anywhere** on the same page, folded under Developer settings (owner only): the address and the secret, in `.env` (`SHARE_ADDRESS`,
+  `SHARE_SECRET`), and a Turn off. Off until set. On that address nothing but the email counts: no dashboard token,
+  agent token, pane or approval cookie. Pages opened from there refresh less often and have Sign out.
+- `sellbird/sharing.py`, the guard in `sellbird/dashboard_auth.py`. `tests/test_sharing.py`.

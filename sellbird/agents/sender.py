@@ -11,6 +11,7 @@ Native flow:
 """
 
 import asyncio
+import json
 import logging
 import random
 import re
@@ -22,7 +23,7 @@ from sellbird.config import (
     SellbirdConfig, EnvConfig, cold_daily_cap, compliance_footer_lines, compliance_notice,
     compliance_of, live_do_not_contact, operator_timezone, send_window_of,
 )
-from sellbird import extensions, tracking
+from sellbird import extensions, sent_sync, tracking, updater
 from sellbird.gate import autopilot_review, do_not_contact_match, pre_send_check
 from sellbird.send_hooks import NO_HEADERS_HOLD, SendCheck, SendHookError, extra_headers, first_verdict
 from sellbird.send_window import in_window, next_send_time, recipient_country, recipient_zone
@@ -33,10 +34,10 @@ from sellbird.integrations.precleared import (
 )
 from sellbird.integrations.signature import signature_problem
 from sellbird.email_style import style_problems
-from sellbird.mailboxes import Inboxes, load_inboxes
+from sellbird.mailboxes import MAIN, Inboxes, load_inboxes
 from sellbird.sending_mode import SIGNATURE_HOLD_PREFIX, sync_sending_mode
 from sellbird.state import (
-    AUTOPILOT_OFF_REASON, COLLEAGUE_REPLIED, HAND_SENT_REASON, HELD_FOR_REVIEW,
+    AUTOPILOT_OFF_REASON, BY_YOU, COLLEAGUE_REPLIED, HAND_SENT_REASON, HELD_FOR_REVIEW,
     MANUAL_SEND_KEY, MAYBE_SENT_PREFIX, MOVED_BACK_PREFIXES, RECHECK_PREFIX,
     UNKNOWN_HOLD_PREFIX, StateManager,
 )
@@ -112,6 +113,7 @@ class Sender:
         self.inboxes: Inboxes | None = None
         self.secrets = None
         self._inbox_providers: dict = {}   # extra inboxes' providers, kept across cycles
+        self._inbox_aliases: dict = {}     # Inboxes.aliases, for threading
         # Optional per-recipient compliance check; None unless enabled.
         self.precleared = PreclearedClient.from_config(config, env)
         # Domains whose check failed since Precleared last answered. Kept
@@ -298,7 +300,9 @@ class Sender:
         if root:
             subject = f"Re: {root}"
         in_reply_to = earlier.get("message_id") or ""
-        same_inbox = (earlier.get("mailbox_id") or "") == (mailbox_id or "")
+        before = earlier.get("mailbox_id") or ""
+        before = self._inbox_aliases.get(before, before)   # removed, now the main mailbox
+        same_inbox = before == (mailbox_id or "")
         if (getattr(provider, "name", "") == "gmail" and same_inbox
                 and (earlier.get("provider") or "gmail") == "gmail"):
             thread_ref = earlier.get("thread_ref") or ""
@@ -624,6 +628,12 @@ class Sender:
                 f"Sender: {stale} email(s) were interrupted mid-send and won't be "
                 "retried. Check your Sent folder; they're under Didn't send."
             )
+        # Also while paused: what the user sent themselves has gone out, and
+        # nothing below may send it to the same person again.
+        self.inboxes = await self._load_inboxes()
+        own = [(i.id, i.provider) for i in self.inboxes.readers()] if self.inboxes.several else [(MAIN, self.provider)]
+        await sent_sync.sync(self.state, own, {i.address.lower() for i in self.inboxes.readers() if i.address})
+        self.inboxes = None
         paused = await self.state.get_setting(KILL_SWITCH_KEY)
         if paused:
             logger.warning(
@@ -801,7 +811,7 @@ class Sender:
         prev = await self.state.get_previous_step(item)
         if prev is None:
             return None
-        if prev["status"] in ("pending_review", "approved", "sending"):
+        if prev["status"] in ("pending_review", "approved", "sending", BY_YOU):
             return "wait"
         if prev["status"] != "sent":
             return "cancelled", f"step {prev['step']} wasn't sent ({prev['status']})"
@@ -921,6 +931,7 @@ class Sender:
         # Several inboxes: each email is routed to its thread's inbox. One
         # inbox (the main mailbox only): exactly as before.
         inboxes = loaded if loaded.several else None
+        self._inbox_aliases = loaded.aliases
         if inboxes is None and not self.provider.is_configured():
             logger.warning(
                 f"Sender: mail provider '{self.provider.name}' is not configured "
@@ -1186,6 +1197,9 @@ class Sender:
                                    "no postal address is set, and US law requires one.")
                     continue
 
+            if updater.in_progress():
+                logger.info("Sender: Sellbird is updating, the rest go after it.")
+                break
             # Claim it. A reply, bounce, hand send or rejection may have
             # cancelled it since the queue was read; then it stays cancelled.
             if not await self.state.claim_outbox_item(item["id"]):
@@ -1222,6 +1236,9 @@ class Sender:
             if tracking.is_on(self.config):
                 track_id = tracking.new_track_id()
                 extra["pixel_url"] = tracking.pixel_url(self.config, track_id)
+            links = None
+            if track_id and await tracking.clicks_ready(self.state, self.config, self.env):
+                extra["track_link"] = links = tracking.Links(self.config, self.env, track_id)
             subject, thread_ref, in_reply_to = await self._follow_up_thread(
                 item, provider, inbox.id if inbox is not None else "")
             try:
@@ -1271,7 +1288,7 @@ class Sender:
             note = {"error": ""} if (item.get("error") or "").startswith(MOVED_BACK_PREFIXES) else {}
             await self.state.update_outbox_item(
                 item["id"], status="sent", sent_at=now_iso, body=body, subject=subject,
-                track_id=track_id,
+                track_id=track_id, track_links=json.dumps(links.urls) if links and links.urls else "",
                 message_id=result.message_id, thread_ref=result.thread_ref, **note,
                 **note_inbox,
             )
