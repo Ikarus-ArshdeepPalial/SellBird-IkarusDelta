@@ -529,6 +529,7 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
   Sellbird's own checks, gets its signature, footer and tracking, and a time inside the send window and the daily limits, up
   to 3 days ahead. Follow-ups and replies stay here: nobody reads replies while the computer is off.
 - Set up → **Send while this PC is off** (owner only): the address, the secret, and Connect for each inbox. Done once.
+- Or while approving: **Approve, send even if PC is off** beside Approve, for a first email, once it's set up.
 - **Never twice**: an email handed over carries `outbox.cloud_ref`, and nothing here may send it until the server has said what
   became of it. One that may have gone out is never retried, there or here. Cancels, opt-outs, removals, a new address and
   Pause reach the server within half a minute while the dashboard is open.

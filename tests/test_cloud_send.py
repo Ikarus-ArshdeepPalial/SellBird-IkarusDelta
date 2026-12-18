@@ -357,6 +357,16 @@ async def test_only_approved_emails_are_ever_handed_over(state, worker):  # noqa
     assert (await first(state, pid))["status"] == "pending_review"
 
 
+@pytest.mark.asyncio
+async def test_approving_one_hands_over_only_that_one(state, worker):  # noqa: F811
+    ids, sender, _ = await approved(state, "a@co1.example", "b@co2.example")
+    worker.connect()
+    mine = (await first(state, ids[1]))["id"]
+    r = await cloud_send.hand_over(sender, worker.server, only={mine})
+    assert r["handed"] == 1 and r["left"] == {}
+    assert [(await first(state, i))["status"] for i in ids] == ["approved", "cloud"]
+
+
 def test_agents_are_told_to_schedule_this_way_only():
     from sellbird.mcp_server import INSTRUCTIONS
     for text in (INSTRUCTIONS, (HERE.parent / "CLAUDE.md").read_text(encoding="utf-8")):

@@ -2604,6 +2604,7 @@ async function loadOutbox() {
   _desk.footer = data.footer || '';
   _desk.testTo = data.test_to || '';
   _desk.sendAs = data.test_to || '';
+  _desk.cloud = !!data.cloud_on;
   _desk.sign = data.sign || {};
   _desk.inboxes = data.inboxes || [];
   // Keep the desk on the draft being edited even if the list shifted.
@@ -3262,6 +3263,8 @@ function renderDraft(it) {
       '<button class="btn btn-sm" onclick="deskEdit(null)">Cancel</button>' +
       '<button class="btn btn-ghost btn-sm" onclick="testOpen(' + jsq(it.id) + ')">Send me a test</button>'
     : '<button class="btn btn-primary btn-sm" onclick="outboxAct(' + jsq(it.id) + ',\'approve\')">Approve <kbd>A</kbd></button>' +
+      (_desk.cloud && it.kind === 'sequence' && (it.step || 1) <= 1 ? '<button class="btn btn-secondary btn-sm" onclick="outboxAct(' + jsq(it.id) + ',\'approve\',true)" ' +
+        'title="Your cloud sender sends it at its time, even when this computer is off">Approve, send even if PC is off</button>' : '') +
       '<button class="btn btn-sm" onclick="askAboutDraft(' + jsq(it.id) + ')">Ask ' + escHtml(agentName()) + ' to change it</button>' +
       '<button class="btn btn-sm" onclick="deskEdit(' + jsq(it.id) + ')">Edit <kbd>E</kbd></button>' +
       '<button class="btn btn-ghost btn-sm" onclick="outboxAct(' + jsq(it.id) + ',\'reject\')">Skip <kbd>R</kbd></button>' +
@@ -3432,7 +3435,7 @@ document.addEventListener('keydown', e => {
 
 // Approve or skip: the row folds away, the next draft opens, and the dock,
 // the tab count and the answer line change at the same moment.
-async function outboxAct(id, action) {
+async function outboxAct(id, action, cloud) {
   if (deskBusy()) return;
   const data = await api('/api/outbox/' + encodeURIComponent(id) + '/' + action, {method: 'POST'});
   if (!(data && data.success)) { showToast(failMsg(data, 'Action failed.'), 'error'); loadOutbox(); return; }
@@ -3440,7 +3443,8 @@ async function outboxAct(id, action) {
   const next = _desk.items[at + 1] || _desk.items[at - 1];
   _desk.items = _desk.items.filter(x => x.id !== id);
   const row = document.querySelector('#outbox-desk .draft[data-id="' + CSS.escape(id) + '"]');
-  showToast(action === 'approve' ? 'Approved. It sends on schedule.' : 'Skipped. This email won\'t go out.', 'success');
+  if (cloud) cloudApproved(id);
+  else showToast(action === 'approve' ? 'Approved. It sends on schedule.' : 'Skipped. This email won\'t go out.', 'success');
   _desk.total = Math.max(_desk.items.length, (_desk.total || 0) - 1);
   outboxCounts(_desk.total);
   if (next) openDraft(next.id);

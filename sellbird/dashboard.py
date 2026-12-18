@@ -3656,6 +3656,7 @@ async def get_outbox_api(sent: str = "all"):
             "approved": approved,
             "by_you": by_you,
             "cloud": cloud,
+            "cloud_on": _cloud_server() is not None,
             "cloud_problem": await state.get_setting("cloud_problem") if cloud else "",
             "sent": (await query_db(
                 f"SELECT * FROM outbox WHERE status = 'sent' AND {SENT_SHOWS.get(sent, '1')} "
@@ -4464,8 +4465,8 @@ async def connect_cloud_inbox(request: Request):
 
 @app.post("/api/cloud/hand-over")
 async def cloud_hand_over(request: Request):
-    """Give every approved first email to the cloud sender, with its time. Your
-    agent may too: it only ever takes what you approved."""
+    """Give every approved first email to the cloud sender, with its time, or
+    just {"ids": [...]}. Your agent may too: it only ever takes what you approved."""
     refused = _not_a_pane(request)
     if refused:
         return refused
@@ -4473,14 +4474,16 @@ async def cloud_hand_over(request: Request):
     server = _cloud_server()
     if server is None:
         return _refuse("Set up the cloud sender first, under Set up, Send while this PC is off.")
-    if _cloud_lock.locked():
-        return _refuse("It's already talking to the cloud sender. Try again in a moment.")
+    ids = (await _json_body(request)).get("ids")
+    if ids is not None and not (isinstance(ids, list) and all(isinstance(i, str) for i in ids)):
+        return _refuse("ids is a list of email ids.", 400)
     state = _state()
     await state.init_db()
     async with _cloud_lock:
         try:
             return {"success": True, **await cloud_send.hand_over(
-                _cloud_sender(state), server, by="agent" if _who(request) == "agent" else "user")}
+                _cloud_sender(state), server, by="agent" if _who(request) == "agent" else "user",
+                only=None if ids is None else set(ids))}
         except cloud_send.CloudError as e:
             return _refuse(str(e))
 

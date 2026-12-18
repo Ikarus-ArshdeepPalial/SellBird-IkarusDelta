@@ -300,9 +300,10 @@ def _last_moment(at: datetime, zone: str, window) -> datetime:
     return max(end, at + timedelta(minutes=5))
 
 
-async def hand_over(sender, server: Server, transport=None, by: str = "user") -> dict:
+async def hand_over(sender, server: Server, transport=None, by: str = "user",
+                    only: set[str] | None = None) -> dict:
     """Give the server every approved first email that may go in the next
-    AHEAD. Returns {"handed", "first", "last", "left": {why: how many}}.
+    AHEAD, or just those in ``only``. Returns {"handed", "first", "last", "left": {why: how many}}.
     Raises CloudError when nothing could be handed over at all."""
     state, config = sender.state, sender.config
     if await state.get_setting(PAUSED_KEY):
@@ -333,6 +334,8 @@ async def hand_over(sender, server: Server, transport=None, by: str = "user") ->
         left[why] = left.get(why, 0) + 1
 
     for item in await state.get_outbox(status="approved", kind="sequence", limit=1000):
+        if only is not None and item["id"] not in only:
+            continue
         if int(item["step"] or 1) > 1:
             leave("follow-ups wait until this computer is on")
             continue
