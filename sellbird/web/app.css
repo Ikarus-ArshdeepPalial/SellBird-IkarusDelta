@@ -2542,14 +2542,14 @@ th.cc-act, td.cc-act { white-space: nowrap; }
 .person-access select { width: auto; }
 .access-add { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: flex-end; margin-bottom: var(--sp-4); }
 .access-add .form-group { margin: 0; }
-.access-send { margin-left: auto; font-size: var(--fs-ui); font-weight: 400; color: var(--text-2); overflow-wrap: anywhere; user-select: text; }
-.access-send .btn { margin: -6px 0 -6px var(--sp-2); }
+.access-send { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--sp-2); font-size: var(--fs-ui); font-weight: 400; overflow-wrap: anywhere; }
+.access-send .btn { margin: -6px 0; }
 .access-send b { color: var(--text); font-weight: 500; user-select: all; }
 .access-dev > summary { display: flex; align-items: center; gap: var(--sp-2); padding: 14px var(--sp-5, 20px); font-weight: 600; }
 .access-dev > summary .tag { margin-left: auto; }
 .access-dev .pad > .muted { margin-bottom: var(--sp-4); }
 .access-add .btn { margin-bottom: 6px; }
-@container app (max-width: 700px) { #me-badge { display: none; } }
+@container app (max-width: 700px) { #me-badge { display: none; } .access-send .btn { margin: 0; } }
 .access-add .form-group:has(input) { flex: 1 1 14rem; }
 
 /* One person: emails and replies, each with its own tracking beside it */
