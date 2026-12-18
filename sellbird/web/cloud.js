@@ -32,7 +32,7 @@ async function cloudOpen() {
   }
   cloudShow('<p class="dlg-text">Your approved emails go to your own Cloudflare server, which sends them from your Gmail at their time. Then you can turn this computer off.</p>' +
     '<p class="dlg-text">From: <b>' + ready.map(i => escHtml(i.address)).join(', ') + '</b></p>' +
-    '<p class="dlg-text">Your send hours and daily limits still apply. If there are too many for today, the rest go over the next 3 days. A follow-up only goes if nobody has written back.</p>' +
+    '<p class="dlg-text">Your send hours and daily limits still apply. If there are too many for today, the rest go over the next 7 days. A follow-up only goes if nobody has written back.</p>' +
     '<div class="form-actions dlg-actions"><button type="button" class="btn btn-primary btn-sm" id="cloud-go" onclick="cloudHandOver()">Hand over</button>' +
     '<button type="button" class="btn btn-ghost btn-sm" onclick="closeInboxDialog()">Cancel</button></div>');
 }
@@ -112,7 +112,7 @@ async function cloudConnect(n) {
 
 async function cloudHandOver() {
   const go = document.getElementById('cloud-go');
-  go.disabled = true; go.textContent = 'Handing over…';
+  go.disabled = true; go.textContent = 'Handing over… this can take a minute';
   const r = await cloudPost('hand-over', {}, 'Couldn\'t hand them over.');
   loadOutbox();
   if (!r) { if (go.isConnected) { go.disabled = false; go.textContent = 'Hand over'; } return; }
@@ -161,7 +161,7 @@ async function cloudApproved(id) {
 
 // Approve all, with the box ticked: everything just approved goes too.
 async function cloudApprovedAll(ids) {
-  cloudShow('<p class="dlg-text">Approved. Handing over ' + ids.length + (ids.length === 1 ? ' email…' : ' emails…') + '</p>');
+  cloudShow('<p class="dlg-text">Approved. Handing over ' + ids.length + (ids.length === 1 ? ' email…' : ' emails… With many, this can take a minute.') + '</p>');
   const r = await api('/api/cloud/hand-over', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ids})});
   if (r && r.success) { cloudResult(r); return; }
   cloudShow('<p class="dlg-text"><b>Approved, but they need this PC on.</b> ' + escHtml(failMsg(r, 'The cloud sender didn\'t answer.')) + '</p>' +

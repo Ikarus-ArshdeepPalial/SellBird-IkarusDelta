@@ -59,7 +59,7 @@ how many went and when they go. Then the computer can be turned off.
 - **Take back** one email or all of them any time Sellbird is open. **Pause all sending** holds
   these too.
 - Times follow the same rules as always: send windows, daily limits per inbox, and a gap
-  between emails. Up to three days ahead.
+  between emails. Up to seven days ahead.
 - An email that can't go inside its window comes back to Sellbird and waits there.
 - If it isn't clear whether an email went out, it's never sent again by itself. It shows under
   Didn't send.

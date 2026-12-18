@@ -499,3 +499,24 @@ def test_asking_for_money_is_held(body):
 def test_price_and_payment_terms_pass():
     assert autopilot_review("hi", "It's $199 a month, payment terms net 30, cancel any time.",
                             _cfg_phones()) == []
+
+
+def test_approve_all_takes_only_the_emails_on_the_page(client):
+    import asyncio
+    import sqlite3
+    asyncio.run(StateManager(str(client.db_path)).init_db())
+    with sqlite3.connect(client.db_path) as db:
+        for oid, err in (("o1", ""), ("o2", ""), ("o3", ""), ("held", "held for your review: links to evil.example")):
+            db.execute("INSERT INTO outbox (id, prospect_id, kind, step, to_email, subject, body, status, error) "
+                       "VALUES (?, 'p1', 'sequence', 1, 'a@x.test', 's', 'b', 'pending_review', ?)", (oid, err))
+    db.close()
+
+    def now():
+        with sqlite3.connect(client.db_path) as db:
+            rows = dict(db.execute("SELECT id, status FROM outbox"))
+        db.close()
+        return sorted(k for k, v in rows.items() if v == "approved")
+    assert client.post("/api/outbox/approve-all", json={"ids": []}).json()["approved"] == 0 and now() == []
+    r = client.post("/api/outbox/approve-all", json={"ids": ["o1", "o2", "held"]}).json()
+    assert (r["approved"], r["cold_ids"]) == (2, ["o1", "o2"]) and now() == ["o1", "o2"]
+    assert client.post("/api/outbox/approve-all", json={"ids": "o3"}).status_code == 400 and now() == ["o1", "o2"]

@@ -54,9 +54,9 @@ PROBLEM_KEY = "cloud_problem"
 # hand_wanted tries them again while Sellbird is open.
 WANTED_KEY = "cloud_wanted"
 WAITS = "wait for the email before them to go out"
-TOO_FAR = "are due later than the next 3 days"
+TOO_FAR = "are due later than the next 7 days"
 CHECK_SLACK = timedelta(minutes=10)
-AHEAD = timedelta(hours=72)         # how far ahead emails are handed over
+AHEAD = timedelta(days=7)           # how far ahead emails are handed over
 LEAD = timedelta(minutes=3)
 GAP_MINUTES = (5, 12)               # between two emails from one inbox
 LATE = timedelta(hours=6)           # how late one may still go, inside its window
@@ -245,6 +245,14 @@ def _window(config) -> SendWindowConfig:
     return SendWindowConfig(start=start, end=end, weekdays_only=False, recipient_timezone=False)
 
 
+class _NoRoom:
+    """Stands in for an inbox that isn't there, so the closer look says why."""
+    id, cap = "?", 1
+
+
+_NO_ROOM = _NoRoom()
+
+
 class _Slots:
     """Times for each inbox: inside the window, apart, under the daily limits."""
 
@@ -272,6 +280,11 @@ class _Slots:
         day = self._day(at)
         self.used[box, day] = self.used.get((box, day), 0) + 1
         self.total[day] = self.total.get(day, 0) + 1
+
+    def full(self, inbox) -> bool:
+        """Whether this inbox has no room left on any day of AHEAD."""
+        days = [self._day(_now() + timedelta(days=n)) for n in range(AHEAD.days + 1)]
+        return all(self.used.get((inbox.id, d), 0) >= inbox.cap or self.total.get(d, 0) >= self.max_daily for d in days)
 
     def take(self, inbox, earliest: datetime, zone: str, window) -> datetime | None:
         """The first time that fits, or None when there's none within AHEAD."""
@@ -341,12 +354,19 @@ async def hand_over(sender, server: Server, transport=None, by: str = "user",
     times: list[datetime] = []
     wanted = await _wanted(state)
     later = 0
+    not_due = await state.follow_ups_not_due()
 
     def leave(why: str) -> None:
         left[why] = left.get(why, 0) + 1
 
-    for item in await state.get_outbox(status="approved", kind="sequence", limit=1000):
+    for item in await state.get_outbox(status="approved", kind="sequence", limit=20000):
         if only is not None and item["id"] not in only:
+            continue
+        # Said without a closer look: with hundreds approved, that takes minutes.
+        if item["id"] in not_due or slots.full(inboxes.get(item["mailbox_id"] or "") or _NO_ROOM):
+            leave(WAITS if item["id"] in not_due else TOO_FAR)
+            wanted.add(item["id"])
+            later += 1
             continue
         if item["cloud_ref"]:
             leave("still being taken back")
@@ -387,15 +407,11 @@ async def hand_wanted(make_sender, state, server: Server, transport=None) -> int
     wanted = await _wanted(state)
     if not wanted or await state.get_setting(PAUSED_KEY):
         return 0
-    can, keep = set(), set()
-    for item_id in wanted:
-        item = await state.get_outbox_item(item_id)
-        if not item or item["status"] != "approved":
-            continue        # sent, cancelled or changed since: no longer wanted
-        keep.add(item_id)
-        prev = await state.get_previous_step(item) if int(item["step"] or 1) > 1 else None
-        if (prev is None or prev["status"] == "sent") and (item["send_at"] or "") <= (_now() + AHEAD).isoformat():
-            can.add(item_id)
+    # Sent, cancelled or changed since: no longer wanted.
+    rows = [r for r in await state.get_outbox(status="approved", kind="sequence", limit=20000) if r["id"] in wanted]
+    keep, not_due = {r["id"] for r in rows}, await state.follow_ups_not_due()
+    soon = (_now() + AHEAD).isoformat()
+    can = {r["id"] for r in rows if r["id"] not in not_due and (r["send_at"] or "") <= soon}
     if keep != wanted:
         await state.set_setting(WANTED_KEY, json.dumps(sorted(keep)) if keep else "")
     return (await hand_over(make_sender(), server, transport, only=can))["handed"] if can else 0

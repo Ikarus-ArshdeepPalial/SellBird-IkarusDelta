@@ -1014,7 +1014,7 @@ async function apvEmail_(id, action) {
 }
 
 async function apvApproveAllEmails() {
-  const res = await apvPost_('/api/outbox/approve-all');
+  const res = await apvPost_('/api/outbox/approve-all', {ids: _approvals.emails.filter(e => !e.held).map(e => e.id)});
   const held = res && res.held ? ' ' + res.held + ' held for a look stay below: approve those one by one.' : '';
   await apvDone(res, 'Approved ' + ((res && res.approved) || 0) + '.' + held);
 }
@@ -2656,7 +2656,7 @@ async function loadOutbox() {
   // Each group is a panel: a title, its count, one action.
   const table = (title, rows, cols, action, filter) => {
     if (!rows || (!rows.length && !filter)) return '';
-    let h = '<section class="sec"><h2>' + title + ' <span class="h-right"><span class="count">' + (filter ? filter.n : rows.length) + '</span>' + (action || '') + '</span></h2>' + (filter ? filter.bar : '');
+    let h = '<section class="sec"><h2>' + title + ' <span class="h-right"><span class="count">' + (filter ? filter.n : rows.total > rows.length ? 'the first ' + rows.length + ' of ' + rows.total : rows.length) + '</span>' + (action || '') + '</span></h2>' + (filter ? filter.bar : '');
     if (!rows.length) return h + '<p class="muted">None.</p></section>';
     h += '<div class="table-scroll flat"><table class="nowrap clip"><thead><tr>' +
       cols.map(c => '<th>' + c[0] + '</th>').join('') + '</tr></thead><tbody>';
@@ -2678,6 +2678,7 @@ async function loadOutbox() {
       '" onclick="sentFilter(\'' + f[0] + '\')">' + f[1] + ' <b>' + (sc[f[0]] || 0) + '</b></button>').join('') + '</div>'} : null;
 
   const mine = data.by_you || [], cloud = data.cloud || [];
+  if (data.approved) data.approved.total = data.approved_total || 0;
   list.innerHTML = '<div class="secs one">' +
     table('Approved and scheduled', data.approved, [
       ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Step', r => r.step], ['Subject', r => r.subject],
@@ -3299,7 +3300,7 @@ function renderDesk(items) {
       ? ' <span class="hint" style="margin-left:0">the first ' + items.length + ' of ' + _desk.total + '</span>' : '') +
     ' <span class="h-right">' + onlyYou() +
       (free && !_desk.paused ? cloudTick(_desk.items.find(cloudCan)) + '<button class="btn btn-primary btn-sm" onclick="outboxApproveAll()" ' +
-        'title="Emails Sellbird held are left for you to approve one by one">Approve all ' + free + '</button>' : '') +
+        'title="Emails Sellbird held are left for you to approve one by one">' + approveAllWords(free) + '</button>' : '') +
     '</span></h2><div class="drafts">' + items.map(renderDraft).join('') + '</div>' +
     '<p class="w-f" style="margin:0;padding:10px 20px 12px;border-top:1px solid var(--line)">Keys: <kbd>J</kbd> <kbd>K</kbd> move, ' +
       '<kbd>A</kbd> approve, <kbd>E</kbd> edit, <kbd>R</kbd> skip.</p></section>';
@@ -3310,10 +3311,10 @@ function paintDesk() {
   if (el && _desk.items.length) el.innerHTML = renderDesk(_desk.items);
 }
 
-// How many Approve all would approve: every one waiting, less those Sellbird held.
+// How many Approve all would approve: the ones on the page, less those Sellbird held.
+function approveAllWords(n) { return (_desk.total > _desk.items.length ? 'Approve these ' : 'Approve all ') + n; }
 function approvable() {
-  const shown = _desk.items.length - _desk.items.filter(p => heldReason(p)).length;
-  return Math.max(shown, (_desk.total || 0) - _desk.items.filter(p => heldReason(p)).length);
+  return _desk.items.filter(p => !heldReason(p)).length;
 }
 
 // Open or close one draft in place. A second click mid-way reverses it:
@@ -3464,7 +3465,7 @@ function outboxCounts(pending) {
   outboxAnswer(pending);
   const approveAll = document.querySelector('#outbox-desk .sec > h2 .btn-primary');
   const free = approvable();
-  if (approveAll) { if (free) approveAll.textContent = 'Approve all ' + free; else approveAll.remove(); }
+  if (approveAll) { if (free) approveAll.textContent = approveAllWords(free); else approveAll.remove(); }
 }
 
 function outboxAnswer(pending) {
@@ -3477,7 +3478,8 @@ function outboxAnswer(pending) {
 
 async function outboxApproveAll() {
   if (deskBusy()) return;
-  const data = await api('/api/outbox/approve-all', {method: 'POST'});
+  const ids = _desk.items.filter(p => !heldReason(p)).map(p => p.id);
+  const data = await api('/api/outbox/approve-all', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ids})});
   if (data && data.success) showToast('Approved ' + data.approved + ' email(s).' + (data.held
     ? ' ' + data.held + ' Sellbird held ' + (data.held === 1 ? 'is' : 'are') + ' left for you to read and approve one by one.'
     : ''), 'success');

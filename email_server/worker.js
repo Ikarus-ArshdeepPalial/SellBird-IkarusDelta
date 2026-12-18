@@ -28,11 +28,11 @@ const REF_OK = /^[A-Za-z0-9_-]{16,64}$/;
 const SCOPE = 'https://www.googleapis.com/auth/gmail.send';
 const SEE_WHO = 'https://www.googleapis.com/auth/gmail.metadata';   // headers only: no subject is kept, no text can be read
 const GMAIL = 'https://gmail.googleapis.com/gmail/v1/users/me';
-const PAGES = 4, PAGE = 50;       // how much new mail a reply check looks through
+const PAGES = 8, PAGE = 50;       // how much new mail a reply check looks through
 const SECRET_MIN = 32;
 const MAX_MESSAGE = 1800000;      // D1 keeps at most 2 MB in a row
 const GAP_SECONDS = 180;          // between two emails from one inbox, however late they run
-const PER_RUN = 4;                // a free Worker may make 50 requests a run; a follow-up takes up to 11
+const PER_RUN = 2;                // a free Worker may make 50 requests a run; a follow-up takes up to 19
 const STUCK_SECONDS = 10 * 60;    // a send cut off this long ago may have gone out
 const TRY_LATER_SECONDS = 30 * 60;
 const CHECK_AGAIN_SECONDS = 10 * 60;
