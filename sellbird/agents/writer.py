@@ -421,7 +421,7 @@ class Writer:
             company = await self.state.get_company(prospect.company_id) if prospect.company_id else None
         except Exception:
             company = None
-        return bool(company and company.signals)
+        return bool(company and (company.signals or company.notes))
 
     async def _count_failed_attempt(self, batch_name: str, prospects: list):
         """Count one unusable sequence against each prospect in the batch.
@@ -598,6 +598,8 @@ class Writer:
                 facts.append(f"- Location: {company.location}")
             if company.description:
                 facts.append(f"- What the company says about itself: {company.description}")
+            if company.notes:
+                facts.append(f"- The sender's own note about them (background: use what helps, never quote it): {company.notes}")
             if company.tech_stack:
                 facts.append(f"- Tools detected on their website: {', '.join(company.tech_stack[:6])}")
             for signal in company.signals[:3]:

@@ -126,6 +126,8 @@ def _apply(data: dict, key: str, value) -> None:
         if on and not url:
             raise LimitError("add your tracking server's address to turn tracking on")
         email()["tracking"] = {"enabled": on, "url": url}
+        if on and _flag(value.get("clicks", False)):
+            email()["tracking"]["clicks"] = True
     elif key == "reply_to_inbound":
         _section(data, "texting")["reply_to_inbound"] = _flag(value)
     else:

@@ -62,7 +62,8 @@
     <p class="lede" id="lock-reason" role="alert"></p>
     <p class="lede">Open the link that <code>sellbird dashboard</code> printed in your terminal,
       or run <code>sellbird dashboard --url</code> to print it again. You can also paste the
-      token from <code>data/dashboard-token</code>:</p>
+      token from <code>data/dashboard-token</code>. If someone gave you access, open the link they
+      sent you, or ask them for a new one:</p>
     <form onsubmit="unlockWithToken(event)" class="form-row">
       <div class="form-group" style="margin-bottom:0">
         <label class="form-label" for="lock-token">Dashboard token</label>
@@ -83,7 +84,9 @@
     <span class="status-dot stopped" id="header-dot"></span>
     <span id="header-status-text">Checking…</span>
   </button>
+  <span class="tag" id="me-badge" hidden></span>
   <button type="button" class="jobchip" id="job-chip" hidden onclick="goTab('discover')" title="A job is running. Open Find businesses"></button>
+  <button type="button" class="jobchip" id="update-chip" hidden onclick="updateOpen()"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Update Sellbird</button>
   <button type="button" class="agentchip not-connected" id="agent-chip" onclick="goTab('agent')" aria-label="Your agent. Open its settings"><span class="dot-live" aria-hidden="true"></span><span class="lbl">Your agent</span></button>
   <div class="brand-tools">
     <button type="button" class="tool-btn" onclick="goTab('guide')" title="What to say to your agent" aria-label="What to say to your agent"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg></button>
@@ -430,7 +433,9 @@
 <!-- Companies -->
 <div id="companies" class="section">
   <div class="section-head"><div><h1 tabindex="-1">Companies</h1><p>Organizations Sellbird has researched, best fit first. Open one to see its people.</p></div>
-    <div><button class="btn btn-secondary btn-sm" onclick="downloadCsv('/api/export/companies.csv', 'company-register.csv', this)"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Export register</button></div></div>
+    <div class="page-actions"><button class="btn btn-primary btn-sm" onclick="toggleCompanyForm()"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Add company</button>
+      <button class="btn btn-secondary btn-sm" onclick="downloadCsv('/api/export/companies.csv', 'company-register.csv', this)"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Export register</button></div></div>
+  <div id="company-form" class="contact-form" hidden></div>
   <div id="companies-tools" hidden></div>
   <div id="companies-list"></div>
 </div>
@@ -697,7 +702,21 @@
       <h2>Recent logs <button class="btn btn-ghost btn-sm" onclick="loadLogs()" style="margin-left:auto"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button></h2>
       <div class="log-viewer" id="log-viewer">No logs yet. Start Sellbird to see activity.</div>
     </div>
-    <div class="card clear-card" id="clear-data-card"></div>
+  </div>
+</div>
+
+<!-- People with access: teammates with their own link (access.js) -->
+<div id="access" class="section">
+  <div class="section-head"><div><h1 tabindex="-1">People with access</h1><p>Give a teammate their own link, and take it back any time.</p></div></div>
+  <div id="access-body" class="secs one"><span class="skel"></span><span class="skel"></span></div>
+</div>
+
+<!-- App settings: updates, and deleting the data -->
+<div id="appsettings" class="section">
+  <div class="section-head"><div><h1 tabindex="-1">App settings</h1><p>Keep Sellbird up to date, and clear what it has collected.</p></div></div>
+  <div class="app-settings">
+    <div class="card" id="update-card"></div>
+    <div class="card danger-card" id="clear-data-card"></div>
   </div>
 </div>
 
@@ -828,6 +847,7 @@
 </div>
 
 <script src="/static/editor.js"></script>
+<script src="/static/access.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

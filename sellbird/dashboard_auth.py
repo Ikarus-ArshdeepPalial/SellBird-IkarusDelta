@@ -31,6 +31,10 @@ every request passes, in order:
    ``/api/approve/`` routes, only on a request with no token: a browser the
    person marked as theirs gets principal ``"approver"`` there and nowhere
    else (``sellbird/approvals.py``).
+   Teammates the owner added have tokens of their own
+   (``sellbird/people_access.py``). Full access is principal ``"user"`` with
+   ``request.state.person`` set; view only is principal ``"member"``, refused
+   here for everything but the reads in ``MEMBER_ROUTES``.
 5. Mutations with a body must be ``application/json``.
 
 Each token is created once in its own file, ``data/dashboard-token`` or
@@ -53,6 +57,7 @@ import errno
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -60,6 +65,10 @@ import stat
 import threading
 import time
 from pathlib import Path
+
+from sellbird import people_access
+
+logger = logging.getLogger("sellbird.dashboard")
 
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43,128}")
 _PORT_RE = re.compile(r":[0-9]{1,5}")
@@ -461,13 +470,16 @@ class DashboardGuard:
     request, and the security headers to every response."""
 
     def __init__(self, app, store: TokenStore, agent_store: TokenStore | None = None,
-                 panes: PaneSessions | None = None, approvers=None):
+                 panes: PaneSessions | None = None, approvers=None, people=None, record_person=None):
         self.app = app
         self.store = store
         self.agent_store = agent_store
         self.panes = panes
         # sellbird.approvals.ApproverDevices: browsers the person marked as theirs.
         self.approvers = approvers
+        # sellbird.people_access.People, and what notes a change one of them made.
+        self.people = people
+        self.record_person = record_person
 
     def _same_tokens_message(self) -> str:
         return (f"The agent token ({self.agent_store.path}) is the same as the dashboard "
@@ -561,6 +573,7 @@ class DashboardGuard:
         # 3. Token (fail closed when it can't be loaded). The user's token is
         # checked first, so the UI never loads (or creates) the agent's.
         authorization = headers.get("authorization", [])
+        person = None
         try:
             token = self.store.get()
         except TokenError as e:
@@ -592,6 +605,10 @@ class DashboardGuard:
             # session in that pane, signed out with the agent switch.
             if principal is None and self.panes is not None and self.panes.check(authorization):
                 principal = "pane"
+            if principal is None and self.people is not None and authorization:
+                person = self.people.check(authorization)
+                if person is not None:
+                    principal = "user" if person["role"] == "head" else "member"
             # A remembered browser, and only on the approval routes: its cookie
             # opens nothing else. Never with a token (that request is someone
             # else's), and the cookie is SameSite=Strict on top of the
@@ -606,6 +623,9 @@ class DashboardGuard:
                                   "Open the link printed by 'sellbird dashboard' to unlock.",
                                   extra=[(b"www-authenticate", b'Bearer realm="sellbird"')])
         scope.setdefault("state", {})["principal"] = principal
+        scope["state"]["person"] = person
+        if principal == "member" and not people_access.member_may(method, path):
+            return await deny(403, "view_only", "You have view-only access, so you can't do this.")
 
         # 4. Mutations carry JSON or nothing.
         if method in _UNSAFE_METHODS:
@@ -615,4 +635,22 @@ class DashboardGuard:
                 return await deny(415, "unsupported_media_type",
                                   "Request bodies must be application/json.")
 
-        return await self.app(scope, receive, send_secured)
+        if person is None:
+            return await self.app(scope, receive, send_secured)
+        # Someone the owner added: what they change is logged under their name,
+        # by the route itself or, when it logs nothing, here.
+        seen = {"status": 500}
+
+        async def send_watched(message):
+            if message["type"] == "http.response.start":
+                seen["status"] = message["status"]
+            await send_secured(message)
+
+        with people_access.acting(person) as who:
+            await self.app(scope, receive, send_watched)
+            words = people_access.words_for(method, path)
+            if words and seen["status"] < 400 and not who["logged"] and self.record_person is not None:
+                try:
+                    await self.record_person(words)
+                except Exception:
+                    logger.warning("Couldn't log what a person did", exc_info=True)

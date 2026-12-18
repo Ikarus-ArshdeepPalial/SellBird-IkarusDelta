@@ -131,6 +131,10 @@ def cmd_setup(args):
 
 def cmd_run(args):
     """Start Sellbird's heartbeat loop."""
+    from sellbird import updater
+    if updater.blocks_start():
+        print("\n  Sellbird is updating. It starts again by itself when it's done.\n")
+        sys.exit(1)
     from sellbird.main import main
 
     main()

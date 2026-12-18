@@ -11,6 +11,7 @@ Native flow:
 """
 
 import asyncio
+import json
 import logging
 import random
 import re
@@ -22,7 +23,7 @@ from sellbird.config import (
     SellbirdConfig, EnvConfig, cold_daily_cap, compliance_footer_lines, compliance_notice,
     compliance_of, live_do_not_contact, operator_timezone, send_window_of,
 )
-from sellbird import extensions, tracking
+from sellbird import extensions, tracking, updater
 from sellbird.gate import autopilot_review, do_not_contact_match, pre_send_check
 from sellbird.send_hooks import NO_HEADERS_HOLD, SendCheck, SendHookError, extra_headers, first_verdict
 from sellbird.send_window import in_window, next_send_time, recipient_country, recipient_zone
@@ -1190,6 +1191,9 @@ class Sender:
                                    "no postal address is set, and US law requires one.")
                     continue
 
+            if updater.in_progress():
+                logger.info("Sender: Sellbird is updating, the rest go after it.")
+                break
             # Claim it. A reply, bounce, hand send or rejection may have
             # cancelled it since the queue was read; then it stays cancelled.
             if not await self.state.claim_outbox_item(item["id"]):
@@ -1226,6 +1230,9 @@ class Sender:
             if tracking.is_on(self.config):
                 track_id = tracking.new_track_id()
                 extra["pixel_url"] = tracking.pixel_url(self.config, track_id)
+            links = None
+            if track_id and await tracking.clicks_ready(self.state, self.config, self.env):
+                extra["track_link"] = links = tracking.Links(self.config, self.env, track_id)
             subject, thread_ref, in_reply_to = await self._follow_up_thread(
                 item, provider, inbox.id if inbox is not None else "")
             try:
@@ -1275,7 +1282,7 @@ class Sender:
             note = {"error": ""} if (item.get("error") or "").startswith(MOVED_BACK_PREFIXES) else {}
             await self.state.update_outbox_item(
                 item["id"], status="sent", sent_at=now_iso, body=body, subject=subject,
-                track_id=track_id,
+                track_id=track_id, track_links=json.dumps(links.urls) if links and links.urls else "",
                 message_id=result.message_id, thread_ref=result.thread_ref, **note,
                 **note_inbox,
             )
