@@ -72,6 +72,8 @@ def _apply(data: dict, key: str, value) -> None:
         email()["max_daily_sends"] = _whole(value, 1, 2000, "Emails a day")
     elif key == "per_inbox_daily_cap":
         email()["per_inbox_daily_cap"] = _whole(value, 1, 500, "Per inbox, a day")
+    elif key == "cloud_days_ahead":
+        email()["cloud_days_ahead"] = _whole(value, 1, 14, "Days ahead")
     elif key == "max_bounce_rate":
         email()["max_bounce_rate"] = _whole(value, 1, 20, "The bounce limit (in %)") / 100
     elif key == "send_to_risky":
@@ -136,7 +138,7 @@ def _apply(data: dict, key: str, value) -> None:
 
 EDITABLE = ("max_daily_sends", "per_inbox_daily_cap", "max_bounce_rate", "send_to_risky",
             "send_window", "quiet_hours", "follow_ups", "text_quiet_hours", "reply_to_inbound",
-            "track_opens")
+            "track_opens", "cloud_days_ahead")
 
 
 def save_limit(config_file: Path, key: str, value) -> None:

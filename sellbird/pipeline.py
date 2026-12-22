@@ -65,13 +65,17 @@ async def _more_sources(state, config, queries, first, also, max_spend, max_new,
     """After the first source, try the next allowed ones while there is room
     under the day's new-company limit and the money left. Each gets what the
     ones before left over, so the limits hold across all of them; a paid
-    source whose estimate is over what's left refuses itself. Returns one
-    report for the whole search, with what each source found."""
+    source whose estimate is over what's left refuses itself. An entry of
+    ``also`` is a source, or (source, its own queries). Returns one report
+    for the whole search, with what each source found."""
     from sellbird.collectors.discover import run_discovery
     total = first.as_dict()
     sources = [{"provider": first.provider, "new_companies": first.new_companies,
                 "cost": round(first.actual_cost, 4), "stopped": first.stopped}]
     for provider in also:
+        own = queries
+        if isinstance(provider, (tuple, list)):
+            provider, own = provider
         if total.get("stopped") in ("stopped by you", "paused"):
             break
         spent = sum(s["cost"] for s in sources)
@@ -81,7 +85,7 @@ async def _more_sources(state, config, queries, first, also, max_spend, max_new,
         if spent >= max_spend and max_spend > 0:
             break
         more = await run_discovery(
-            state, config, provider, queries or None,
+            state, config, provider, own or None,
             max_spend=max(0.0, max_spend - spent),
             max_new_companies=None if max_new is None else max_new - new,
             started_by=started_by)

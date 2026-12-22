@@ -323,7 +323,7 @@ async def test_times_keep_the_window_the_limits_and_a_gap(state, worker):  # noq
     assert min(b - a for a, b in zip(times, times[1:])) >= timedelta(minutes=5)
     days = [t.replace(tzinfo=timezone.utc).astimezone().date() for t in times]
     assert max(days.count(d) for d in days) <= 4
-    assert times[-1] <= cloud_send._now() + cloud_send.AHEAD + timedelta(minutes=1)
+    assert times[-1] <= cloud_send._now() + timedelta(days=cloud_send.days_ahead(cfg)) + timedelta(minutes=1)
 
 
 @pytest.mark.asyncio
@@ -568,8 +568,22 @@ async def test_a_follow_up_after_the_weekend_goes_over_now_and_one_further_off_l
     two = await second(state, pid)
     await state.update_outbox_item(two["id"], send_at=(cloud_send._now() + timedelta(days=9)).isoformat())
     r = await cloud_send.hand_over(sender, worker.server)
-    assert (r["handed"], r["left"], r["later"]) == (0, {cloud_send.TOO_FAR: 1}, 1)
+    assert (r["handed"], r["left"], r["later"]) == (0, {cloud_send.too_far(sender.config): 1}, 1)
     await state.update_outbox_item(two["id"], send_at=(cloud_send._now() + timedelta(days=3, hours=2)).isoformat())
+    assert await cloud_send.hand_wanted(lambda: sender, state, worker.server) == 1
+
+
+@pytest.mark.asyncio
+async def test_how_far_ahead_follows_the_limit(state, worker, monkeypatch):  # noqa: F811
+    pid, sender, _ = await after_the_first(state, worker)
+    two = await second(state, pid)
+    await state.update_outbox_item(two["id"], send_at=(cloud_send._now() + timedelta(days=9)).isoformat())
+    email = type(sender.config.channels.email) if not isinstance(sender.config.channels.email, type) else sender.config.channels.email
+    monkeypatch.setattr(email, "cloud_days_ahead", 1, raising=False)
+    r = await cloud_send.hand_over(sender, worker.server)
+    assert (r["handed"], r["left"]) == (0, {"are due more than 1 day ahead": 1})
+    assert await cloud_send.hand_wanted(lambda: sender, state, worker.server) == 0
+    monkeypatch.setattr(email, "cloud_days_ahead", 14, raising=False)      # raised: it goes by itself
     assert await cloud_send.hand_wanted(lambda: sender, state, worker.server) == 1
 
 

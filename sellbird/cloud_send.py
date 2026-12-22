@@ -54,9 +54,7 @@ PROBLEM_KEY = "cloud_problem"
 # hand_wanted tries them again while Sellbird is open.
 WANTED_KEY = "cloud_wanted"
 WAITS = "wait for the email before them to go out"
-TOO_FAR = "are due later than the next 7 days"
 CHECK_SLACK = timedelta(minutes=10)
-AHEAD = timedelta(days=7)           # how far ahead emails are handed over
 LEAD = timedelta(minutes=3)
 GAP_MINUTES = (5, 12)               # between two emails from one inbox
 LATE = timedelta(hours=6)           # how late one may still go, inside its window
@@ -253,11 +251,22 @@ class _NoRoom:
 _NO_ROOM = _NoRoom()
 
 
+def days_ahead(config) -> int:
+    """How far ahead emails are handed over (Set up, Limits and rules)."""
+    return getattr(config.channels.email, "cloud_days_ahead", 7)
+
+
+def too_far(config) -> str:
+    n = days_ahead(config)
+    return f"are due more than {n} day{'' if n == 1 else 's'} ahead"
+
+
 class _Slots:
     """Times for each inbox: inside the window, apart, under the daily limits."""
 
     def __init__(self, config, inboxes, rows, sent_today: int):
         self.max_daily = config.channels.email.max_daily_sends
+        self.days = days_ahead(config)
         self.taken: dict[str, list[datetime]] = {}
         self.used: dict[tuple[str, object], int] = {}
         self.total: dict[object, int] = {}
@@ -282,13 +291,13 @@ class _Slots:
         self.total[day] = self.total.get(day, 0) + 1
 
     def full(self, inbox) -> bool:
-        """Whether this inbox has no room left on any day of AHEAD."""
-        days = [self._day(_now() + timedelta(days=n)) for n in range(AHEAD.days + 1)]
+        """Whether this inbox has no room left on any of those days."""
+        days = [self._day(_now() + timedelta(days=n)) for n in range(self.days + 1)]
         return all(self.used.get((inbox.id, d), 0) >= inbox.cap or self.total.get(d, 0) >= self.max_daily for d in days)
 
     def take(self, inbox, earliest: datetime, zone: str, window) -> datetime | None:
-        """The first time that fits, or None when there's none within AHEAD."""
-        at, last = max(earliest, _now() + LEAD), _now() + AHEAD
+        """The first time that fits, or None when there's none within days_ahead."""
+        at, last = max(earliest, _now() + LEAD), _now() + timedelta(days=self.days)
         taken = self.taken.setdefault(inbox.id, [])
         while at <= last:
             if not in_window(at, zone, window):
@@ -325,7 +334,7 @@ def _last_moment(at: datetime, zone: str, window) -> datetime:
 async def hand_over(sender, server: Server, transport=None, by: str = "user",
                     only: set[str] | None = None) -> dict:
     """Give the server every approved sequence email that may go in the next
-    AHEAD, or just those in ``only``. Returns {"handed", "first", "last",
+    days_ahead, or just those in ``only``. Returns {"handed", "first", "last",
     "left": {why: how many}, "later": how many go over by themselves once they can}.
     Raises CloudError when nothing could be handed over at all."""
     state, config = sender.state, sender.config
@@ -355,6 +364,7 @@ async def hand_over(sender, server: Server, transport=None, by: str = "user",
     wanted = await _wanted(state)
     later = 0
     not_due = await state.follow_ups_not_due()
+    far = too_far(config)
 
     def leave(why: str) -> None:
         left[why] = left.get(why, 0) + 1
@@ -364,7 +374,7 @@ async def hand_over(sender, server: Server, transport=None, by: str = "user",
             continue
         # Said without a closer look: with hundreds approved, that takes minutes.
         if item["id"] in not_due or slots.full(inboxes.get(item["mailbox_id"] or "") or _NO_ROOM):
-            leave(WAITS if item["id"] in not_due else TOO_FAR)
+            leave(WAITS if item["id"] in not_due else far)
             wanted.add(item["id"])
             later += 1
             continue
@@ -376,7 +386,7 @@ async def hand_over(sender, server: Server, transport=None, by: str = "user",
             times.append(outcome)
         else:
             leave(outcome)
-        if outcome in (WAITS, TOO_FAR):
+        if outcome in (WAITS, far):
             wanted.add(item["id"])
             later += 1
         else:
@@ -410,11 +420,12 @@ async def hand_wanted(make_sender, state, server: Server, transport=None) -> int
     # Sent, cancelled or changed since: no longer wanted.
     rows = [r for r in await state.get_outbox(status="approved", kind="sequence", limit=20000) if r["id"] in wanted]
     keep, not_due = {r["id"] for r in rows}, await state.follow_ups_not_due()
-    soon = (_now() + AHEAD).isoformat()
+    sender = make_sender()
+    soon = (_now() + timedelta(days=days_ahead(sender.config))).isoformat()
     can = {r["id"] for r in rows if r["id"] not in not_due and (r["send_at"] or "") <= soon}
     if keep != wanted:
         await state.set_setting(WANTED_KEY, json.dumps(sorted(keep)) if keep else "")
-    return (await hand_over(make_sender(), server, transport, only=can))["handed"] if can else 0
+    return (await hand_over(sender, server, transport, only=can))["handed"] if can else 0
 
 
 async def _hand_one(sender, server, item, inboxes, ready, window, slots, transport) -> datetime | str:
@@ -449,8 +460,8 @@ async def _hand_one(sender, server, item, inboxes, ready, window, slots, transpo
         if gap is None:
             return "can't be tied to the email before them"
         earliest = max(earliest, gap)
-        if earliest > _now() + AHEAD:
-            return TOO_FAR
+        if earliest > _now() + timedelta(days=slots.days):
+            return too_far(config)
         if not ready[inbox.address.strip().lower()]:
             return "are follow-ups, and their inbox has to be connected once more (Set up, Send while this PC is off)"
     blocked = await sender._blocked(item, prospect, allow_risky)
@@ -497,7 +508,7 @@ async def _hand_one(sender, server, item, inboxes, ready, window, slots, transpo
                   "X-Since": str(_seconds(since))}
     at = slots.take(inbox, earliest, zone, window)
     if at is None:
-        return TOO_FAR
+        return too_far(config)
 
     track_id, pixel, links = "", "", None
     if tracking.is_on(config):

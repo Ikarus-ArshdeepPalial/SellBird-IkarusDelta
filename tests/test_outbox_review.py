@@ -234,3 +234,16 @@ def test_a_closed_role_shows_as_not_hiring_to_the_reviewer(client):
     signals = client.get("/api/outbox").json()["pending"][0]["context"]["signals"]
     hiring = [v for k, v in signals.items() if "hiring" in k.lower() or k == "HIRING_ROLE"]
     assert hiring == ["no"]
+
+
+def test_the_outbox_can_show_a_time_in_their_time_zone(client):
+    _, item_id = asyncio.run(_seed(client.db_path, status="sent"))
+    assert client.get(f"/api/outbox/{item_id}/zone").json() == {"zone": ""}     # nowhere known yet
+
+    async def place():
+        state = StateManager(str(client.db_path))
+        row = await state.get_outbox_item(item_id)
+        await state.set_prospect_timezone(row["prospect_id"], "America/Toronto")
+    asyncio.run(place())
+    assert client.get(f"/api/outbox/{item_id}/zone").json() == {"zone": "America/Toronto"}
+    assert client.get("/api/outbox/nope/zone").status_code == 404

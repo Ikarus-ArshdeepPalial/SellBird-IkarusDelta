@@ -362,13 +362,50 @@ async def test_the_next_source_only_gets_the_money_left(state, config, register)
     assert paid.calls == 0 and report.discover["actual_cost"] == pytest.approx(0.6)
 
 
-def test_sources_go_picked_first_then_free_then_paid(register):  # noqa: F811
+def test_sources_go_in_the_persons_own_order(register):  # noqa: F811
     register(FakeProvider([]))
     register(_Second([]))
     register(_Paid([], per_query_cost=0.5))
     orders = so.parse({**ON, "providers": ["paid", "fake", "fake2"]})
-    assert so.ready_sources(orders, {}) == ["fake", "fake2", "paid"]
-    assert so.ready_sources(orders, {}, picked="fake2") == ["fake2", "fake", "paid"]
+    assert so.ready_sources(orders, {}) == ["paid", "fake", "fake2"]
+    # What's picked on Find businesses no longer changes it.
+    assert so.ready_sources(orders, {}, picked="fake2") == ["paid", "fake", "fake2"]
+
+
+@pytest.mark.asyncio
+async def test_the_order_searches_had_is_kept_once_as_theirs(state, register):  # noqa: F811
+    register(FakeProvider([]))
+    register(_Second([]))
+    register(_Paid([], per_query_cost=0.5))
+    await state.set_setting(so.ORDERS_KEY, json.dumps({**ON, "providers": ["paid", "fake", "fake2"]}))
+    await state.set_setting(so.PICKED_KEY, "fake2")
+    assert (await so.load(state)).providers == ["fake2", "fake", "paid"]     # picked, free, paid: as before
+    await state.set_setting(so.PICKED_KEY, "fake")
+    assert (await so.load(state)).providers == ["fake2", "fake", "paid"]     # written down once
+    await so.save(state, {**ON, "providers": ["paid", "fake"]}, "user")
+    assert (await so.load(state)).providers == ["paid", "fake"]
+
+
+@pytest.mark.asyncio
+async def test_a_source_can_bring_its_own_searches(state, config, register):  # noqa: F811
+    from sellbird.pipeline import run_prospecting
+    register(FakeProvider([[]]))
+    second = register(_Second([[biz(domain="b.example")]]))
+    q = [D.DiscoveryQuery(term="roofer", location="Springfield")]
+    own = [D.DiscoveryQuery(term="roofer", location="Shelbyville")]
+    report = await run_prospecting(state, config, "fake", q, max_spend=0.0, profile=False,
+                                   max_new_companies=3, also=[("fake2", own)])
+    assert second.calls == 1 and report.discover["new_companies"] == 1
+
+
+def test_a_plan_with_several_sources_costs_from_the_first_to_all_of_them(config, register):  # noqa: F811
+    register(FakeProvider([]))
+    register(_Paid([], per_query_cost=0.5))
+    p = dash._plan_sources(config, ["fake", "paid"], 20, [], "")
+    assert [r["provider"] for r in p["runs"]] == ["fake", "paid"]
+    assert p["cost_least"] == 0 and p["cost_most"] == pytest.approx(p["runs"][1]["estimated_cost"]) and p["cost_most"] > 0
+    first_paid = dash._plan_sources(config, ["paid", "fake"], 20, [], "")
+    assert first_paid["cost_least"] == first_paid["cost_most"] > 0
 
 
 # ── A source that can't search what you sell to never starts ──

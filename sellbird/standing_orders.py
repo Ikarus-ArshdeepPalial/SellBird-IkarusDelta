@@ -114,16 +114,26 @@ async def load(state) -> Orders:
     if not raw:
         return Orders()
     try:
-        return parse(json.loads(raw))
+        orders = parse(json.loads(raw))
     except (OrdersError, ValueError, TypeError):
         logger.warning("Stored auto-search settings can't be read; treating auto-search as off.")
         return Orders()
+    if await state.get_setting(ORDERED_KEY) != "1":
+        # Searches used to try the source picked on Find businesses first, then
+        # free ones, then paid ones. That order is written down once as theirs,
+        # so nothing changes until they change it.
+        picked = await state.get_setting(PICKED_KEY) or ""
+        orders.providers = sorted(orders.providers, key=lambda k: (k != picked, not _free(k)))
+        await state.set_setting(ORDERS_KEY, json.dumps(orders.as_dict()))
+        await state.set_setting(ORDERED_KEY, "1")
+    return orders
 
 
 async def save(state, raw: dict, by: str) -> Orders:
     """Validate and store. Only the person calls this (the dashboard guards
     its route with _yours_alone; the CLI runs as them)."""
     orders = parse(raw)
+    await state.set_setting(ORDERED_KEY, "1")
     orders.confirmed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     await state.set_setting(ORDERS_KEY, json.dumps(orders.as_dict()))
     await state.log_action("standing_orders", by, orders.as_dict())
@@ -158,26 +168,28 @@ def _label(provider: str) -> str:
     return p.label if p else provider
 
 
-PICKED_KEY = "discovery_provider"   # the source picked on Find businesses
+PICKED_KEY = "discovery_provider"   # the source picked on Find businesses (before the order was yours)
+ORDERED_KEY = "orders_order_kept"   # "1": the old order was written down as the person's own
+
+
+def _free(key: str) -> bool:
+    from sellbird.collectors.discover import PROVIDERS, DiscoveryQuery
+    try:
+        return PROVIDERS[key].estimate([DiscoveryQuery(term="x")]) == 0
+    except Exception:
+        return False
 
 
 def ready_sources(orders: Orders, env: dict, picked: str = "") -> list[str]:
-    """The allowed sources whose keys are in .env, in the order a search
-    tries them: the one picked on Find businesses first, then free ones,
-    then paid ones (each in the order the person listed them)."""
-    from sellbird.collectors.discover import PROVIDERS, DiscoveryQuery
-    ready = [k for k in orders.providers if k in PROVIDERS and PROVIDERS[k].configured(env)]
-
-    def free(key: str) -> bool:
-        try:
-            return PROVIDERS[key].estimate([DiscoveryQuery(term="x")]) == 0
-        except Exception:
-            return False
-    return sorted(ready, key=lambda k: (k != picked, not free(k)))
+    """The allowed sources whose keys are in .env, in the order the person
+    put them in (Set up, Limits and rules, Auto-search). Nothing else changes
+    that order: not what's picked on Find businesses, not price."""
+    from sellbird.collectors.discover import PROVIDERS
+    return [k for k in orders.providers if k in PROVIDERS and PROVIDERS[k].configured(env)]
 
 
 async def source_order(state, orders: Orders, env: dict) -> list[str]:
-    return ready_sources(orders, env, await state.get_setting(PICKED_KEY) or "")
+    return ready_sources(orders, env)
 
 
 def first_ready_provider(orders: Orders, env: dict, picked: str = "") -> str:
