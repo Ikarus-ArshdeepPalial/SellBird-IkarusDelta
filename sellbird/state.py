@@ -2900,15 +2900,19 @@ class StateManager:
     REMOVED_REASON = "removed by you"
 
     async def remove_prospect(self, prospect_id: str, never_email: bool = False) -> tuple[bool, str, int]:
-        """Remove a contact: hidden from lists, every unsent email to them
-        cancelled, kept underneath so Sellbird never finds and adds them
-        again. ``never_email`` also puts the address on the never-email list.
-        Returns (done, why not, emails cancelled)."""
+        """Skip a contact (the dashboard's word; stored as status 'removed'):
+        every unsent email to them cancelled, kept underneath so Sellbird
+        never finds and adds them again. ``never_email`` also puts the
+        address on the never-email list, and works on someone already
+        skipped. Returns (done, why not, emails cancelled)."""
         person = await self.get_prospect(prospect_id)
         if person is None:
             return False, "No such person.", 0
         if person.status == "removed":
-            return False, "They're already removed.", 0
+            if never_email and person.email:
+                await self.add_suppression("address", person.email, "manual", "never email, chosen by you")
+                return True, "", 0
+            return False, "They're already skipped.", 0
         now = _utcnow().isoformat()
         async with self._connect() as db:
             await db.execute(
@@ -2921,7 +2925,7 @@ class StateManager:
             cancelled = cur.rowcount
             await db.commit()
         if never_email and person.email:
-            await self.add_suppression("address", person.email, "manual", "removed contact")
+            await self.add_suppression("address", person.email, "manual", "never email, chosen by you")
         return True, "", cancelled
 
     async def restore_prospect(self, prospect_id: str) -> tuple[bool, str, int]:
@@ -2932,7 +2936,7 @@ class StateManager:
         if person is None:
             return False, "No such person.", 0
         if person.status != "removed":
-            return False, "They aren't removed.", 0
+            return False, "They aren't skipped.", 0
         now = _utcnow().isoformat()
         async with self._connect() as db:
             await db.execute(

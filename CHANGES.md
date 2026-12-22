@@ -655,6 +655,21 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
 - Opened has its own clock too, and either clock flips the row. The tracking box on a person's page has one clock in its
   header that flips every time in the box (`tzHead`).
 
+## Built: changing several people at once, and Skip for people
+
+- People has a checkbox on each row (shift-click for a run) and one in a header strip for everyone shown. A bar slides
+  open with Skip, Never email, Unskip (when skipped people are picked), Move to (every stage but Meeting booked, which
+  stays one at a time) and Clear selection. `POST /api/prospects/bulk` (actions skip, never_email, unskip, stage) does
+  what each does for one person; members and the agent can't call it.
+- When the selection holds the last contacts Sellbird can still email at a company, the bar warns which companies would
+  have nobody left. It only warns: the company isn't skipped. `/api/prospects` gives `company_contacts` for this.
+- "Skipped" now means one thing for companies and people: nothing more goes to them, and they can be brought back.
+  Remove is called **Skip** (Restore is **Unskip**); it's stored as status `removed` as before, so no migration.
+  Skipped people stay in People, under Skipped with the people at skipped companies (`/api/prospects?skipped=1`, which
+  adds `skipped`); those show a "Company skipped" tag instead of their own status.
+- **Never email** is its own action, no longer a tick box inside Remove: it puts the address on the never-email list and
+  skips them. It also works on someone already skipped. Person page, a company's Contacts and the bulk bar.
+
 ## Built: sources in your own order
 
 - Set up, Limits and rules, Auto-search: the sources it may use are ticked and dragged (or moved with the arrows) into the

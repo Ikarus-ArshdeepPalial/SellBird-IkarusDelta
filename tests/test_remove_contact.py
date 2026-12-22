@@ -67,3 +67,84 @@ def test_the_agent_cannot_remove_or_restore():
     from sellbird import agent_policy
     assert not agent_policy.agent_may("POST", "/api/prospects/abc/remove")
     assert not agent_policy.agent_may("POST", "/api/prospects/abc/restore")
+
+
+# ── Several at once, from the People list ──
+
+def _client(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from pathlib import Path
+    import sellbird.dashboard as dash
+    db = tmp_path / "sellbird.db"
+    monkeypatch.setattr(dash, "DB_PATH", db)
+    monkeypatch.setattr(dash, "WEB_DIR", Path(__file__).resolve().parent.parent / "sellbird" / "web")
+    dash.token_store.configure(tmp_path / "data" / "dashboard-token")
+    c = TestClient(dash.app, base_url="http://127.0.0.1:5555",
+                   headers={"Authorization": f"Bearer {dash.token_store.get()}"})
+    c.db_path = db
+    return c
+
+
+def _people(db_path):
+    import asyncio
+    from sellbird.models import Company
+    from sellbird.state import StateManager
+
+    async def go():
+        s = StateManager(str(db_path))
+        await s.init_db()
+        co = await s.add_company(Company(name="Acme Tables", domain="acme.example", website="https://acme.example"))
+        ids = []
+        for first in ("Jane", "Sam"):
+            ids.append(await s.add_prospect(Prospect(first_name=first, company="Acme Tables", company_id=co,
+                                                     email=f"{first.lower()}@acme.example", email_status="verified")))
+        return s, co, ids
+    return asyncio.run(go())
+
+
+def test_people_can_be_removed_or_moved_together_and_the_company_is_left_alone(monkeypatch, tmp_path):
+    import asyncio
+    with _client(monkeypatch, tmp_path) as c:
+        s, co, (jane, sam) = _people(c.db_path)
+        rows = {r["id"]: r for r in c.get("/api/prospects").json()}
+        assert rows[jane]["company_contacts"] == 2       # what the list warns with
+
+        r = c.post("/api/prospects/bulk", json={"ids": [jane, sam], "action": "stage", "stage": "proposal"}).json()
+        assert r["success"] and r["changed"] == 2
+        assert c.post("/api/prospects/bulk", json={"ids": [jane], "action": "stage", "stage": "meeting_booked"}).status_code == 400
+
+        r = c.post("/api/prospects/bulk", json={"ids": [jane, sam, "nobody"], "action": "remove", "never_email": True}).json()
+        assert r["success"] and r["changed"] == 2
+        assert c.get("/api/prospects").json() == []
+        assert asyncio.run(s.is_suppressed("jane@acme.example"))
+        company = asyncio.run(s.get_company(co))
+        assert (getattr(company, "pick_status", "") or "") != "skipped"   # only warned, never skipped
+
+        assert c.post("/api/prospects/bulk", json={"ids": [], "action": "remove"}).status_code == 400
+        assert c.post("/api/prospects/bulk", json={"ids": [jane], "action": "delete"}).status_code == 400
+
+
+def test_the_agent_cannot_change_people_in_bulk():
+    from sellbird import agent_policy
+    assert not agent_policy.agent_may("POST", "/api/prospects/bulk")
+
+
+def test_skip_unskip_and_never_email_in_bulk(monkeypatch, tmp_path):
+    import asyncio
+    with _client(monkeypatch, tmp_path) as c:
+        s, co, (jane, sam) = _people(c.db_path)
+        r = c.post("/api/prospects/bulk", json={"ids": [jane], "action": "skip"}).json()
+        assert r["success"] and r["message"].startswith("Skipped 1 person")
+        assert [p["id"] for p in c.get("/api/prospects").json()] == [sam]           # hidden by default
+        listed = {p["id"]: p for p in c.get("/api/prospects?skipped=1").json()}
+        assert listed[jane]["skipped"] == 1 and listed[sam]["skipped"] == 0          # People shows them under Skipped
+        assert not asyncio.run(s.is_suppressed("jane@acme.example"))
+
+        # Never email works on someone already skipped, and on someone who isn't.
+        r = c.post("/api/prospects/bulk", json={"ids": [jane, sam], "action": "never_email"}).json()
+        assert r["changed"] == 2 and "never email" in r["message"]
+        assert asyncio.run(s.is_suppressed("jane@acme.example")) and asyncio.run(s.is_suppressed("sam@acme.example"))
+
+        r = c.post("/api/prospects/bulk", json={"ids": [jane, sam], "action": "unskip"}).json()
+        assert r["changed"] == 2 and r["message"].startswith("Unskipped 2 people")
+        assert len(c.get("/api/prospects").json()) == 2

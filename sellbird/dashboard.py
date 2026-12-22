@@ -1998,15 +1998,23 @@ async def get_usage():
 
 
 @app.get("/api/prospects")
-async def get_prospects(removed: int = 0):
+async def get_prospects(removed: int = 0, skipped: int = 0):
     # People at a company you skipped come last (the list shows them under "Skipped").
-    # Contacts you removed are left out; ?removed=1 lists only them.
-    which = "=" if removed else "!="
+    # Contacts you skipped (status 'removed') are left out; ?removed=1 lists only
+    # them, and ?skipped=1 (the People list) puts them with the rest of Skipped.
+    # company_contacts: people at the same company Sellbird can still email
+    # (not removed, not opted out), so selecting people can warn before the
+    # last one goes.
+    where = ("COALESCE(p.status, '') = 'removed'" if removed else
+             "1 = 1" if skipped else "COALESCE(p.status, '') != 'removed'")
     rows = await query_db(
-        "SELECT p.*, CASE WHEN COALESCE(c.pick_status, '') = 'skipped' THEN 1 ELSE 0 END AS company_skipped "
+        "SELECT p.*, CASE WHEN COALESCE(c.pick_status, '') = 'skipped' THEN 1 ELSE 0 END AS company_skipped, "
+        "CASE WHEN COALESCE(c.pick_status, '') = 'skipped' OR COALESCE(p.status, '') = 'removed' THEN 1 ELSE 0 END AS skipped, "
+        "(SELECT COUNT(*) FROM prospects o WHERE o.company_id = p.company_id AND COALESCE(p.company_id, '') != '' "
+        "AND COALESCE(o.status, '') NOT IN ('removed', 'opted_out')) AS company_contacts "
         "FROM prospects p LEFT JOIN companies c ON c.id = p.company_id "
-        f"WHERE COALESCE(p.status, '') {which} 'removed' "
-        "ORDER BY company_skipped, p.created_at DESC LIMIT 200")
+        f"WHERE {where} "
+        "ORDER BY skipped, p.created_at DESC LIMIT 200")
     # Someone whose opt-out was undone keeps a way to see what happened.
     undone = {r["pid"] for r in await query_db(
         "SELECT DISTINCT json_extract(details_json, '$.prospect_id') AS pid FROM actions "
@@ -2216,10 +2224,76 @@ async def add_contact_route(request: Request):
     return {"success": True, **result}
 
 
+BULK_PEOPLE_MAX = 500
+
+
+@app.post("/api/prospects/bulk")
+async def bulk_people(request: Request):
+    """Several people at once, from the People list: {"ids": [...], "action":
+    "skip" | "never_email" | "unskip"} or {"ids": [...], "action": "stage",
+    "stage": "proposal"}. The same as doing each one by hand ("remove" is the
+    old name of skip); a booked meeting is recorded one person at a time.
+    Never skips a company, even when its last contact goes (the list only warns)."""
+    from sellbird import deals
+    body = await _json_body(request)
+    ids = [str(i) for i in dict.fromkeys(body.get("ids") or []) if isinstance(i, (str, int)) and str(i)]
+    if not ids:
+        return _refuse("Pick at least one person.", 400)
+    if len(ids) > BULK_PEOPLE_MAX:
+        return _refuse(f"At most {BULK_PEOPLE_MAX} people at once.", 400)
+    action = body.get("action")
+    state = _state()
+    await state.init_db()
+    done = cancelled = 0
+    if action == "unskip":
+        back = 0
+        for pid in ids:
+            ok, _why, n = await state.restore_prospect(pid)
+            if ok:
+                done += 1
+                back += n
+                await state.log_action(action_type="contact_restored", agent="you",
+                                       details={"prospect_id": pid, "emails": n, "bulk": True})
+        msg = f"Unskipped {done} {'person' if done == 1 else 'people'}."
+        if back:
+            msg += f" {back} email{'s' if back != 1 else ''} wait{'' if back != 1 else 's'} for your approval again."
+        return {"success": True, "message": msg, "changed": done, "emails": back}
+    if action in ("skip", "remove", "never_email"):
+        never = action == "never_email" or bool(body.get("never_email"))
+        for pid in ids:
+            ok, _why, n = await state.remove_prospect(pid, never_email=never)
+            if not ok:
+                continue
+            done += 1
+            cancelled += n
+            await state.log_action(action_type="contact_removed", agent="you",
+                                   details={"prospect_id": pid, "cancelled": n, "never_email": never, "bulk": True})
+        who = f"{done} {'person' if done == 1 else 'people'}"
+        msg = f"Sellbird will never email {who}." if never else f"Skipped {who}."
+        if cancelled:
+            msg += f" {cancelled} unsent email{'s' if cancelled != 1 else ''} cancelled."
+        return {"success": True, "message": msg, "changed": done, "cancelled": cancelled}
+    if action == "stage":
+        stage = deals.clean_stage(body.get("stage"))
+        if not stage or stage == "meeting_booked":
+            return _refuse("stage must be one of: " + ", ".join(s for s in deals.STAGES if s != "meeting_booked"), 400)
+        known = {r["id"] for r in await query_db(
+            f"SELECT id FROM prospects WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))}
+        for pid in ids:
+            if pid in known and await state.set_stage(pid, stage, by=_who(request), manual=True) is not None:
+                done += 1
+        if done:
+            _deliver_events_soon(state)
+        return {"success": True, "message": f"Moved {done} {'person' if done == 1 else 'people'}.", "changed": done}
+    return _refuse("action must be skip, never_email, unskip or stage", 400)
+
+
 @app.post("/api/prospects/{prospect_id}/remove")
 async def remove_contact(prospect_id: str, request: Request):
-    """Remove a contact: {"never_email": bool}. Hidden from lists, unsent
-    emails cancelled, kept so Sellbird doesn't add them again. Restore undoes it."""
+    """Skip a contact (the dashboard's word for it): {"never_email": bool}.
+    Unsent emails cancelled, kept so Sellbird doesn't add them again; with
+    never_email the address goes on the never-email list. /restore (Unskip)
+    undoes the skip."""
     body = await _json_body(request)
     state = _state()
     await state.init_db()
@@ -2229,11 +2303,9 @@ async def remove_contact(prospect_id: str, request: Request):
         return _refuse(why, 404 if why == "No such person." else 409)
     await state.log_action(action_type="contact_removed", agent="you",
                            details={"prospect_id": prospect_id, "cancelled": cancelled, "never_email": never})
-    msg = "Removed."
+    msg = "Sellbird will never email them." if never else "Skipped."
     if cancelled:
         msg += f" {cancelled} unsent email{'s' if cancelled != 1 else ''} cancelled."
-    if never:
-        msg += " Their address is on the never-email list."
     return {"success": True, "message": msg, "cancelled": cancelled}
 
 
@@ -2248,7 +2320,7 @@ async def restore_contact(prospect_id: str):
         return _refuse(why, 404 if why == "No such person." else 409)
     await state.log_action(action_type="contact_restored", agent="you",
                            details={"prospect_id": prospect_id, "emails": back})
-    msg = "Restored."
+    msg = "Unskipped."
     if back:
         msg += f" {back} email{'s' if back != 1 else ''} wait{'' if back != 1 else 's'} for your approval again."
     return {"success": True, "message": msg, "emails": back}

@@ -125,7 +125,7 @@ const STATUS = {
   sent:           ['Sent', 'good'],
   awaiting_reply: ['Awaiting reply', 'active'],
   failed:         ['Failed', 'bad'],
-  removed:        ['Removed', 'idle'],
+  removed:        ['Skipped', 'idle'],
   rejected:       ['Rejected', 'idle'],
   cancelled:      ['Cancelled', 'idle'],
   by_you:         ['You send it', 'waiting'],
@@ -4156,7 +4156,7 @@ async function showCompanyContacts(index) {
       'Know someone there? Add them with <b>Add contact</b>.</div></div></div>';
   } else {
     html += '<table><thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>LinkedIn</th><th>Status</th><th>Source</th>' +
-      '<th class="cc-act"><span class="sr-only">Remove</span></th></tr></thead><tbody>';
+      '<th class="cc-act"><span class="sr-only">Skip</span></th></tr></thead><tbody>';
     for (const p of people) {
       const phoneIcon = p.phone_verified ? ' <span class="muted">&#10003;</span>' : '';
       html += '<tr><td><div class="cell-row"><span class="avatar">' + initials(p.first_name, p.last_name) + '</span>' +
@@ -4167,13 +4167,13 @@ async function showCompanyContacts(index) {
         '<td>' + escHtml(p.phone) + phoneIcon + '</td>' +
         '<td>' + (safeHref(p.linkedin_url) ? '<a href="' + safeHref(p.linkedin_url) + '" target="_blank" rel="noopener noreferrer">Profile</a>' : '') + '</td>' +
         '<td>' + badge(p.status) + '</td><td class="muted">' + sourceLabel(p.source) + '</td>' +
-        '<td class="cc-act">' + (p.id ? '<button type="button" class="btn btn-ghost btn-sm btn-icon cc-remove" title="Remove contact" ' +
-          'aria-label="Remove ' + escHtml([p.first_name, p.last_name].filter(Boolean).join(' ') || p.email || 'contact') + '" ' +
+        '<td class="cc-act">' + (p.id ? '<button type="button" class="btn btn-ghost btn-sm btn-icon cc-remove" title="Skip or never email" ' +
+          'aria-label="Skip ' + escHtml([p.first_name, p.last_name].filter(Boolean).join(' ') || p.email || 'contact') + '" ' +
           'onclick="removeContactOpen(' + jsq(p.id) + ')">' + icon('trash') + '</button>' : '') + '</td></tr>' +
         (p.id ? '<tr id="ce-' + escHtml(p.id) + '" class="email-change-row" hidden><td colspan="7">' + emailFormHtml(p) + '</td></tr>' : '');
     }
-    if (!people.length) html += '<tr><td colspan="7" class="muted">Nobody here now. Removed contacts are below.</td></tr>';
-    // Contacts you removed: their own section at the end, like Skipped.
+    if (!people.length) html += '<tr><td colspan="7" class="muted">Nobody here now. Skipped contacts are below.</td></tr>';
+    // Contacts you skipped: their own section at the end.
     if (gone.length) {
       html += skippedDivider(gone.length, 7);
       for (const p of gone) {
@@ -4182,9 +4182,9 @@ async function showCompanyContacts(index) {
             '<span class="cell-sub">' + escHtml(p.title) + '</span></div></div></td>' +
           '<td>' + escHtml(p.email) + '</td><td>' + escHtml(p.phone) + '</td><td></td>' +
           '<td>' + badge('removed') + '</td>' +
-          '<td class="muted">' + (p.removed_at ? 'Removed ' + relTime(p.removed_at) : sourceLabel(p.source)) + '</td>' +
+          '<td class="muted">' + (p.removed_at ? 'Skipped ' + relTime(p.removed_at) : sourceLabel(p.source)) + '</td>' +
           '<td class="cc-act"><button type="button" class="btn btn-ghost btn-sm cc-restore" title="Bring them back" ' +
-            'onclick="restoreContact(' + jsq(p.id) + ')">Restore</button></td></tr>';
+            'onclick="restoreContact(' + jsq(p.id) + ')">Unskip</button></td></tr>';
       }
     }
     html += '</tbody></table></div>';
@@ -4331,6 +4331,8 @@ function fbCampaign(i) {
 // Search and the stage filter live outside the list, so the 15-second refresh
 // re-renders rows without losing what you typed.
 let _contactQuery = '', _contactFilter = 'all', _contactSource = 'all';
+// People picked with the checkboxes, kept across redraws; the bar acts on them.
+let _ppSel = new Set(), _ppShown = [], _ppArmed = '';   // _ppArmed: '', 'skip' or 'never'
 let _pipeline = null;   // /api/pipeline: stage and source names, sequence length
 const STAGE_FALLBACK = {new: 'New', talking: 'Talking', meeting_booked: 'Meeting booked',
                         proposal: 'Proposal', won: 'Won', lost: 'Lost'};
@@ -4346,9 +4348,10 @@ function sourceName(key) {
 
 async function loadProspects() {
   const el = document.getElementById('prospects-table');
-  const [data, pipe] = await Promise.all([api('/api/prospects'), api('/api/pipeline')]);
+  const [data, pipe] = await Promise.all([api('/api/prospects?skipped=1'), api('/api/pipeline')]);
   if (!data) { el.innerHTML = offlineState(); return; }
   _prospects = data;
+  if (Array.isArray(data)) { const known = new Set(data.map(p => p.id)); for (const id of [..._ppSel]) if (!known.has(id)) _ppSel.delete(id); }
   if (pipe && !pipe.error) _pipeline = pipe;
   if (Array.isArray(data)) {
     const companies = new Set(data.map(x => x.company_id || x.company).filter(Boolean)).size;
@@ -4372,7 +4375,7 @@ async function loadProspects() {
         '<input class="form-input" id="contact-search" type="search" placeholder="Search name, company, email" ' +
         'aria-label="Search people" oninput="_contactQuery=this.value;renderContacts()"></label>' +
       '<div class="chips" id="contact-sources" role="group" aria-label="Filter by source"></div>' +
-      '</div><div id="contact-rows"></div>';
+      '</div><div id="pp-actions"></div><div id="contact-rows"></div>';
     // A rebuild after an offline blip must show the search still applied.
     document.getElementById('contact-search').value = _contactQuery;
   }
@@ -4446,7 +4449,10 @@ function contactRow(p, i) {
     ? '<button class="btn btn-ghost btn-sm" onclick="toggleOptOut(' + i + ')" ' +
       'aria-expanded="' + (_optOut.id === p.id) + '" title="What made Sellbird stop emailing them">' +
       (p.status === 'opted_out' ? 'Why?' : 'Opt-out history') + '</button>' : '';
-  return '<div class="row rowlink">' +
+  const sel = _ppSel.has(p.id);
+  return '<div class="row rowlink' + (sel ? ' selected' : '') + '">' +
+    '<span class="pp-check row-hit" onclick="ppToggle(' + jsq(p.id) + ',event)"><input type="checkbox" aria-label="Select ' + name + '"' +
+      (sel ? ' checked' : '') + '></span>' +
     '<span class="who" aria-hidden="true">' + initials(p.first_name, p.last_name) + '</span>' +
     '<div class="grow"><p class="t">' + personLink(p.id, name) + '</p>' +
       (role ? '<p class="s">' + role + '</p>' : '') +
@@ -4456,9 +4462,10 @@ function contactRow(p, i) {
     '<span class="tag' + (STAGE_TONES[stageOf(p)] ? ' ' + STAGE_TONES[stageOf(p)] : '') + '" title="Stage">' +
       escHtml(stageNames()[stageOf(p)]) + '</span>' +
     '<span class="tag" title="Where they came from">' + escHtml(sourceName(sourceOf(p))) + '</span>' +
-    badge(p.status) +
+    (p.company_skipped && p.status !== 'removed' ? '<span class="tag" title="You skipped their company, so nothing more goes to them">Company skipped</span>' : badge(p.status)) +
     '<div class="row-acts">' + optOut +
-      (p.status === 'opted_out' ? '' :
+      (p.status === 'removed' ? '<button type="button" class="btn btn-secondary btn-sm" onclick="restoreContact(' + jsq(p.id) + ')">Unskip</button>' :
+        p.status === 'opted_out' ? '' :
         '<select class="form-input stage-move" aria-label="Move ' + name + ' to a stage" onchange="setStage(' + i + ',this.value)">' +
         '<option value="">Move to</option>' + Object.keys(stageNames()).filter(k => k !== stageOf(p)).map(k =>
           '<option value="' + k + '">' + escHtml(stageNames()[k]) + '</option>').join('') + '</select>') +
@@ -4491,46 +4498,144 @@ function renderContacts() {
       _prospects.filter(p => (s[0] === 'all' || sourceOf(p) === s[0]) && found(p)).length + '</b></button>').join('');
 
   const rows = _prospects.map((p, i) => [p, i]).filter(([p]) => contactMatches(p, _contactFilter) && found(p) && inSource(p));
+  _ppShown = rows.slice(0, CONTACTS_SHOWN).map(([p]) => p.id);
   if (!rows.length) {
     rowsEl.innerHTML = '<div class="w">' + emptyState(icon('discover'), 'No matches',
       'Nothing matches that search and filter.') + '</div>';
+    renderPpActions();
     return;
   }
-  rows.sort((a, b) => (a[0].company_skipped ? 1 : 0) - (b[0].company_skipped ? 1 : 0));   // skipped last, order kept
-  const skippedTotal = rows.filter(([p]) => p.company_skipped).length;
+  const allShown = _ppShown.every(id => _ppSel.has(id));
+  // Skipped last, order kept: people you skipped, and people at companies you skipped.
+  const isSkipped = p => p.skipped || p.company_skipped || p.status === 'removed';
+  rows.sort((a, b) => (isSkipped(a[0]) ? 1 : 0) - (isSkipped(b[0]) ? 1 : 0));
+  const skippedTotal = rows.filter(([p]) => isSkipped(p)).length;
   let divided = false;
-  rowsEl.innerHTML = '<div class="w">' + rows.slice(0, CONTACTS_SHOWN).map(([p, i]) => {
+  // A header strip like the Companies table's: its box selects every row shown.
+  rowsEl.innerHTML = '<div class="w"><div class="row pp-head">' +
+    '<span class="pp-check row-hit" onclick="if(event.target.tagName!==\'INPUT\')ppToggleShown(' + !allShown + ')">' +
+      '<input type="checkbox" aria-label="Select all ' + _ppShown.length + ' shown"' + (allShown ? ' checked' : '') +
+      ' onchange="ppToggleShown(this.checked)"></span><span class="pp-gap" aria-hidden="true"></span><span>Person</span></div>' + rows.slice(0, CONTACTS_SHOWN).map(([p, i]) => {
     let pre = '';
-    if (p.company_skipped && !divided) { divided = true; pre = '</div>' + skippedDivider(skippedTotal) + '<div class="w skipped-list">'; }
+    if (isSkipped(p) && !divided) { divided = true; pre = '</div>' + skippedDivider(skippedTotal) + '<div class="w skipped-list">'; }
     return pre + contactRow(p, i);
   }).join('') +
     '<p class="w-f">' + (rows.length > CONTACTS_SHOWN ? 'Showing the first ' + CONTACTS_SHOWN + ' of ' : '') +
     rows.length + ' of ' + _prospects.length + ' people' +
     (rows.length > CONTACTS_SHOWN ? '. Search to narrow it down.' : '') + '</p></div>';
+  renderPpActions();
 }
 
-// ── Removing a contact (POST /api/prospects/{id}/remove), and bringing one back ──
-function removeContactOpen(id) {
-  inboxDialog(inboxDialogHead('Remove this contact?', '') +
-    '<div class="modal-body"><form class="dlg-form" onsubmit="removeContact(' + jsq(id) + ');return false" novalidate>' +
-      '<p class="dlg-text">They disappear from Contacts and People, and every email to them that hasn\'t gone out is cancelled. ' +
-        'Emails already sent stay in your history, and Sellbird won\'t add them again.</p>' +
-      '<p class="dlg-text">You can bring them back from the <b>Skipped</b> section at the end of this company\'s Contacts.</p>' +
-      '<div class="dlg-option"><label class="check-line"><input type="checkbox" id="rm-never"> <span>Never email this address</span></label>' +
-        '<p class="dlg-hint">Also adds it to your never-email list (Set up, Opt-outs and bounces). Good for a wrong or bad address.</p></div>' +
-      '<div class="form-actions dlg-actions"><button type="submit" class="btn btn-primary btn-sm" id="rm-go">Remove</button>' +
-        '<button type="button" class="btn btn-ghost btn-sm" onclick="closeInboxDialog()">Cancel</button></div>' +
-    '</form></div>');
+// ── Several people at once (POST /api/prospects/bulk) ──
+let _ppLast = -1;
+function ppToggle(id, ev) {
+  const on = !_ppSel.has(id), i = _ppShown.indexOf(id);
+  if (ev && ev.shiftKey && _ppLast >= 0 && i >= 0) {
+    const [a, b] = [Math.min(_ppLast, i), Math.max(_ppLast, i)];
+    for (let k = a; k <= b; k++) on ? _ppSel.add(_ppShown[k]) : _ppSel.delete(_ppShown[k]);
+  } else on ? _ppSel.add(id) : _ppSel.delete(id);
+  _ppLast = i;
+  _ppArmed = '';
+  renderContacts();
+}
+function ppToggleShown(on) { for (const id of _ppShown) on ? _ppSel.add(id) : _ppSel.delete(id); _ppArmed = ''; renderContacts(); }
+function ppSelectNone() { _ppSel.clear(); _ppArmed = ''; renderContacts(); }
+
+// Companies whose last contact Sellbird can still email is in the selection.
+// Only a warning: the company itself is left as it is.
+function ppLastOnes() {
+  const by = {};
+  for (const p of _prospects) {
+    if (!_ppSel.has(p.id) || !p.company_id || p.status === 'opted_out' || p.status === 'removed') continue;
+    const c = by[p.company_id] || (by[p.company_id] = {name: p.company || 'A company', n: 0, total: p.company_contacts || 0});
+    c.n++;
+  }
+  return Object.values(by).filter(c => c.total > 0 && c.n >= c.total);
 }
 
-async function removeContact(id) {
-  const btn = document.getElementById('rm-go');
+function ppLastWarn() {
+  const last = ppLastOnes();
+  if (!last.length) return '';
+  const names = last.slice(0, 3).map(c => '<b>' + escHtml(c.name) + '</b>').join(', ') + (last.length > 3 ? ' and ' + (last.length - 3) + ' more' : '');
+  return '<p class="pp-warn">' + icon('alert') + '<span>' + (last.length === 1
+    ? (last[0].n === 1 ? 'This is the only contact left at ' : 'These are the last contacts at ') + names +
+      '. Skipping ' + (last[0].n === 1 ? 'them' : 'them all') + ' leaves the company with nobody to email.'
+    : 'These are the last contacts at ' + last.length + ' companies: ' + names +
+      '. Skipping them leaves those companies with nobody to email.') + '</span></p>';
+}
+
+function renderPpActions() {
+  const el = document.getElementById('pp-actions');
+  if (!el) return;
+  const n = _ppSel.size;
+  if (!n) { el.classList.remove('open'); _ppArmed = ''; return; }
+  const who = plural(n, 'person', 'people');
+  const stages = Object.keys(stageNames()).filter(k => k !== 'meeting_booked');
+  const wasOpen = el.classList.contains('open');
+  const chosen = _prospects.filter(p => _ppSel.has(p.id));
+  const anySkipped = chosen.some(p => p.status === 'removed'), anyActive = chosen.some(p => p.status !== 'removed');
+  const cancel = '<button type="button" class="btn btn-ghost btn-sm" onclick="_ppArmed=\'\';renderPpActions()">Cancel</button>';
+  el.innerHTML = '<div class="co-actions-clip"><div class="co-actions" role="region" aria-label="Selected people">' +
+    (_ppArmed ? '' : '<b>' + who + ' selected</b>') +    // a confirm names the count itself
+    (_ppArmed === 'skip'
+      ? '<span class="co-warn"><b class="co-ask">Skip ' + who + '?</b>Every email to them that hasn\'t gone out is cancelled, and Sellbird won\'t add them again. You can unskip them later.</span>' +
+        '<button type="button" class="btn btn-danger btn-sm" id="pp-rm-go" onclick="ppAct(\'skip\')">Yes, skip</button>' + cancel
+      : _ppArmed === 'never'
+      ? '<span class="co-warn"><b class="co-ask">Never email ' + who + '?</b>' + (n === 1
+          ? 'Their address goes on your never-email list, so Sellbird never emails it again, even if it finds them again. They\'re skipped too.'
+          : 'Their addresses go on your never-email list, so Sellbird never emails them again, even if it finds them again. They\'re skipped too.') + '</span>' +
+        '<button type="button" class="btn btn-danger btn-sm" id="pp-rm-go" onclick="ppAct(\'never_email\')">Yes, never email</button>' + cancel
+      : (anyActive ? '<button type="button" class="btn btn-secondary btn-sm" onclick="_ppArmed=\'skip\';renderPpActions()">Skip</button>' : '') +
+        (anySkipped ? '<button type="button" class="btn btn-secondary btn-sm" onclick="ppAct(\'unskip\')">Unskip</button>' : '') +
+        '<button type="button" class="btn btn-danger btn-sm" onclick="_ppArmed=\'never\';renderPpActions()">Never email</button>' +
+        '<select class="form-input stage-move" aria-label="Move the selected people to a stage" onchange="ppAct(\'stage\',this.value)">' +
+          '<option value="">Move to</option>' + stages.map(k => '<option value="' + k + '">' + escHtml(stageNames()[k]) + '</option>').join('') + '</select>' +
+        '<button type="button" class="btn btn-ghost btn-sm" onclick="ppSelectNone()">Clear selection</button>') +
+    '</div>' + ppLastWarn() + '</div>';
+  if (!wasOpen) { void el.offsetHeight; el.classList.add('open'); }
+}
+
+async function ppAct(action, stage) {
+  const ids = [..._ppSel];
+  if (!ids.length || (action === 'stage' && !stage)) return;
+  const btn = document.getElementById('pp-rm-go');
   if (btn) btn.disabled = true;
-  const res = await api('/api/prospects/' + encodeURIComponent(id) + '/remove', {method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({never_email: !!(document.getElementById('rm-never') || {}).checked})});
+  const body = action === 'stage' ? {ids, action, stage} : {ids, action};
+  const res = await api('/api/prospects/bulk', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
   if (btn) btn.disabled = false;
-  if (!res || !res.success) { showToast(failMsg(res, 'Couldn\'t remove them.'), 'error'); return; }
+  if (!res || !res.success) { showToast(failMsg(res, 'Couldn\'t change them.'), 'error'); renderPpActions(); return; }
+  _ppSel.clear(); _ppArmed = '';
+  showToast(res.message, 'success');
+  loadProspects();
+}
+
+// ── Skipping a contact, or never emailing them (POST /api/prospects/{id}/remove),
+// and bringing one back (/restore). mode: 'skip', 'never', or empty to offer both.
+const SKIP_WORDS = 'Every email to them that hasn\'t gone out is cancelled, and Sellbird won\'t find and add them again. ' +
+  'Emails already sent stay in your history. You can unskip them later, from Skipped in People or at the end of their company\'s Contacts.';
+const NEVER_WORDS_LONG = 'Puts the address on your never-email list (Set up, Opt-outs and bounces), so Sellbird never emails it again, ' +
+  'even if it finds this person again. They\'re skipped too. Good for a wrong or bad address.';
+function removeContactOpen(id, mode) {
+  const btn = (never, label, cls) => '<button type="button" class="btn ' + cls + ' btn-sm rm-go" onclick="removeContact(' + jsq(id) + ',' + never + ')">' + label + '</button>';
+  const title = mode === 'skip' ? 'Skip this contact?' : mode === 'never' ? 'Never email this address?' : 'Skip this contact, or never email them?';
+  inboxDialog(inboxDialogHead(title, '') +
+    '<div class="modal-body"><div class="dlg-form">' +
+      (mode === 'never' ? '' : '<p class="dlg-text">' + (mode ? '' : '<b>Skip.</b> ') + SKIP_WORDS + '</p>') +
+      (mode === 'skip' ? '' : '<p class="dlg-text">' + (mode ? '' : '<b>Never email.</b> ') + NEVER_WORDS_LONG + '</p>') +
+      '<div class="form-actions dlg-actions">' +
+        (mode === 'never' ? '' : btn(false, 'Skip', 'btn-primary')) +
+        (mode === 'skip' ? '' : btn(true, 'Never email', 'btn-danger')) +
+        '<button type="button" class="btn btn-ghost btn-sm" onclick="closeInboxDialog()">Cancel</button></div>' +
+    '</div></div>');
+}
+
+async function removeContact(id, never) {
+  const btns = [...document.querySelectorAll('.rm-go')];
+  btns.forEach(b => { b.disabled = true; });
+  const res = await api('/api/prospects/' + encodeURIComponent(id) + '/remove', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({never_email: !!never})});
+  btns.forEach(b => { b.disabled = false; });
+  if (!res || !res.success) { showToast(failMsg(res, never ? 'Couldn\'t add them to the never-email list.' : 'Couldn\'t skip them.'), 'error'); return; }
   closeInboxDialog();
   showToast(res.message, 'success');
   contactsChanged();
@@ -7294,8 +7399,9 @@ function personHtml(d) {
       '<div class="tags"><span class="tag' + (STAGE_TONES[stage] ? ' ' + STAGE_TONES[stage] : '') + '">' + escHtml(stageNames()[stage]) + '</span>' +
       '<span class="tag">' + escHtml(sourceName(sourceOf(p))) + '</span>' + badge(p.status) +
       (p.status === 'removed'
-        ? '<button type="button" class="btn btn-secondary btn-sm" onclick="restoreContact(' + jsq(p.id) + ')">Restore</button>'
-        : '<button type="button" class="btn btn-ghost btn-sm" onclick="removeContactOpen(' + jsq(p.id) + ')">Remove</button>') +
+        ? '<button type="button" class="btn btn-secondary btn-sm" onclick="restoreContact(' + jsq(p.id) + ')">Unskip</button>'
+        : '<button type="button" class="btn btn-ghost btn-sm" onclick="removeContactOpen(' + jsq(p.id) + ',\'skip\')">Skip</button>') +
+      (d.suppressed ? '' : '<button type="button" class="btn btn-danger btn-sm" onclick="removeContactOpen(' + jsq(p.id) + ',\'never\')">Never email</button>') +
       '</div></div>' +
     (d.suppressed ? '<div class="banner bad">' + icon('alert') + '<div><b>Never emailed</b><p>' +
       escHtml(own(NEVER_WORDS, d.suppressed) || d.suppressed) + '. See Set up, Opt-outs and bounces.</p></div></div>' : '') +
