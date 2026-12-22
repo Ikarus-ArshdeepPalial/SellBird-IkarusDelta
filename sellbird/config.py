@@ -356,6 +356,9 @@ class EmailChannelConfig(BaseModel):
     # zone (see SendWindowConfig). None: no window, as before. Native
     # providers only; Instantly schedules its own sends.
     send_window: SendWindowConfig | None = None
+    # How many days ahead approved emails are handed to the cloud sender
+    # (cloud_send.py), which sends them while this computer is off.
+    cloud_days_ahead: int = 7
     # A logo under every email (see SignatureConfig). Native providers only.
     signature: SignatureConfig = SignatureConfig()
     # Pictures and links follow-ups and replies may share (see LibraryConfig).
@@ -396,6 +399,13 @@ class EmailChannelConfig(BaseModel):
     def _per_inbox_cap_range(cls, v: int) -> int:
         if not 1 <= v <= 500:
             raise ValueError("per_inbox_daily_cap must be between 1 and 500")
+        return v
+
+    @field_validator("cloud_days_ahead")
+    @classmethod
+    def _cloud_days_range(cls, v: int) -> int:
+        if not 1 <= v <= 14:
+            raise ValueError("cloud_days_ahead must be between 1 and 14")
         return v
 
     def cold_daily_cap(self, today: _date | None = None) -> int:

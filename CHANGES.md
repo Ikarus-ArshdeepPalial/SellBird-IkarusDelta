@@ -527,7 +527,7 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
   it from the same Gmail inbox, with permission to send and see who wrote that the user gives it per inbox (kept encrypted). Steps in its README.
 - Outbound → Approved and scheduled → **Send while this PC is off** → **Hand over**: every approved email goes through
   Sellbird's own checks, gets its signature, footer and tracking, and a time inside the send window and the daily limits, up
-  to 7 days ahead. Replies stay here.
+  to 7 days ahead (1 to 14: Set up → Limits and rules, **Days ahead, while this PC is off**, `channels.email.cloud_days_ahead`). Replies stay here.
 - **Follow-ups** go over once the email before them is out (by themselves while Sellbird is open). Sellbird looks for an answer
   as it hands one over, and the Worker again right before sending: the thread, and new mail from that person or company. If
   anyone wrote, or it can't tell, it comes back here. This needs Gmail's `gmail.metadata` (who and when, never the text).
@@ -646,3 +646,22 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
   `SHARE_SECRET`), and a Turn off. Off until set. On that address nothing but the email counts: no dashboard token,
   agent token, pane or approval cookie. Pages opened from there refresh less often and have Sign out.
 - `sellbird/sharing.py`, the guard in `sellbird/dashboard_auth.py`. `tests/test_sharing.py`.
+
+## Built: their time in Outbound
+
+- A clock beside each time in Outbound (Approved and scheduled, Going out even if this PC is off, Recently sent) flips that
+  row to the recipient's own time zone (Sent and Opened together), and back. `GET /api/outbox/{id}/zone` (members may read it),
+  `tzTime` in app.js. When Sellbird can't tell where they are, it says so.
+- Opened has its own clock too, and either clock flips the row. The tracking box on a person's page has one clock in its
+  header that flips every time in the box (`tzHead`).
+
+## Built: sources in your own order
+
+- Set up, Limits and rules, Auto-search: the sources it may use are ticked and dragged (or moved with the arrows) into the
+  order it tries them. That order is the only one: what's picked on Find businesses and price no longer change it. The order
+  searches had before (picked, then free, then paid) is written down once as yours, so nothing changes until you change it.
+- Find businesses: tick several sources and drag them into order. Estimate shows each one's searches and cost, and the
+  whole run as a range: the first source's cost if it finds them all, up to every source in full. A later source only runs
+  while the ones before are short, and the run never spends more than the most. The last run lists what each source found.
+  A source without its key or that can't search what you sell to is skipped and says why. `POST /api/discover/plan` and
+  `/run` take `{"providers": [...]}` (one `provider` still works).

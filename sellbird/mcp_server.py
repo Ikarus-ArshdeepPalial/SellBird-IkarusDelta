@@ -741,8 +741,8 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
                            preset: str = "", count: int = 0) -> dict:
         """Find more businesses now, inside the user's auto-search limits. It searches who
         they sell to (their industries and places), or `cities` / a `preset` (yc, hiring,
-        accelerator, funding) if given. `provider` defaults to the source they picked,
-        then free ones; the search moves on to the next allowed source while there is room.
+        accelerator, funding) if given. `provider` defaults to the first of their allowed
+        sources, in the order they set; the search moves on to the next one while there is room.
         If the search fits their limits it starts and you get started=true; if not (a
         source they didn't allow, over their weekly budget or today's limit, or they want
         to approve every search) nothing runs and it waits for them: call approve_search

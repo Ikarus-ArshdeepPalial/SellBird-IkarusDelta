@@ -2596,3 +2596,36 @@ th.cc-act, td.cc-act { white-space: nowrap; }
 .cloud-tick { display: flex; align-items: center; gap: var(--sp-2); flex-basis: 100%; width: fit-content; font-size: var(--fs-ui); color: var(--text-2); cursor: pointer; }
 .sec > h2 .cloud-tick { flex-basis: auto; font-weight: 400; }
 .cloud-tick input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+
+/* A time with a clock that flips it to the recipient's time zone (tzTime in app.js) */
+.tz-time { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.tz-time.on .tz-v { color: var(--accent); }
+.tz-btn { display: inline-grid; place-items: center; width: 22px; height: 22px; padding: 0; border: none; border-radius: 50%;
+  background: none; color: var(--text-3); cursor: pointer; transition: color 150ms ease-out, background-color 150ms ease-out; }
+.tz-btn .icon { width: 15px; height: 15px; }
+.tz-btn[aria-pressed="true"] { color: var(--on); background: var(--accent); }
+@media (hover: hover) { .tz-btn:hover { color: var(--text); background: var(--surface-2); }
+  .tz-btn[aria-pressed="true"]:hover { color: var(--on); background: var(--accent-h); } }
+.tz-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Sources in an order (srcPickHtml in app.js): tick, then drag or use the arrows */
+.src-row { cursor: default; gap: 10px; padding-left: 8px; }
+.src-row.selected { cursor: grab; }
+.src-row.dragging { opacity: .4; }
+.src-grip { width: 14px; flex: none; color: var(--text-3); text-align: center; user-select: none; }
+.src-main { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; min-width: 0; }
+.src-main input { accent-color: var(--accent); width: 16px; height: 16px; flex: none; margin: 0; }
+.src-n { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 10px;
+  background: var(--accent); color: var(--on); font-size: var(--fs-caption); font-weight: 600; flex: none; }
+.src-move { flex: none; width: 28px; padding: 0; color: var(--text-2); }
+.src-cost-table { width: 100%; margin: 8px 0 4px; font-size: var(--fs-ui); border-collapse: collapse; }
+.src-cost-table td { padding: 6px 8px 6px 0; border-top: 1px solid var(--line); vertical-align: top; }
+.src-cost-table td:first-child { font-weight: 560; white-space: nowrap; }
+.src-cost-table td.num { text-align: right; white-space: nowrap; }
+.src-cost-table tr.muted td { color: var(--text-3); }
+.src-n:empty { background: none; }  /* unticked: the same space, so every name lines up */
+.src-row { position: relative; background: var(--surface); }
+.src-hint { margin: 2px 0 var(--sp-3); }
+.te-head .tz-head { margin-left: auto; overflow: visible; }
+.te-head .tz-head .tz-btn .icon { color: inherit; }
+.te-head .tz-head .tz-v { font-size: var(--fs-caption); }

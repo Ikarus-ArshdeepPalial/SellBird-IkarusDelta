@@ -30,6 +30,9 @@ def cfg(tmp_path):
 def test_numbers_save_and_keep_a_backup(cfg):
     limits.save_limit(cfg, "max_daily_sends", "40")
     limits.save_limit(cfg, "max_bounce_rate", "3")
+    assert load_config(str(cfg)).channels.email.cloud_days_ahead == 7
+    limits.save_limit(cfg, "cloud_days_ahead", "10")
+    assert load_config(str(cfg)).channels.email.cloud_days_ahead == 10
     c = load_config(str(cfg))
     assert c.channels.email.max_daily_sends == 40
     assert c.channels.email.max_bounce_rate == pytest.approx(0.03)
@@ -39,6 +42,7 @@ def test_numbers_save_and_keep_a_backup(cfg):
 def test_bad_values_are_refused_and_nothing_written(cfg):
     before = cfg.read_text(encoding="utf-8")
     for key, value in [("max_daily_sends", "0"), ("per_inbox_daily_cap", "abc"),
+                       ("cloud_days_ahead", "0"), ("cloud_days_ahead", "15"),
                        ("send_window", {"on": True, "start": "17:00", "end": "08:00"}),
                        ("quiet_hours", {"start": "22:00", "end": "07:00", "timezone": "Mars/Base"}),
                        ("nope", 1)]:

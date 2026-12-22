@@ -3341,6 +3341,7 @@ async def get_limits():
         "provider": email.provider,
         "max_daily_sends": email.max_daily_sends,
         "per_inbox_daily_cap": email.per_inbox_daily_cap,
+        "cloud_days_ahead": email.cloud_days_ahead,
         "max_bounce_rate": email.max_bounce_rate,
         "send_to_risky": bool(email.send_to_risky),
         "follow_ups": bool(email.follow_ups),
@@ -3671,6 +3672,26 @@ async def get_outbox_api(sent: str = "all"):
         }
     except Exception as e:
         return {"error": str(e)}
+
+
+@app.get("/api/outbox/{item_id}/zone")
+async def outbox_zone(item_id: str):
+    """The recipient's time zone, so the Outbox can show a time as theirs.
+    {"zone": ""} when Sellbird can't tell where they are."""
+    from sellbird.config import load_config
+    from sellbird.send_window import recipient_zone
+    state = _state()
+    await state.init_db()
+    row = await state.get_outbox_item(item_id)
+    if not row:
+        return JSONResponse({"error": "No such email."}, status_code=404)
+    prospect = await state.get_prospect(row["prospect_id"]) if row["prospect_id"] else None
+    try:
+        zone = await recipient_zone(state, prospect, load_config(str(_resolve_config_file())))
+    except Exception as e:
+        logger.warning(f"Outbox: couldn't work out a time zone ({type(e).__name__})")
+        zone = ""
+    return {"zone": zone}
 
 
 @app.get("/api/sending-mode")
@@ -4404,7 +4425,9 @@ async def get_cloud(request: Request):
         there = {i["address"]: i for i in (await cloud_send.state_of(server))["inboxes"]}
     except cloud_send.CloudError as e:
         return {**out, "problem": str(e)}
-    for inbox in (await _cloud_sender(state)._load_inboxes()).inboxes.values():
+    sender = _cloud_sender(state)
+    out["days_ahead"] = cloud_send.days_ahead(sender.config)
+    for inbox in (await sender._load_inboxes()).inboxes.values():
         address = inbox.address.strip().lower()
         found = there.get(address)
         gmail = getattr(inbox.provider, "name", "") == "gmail"
@@ -5290,6 +5313,7 @@ async def get_discovery_providers():
             "providers": menu,
             "default": DEFAULT_PROVIDER,
             "selected": await state.get_setting("discovery_provider") or DEFAULT_PROVIDER,
+            "picks": _json_list(await state.get_setting(DISCOVERY_PICKS)),
             "running": bool(_discovery_task and not _discovery_task.done()),
             "running_kind": _discovery_kind,
             "progress": await _running_line(state),
@@ -5336,34 +5360,93 @@ async def estimate_discovery(request: Request):
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
-@app.post("/api/discover/plan")
-async def plan_discovery(request: Request):
-    """The calculator: what finding N new companies takes (searches, cost) and
-    which of the person's limits it would go past. Runs nothing."""
+DISCOVERY_PICKS = "discovery_picks"   # the sources picked on Find businesses, in order (JSON)
+
+
+def _json_list(raw) -> list:
+    try:
+        value = json.loads(raw or "[]")
+    except (ValueError, TypeError):
+        return []
+    return [str(v) for v in value] if isinstance(value, list) else []
+
+
+def _picked_sources(body: dict) -> list[str]:
+    """The sources a plan uses, in order: {"providers": [...]}, or one {"provider"}."""
+    keys = body.get("providers")
+    if not isinstance(keys, list) or not keys:
+        keys = [body.get("provider") or ""]
+    return list(dict.fromkeys(str(k) for k in keys if k))
+
+
+def _plan_sources(config, keys: list[str], count: int, cities, preset: str) -> dict:
+    """Each picked source's plan for ``count`` new companies, in the order
+    they run. One that can't run (no key, or can't search what they sell to)
+    says why and costs nothing. A later source runs only while the ones
+    before it are short, so a run costs from ``cost_least`` (the first one
+    finds them all) to ``cost_most`` (every one runs in full), never more."""
     from sellbird import standing_orders as so
     from sellbird.collectors.discover import PROVIDERS, cant_search_message
+    from sellbird.config import load_env
+    env = load_env().model_dump()
+    rows = []
+    for key in keys:
+        if key not in PROVIDERS:
+            raise ValueError(f"unknown provider {key!r}")
+        row = {"provider": key, "label": so._label(key), "plan": None, "problem": "",
+               "estimated_cost": 0.0, "query_count": 0, "per_search": 0, "skipped_message": ""}
+        try:
+            plan = so.plan_for_count(config, key, count, cities, preset)
+        except so.OrdersError as e:
+            row["problem"] = str(e)
+        else:
+            row.update(plan=plan, estimated_cost=plan["estimate"], query_count=len(plan["queries"]),
+                       per_search=plan["per_search"], most=plan["most"],
+                       skipped_message=cant_search_message(key, plan["skipped"], False) if plan["skipped"] else "")
+            if not PROVIDERS[key].configured(env):
+                row["problem"] = "needs its key in .env"
+        rows.append(row)
+    runs = [r for r in rows if not r["problem"]]
+    return {"rows": rows, "runs": runs,
+            "cost_least": round(runs[0]["estimated_cost"], 4) if runs else 0.0,
+            "cost_most": round(sum(r["estimated_cost"] for r in runs), 4)}
+
+
+@app.post("/api/discover/plan")
+async def plan_discovery(request: Request):
+    """The calculator: what finding N new companies takes with the picked
+    sources, in order (searches and cost for each), and which of the
+    person's limits it would go past. Runs nothing."""
     from sellbird.config import load_config
     body = await _json_body(request)
-    provider = str(body.get("provider") or "")
-    if provider not in PROVIDERS:
-        return JSONResponse({"error": f"unknown provider {provider!r}"}, status_code=400)
+    keys = _picked_sources(body)
+    if not keys:
+        return JSONResponse({"error": "Pick a source."}, status_code=400)
     cities = body.get("cities") if isinstance(body.get("cities"), list) else []
     try:
-        plan = so.plan_for_count(load_config(), provider, int(body.get("count") or 100),
-                                 cities, str(body.get("preset") or ""))
-    except (so.OrdersError, ValueError) as e:
+        count = max(1, int(body.get("count") or 100))
+        p = _plan_sources(load_config(), keys, count, cities, str(body.get("preset") or ""))
+    except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
+    if not p["runs"]:
+        first = p["rows"][0]
+        return JSONResponse({"error": first["problem"] if len(keys) == 1 else
+                             "None of these sources can run: " + "; ".join(
+                                 f"{r['label']}: {r['problem']}" for r in p["rows"])}, status_code=400)
     state = _state()
     await state.init_db()
     room = await _room_today(state)
+    lead = p["runs"][0]
     return {
-        "provider": provider, "count": plan["count"],
-        "query_count": len(plan["queries"]), "queries": [q.keyword() for q in plan["queries"]],
-        "per_search": plan["per_search"], "depth": plan["depth"],
-        "estimated_cost": plan["estimate"], "free": PROVIDERS[provider].estimate(plan["queries"]) == 0,
-        "most": plan["most"], "skipped": plan["skipped"],
-        "skipped_message": cant_search_message(provider, plan["skipped"], False) if plan["skipped"] else "",
-        **room, "over_limit": plan["count"] > room["new_left_today"],
+        "provider": lead["provider"], "providers": keys, "count": count,
+        "sources": [{k: v for k, v in r.items() if k != "plan"} for r in p["rows"]],
+        "query_count": lead["query_count"], "queries": [q.keyword() for q in lead["plan"]["queries"]],
+        "per_search": lead["per_search"], "depth": lead["plan"]["depth"],
+        "cost_least": p["cost_least"], "cost_most": p["cost_most"],
+        "estimated_cost": p["cost_most"], "free": p["cost_most"] == 0,
+        "most": sum(r["most"] for r in p["runs"]), "skipped": lead["plan"]["skipped"],
+        "skipped_message": lead["skipped_message"],
+        **room, "over_limit": count > room["new_left_today"],
     }
 
 
@@ -5394,14 +5477,14 @@ async def start_discovery(request: Request):
         from sellbird.pipeline import run_prospecting
 
         body = await request.json()
-        provider = body.get("provider") or ""
-        if provider not in PROVIDERS:
+        keys = _picked_sources(body)
+        unknown = [k for k in keys if k not in PROVIDERS]
+        if not keys or unknown:
             return JSONResponse({"success": False,
-                                 "message": f"unknown provider {provider!r}"},
+                                 "message": f"unknown provider {(unknown or [''])[0]!r}"},
                                 status_code=400)
 
         from sellbird import standing_orders as so
-        from sellbird.collectors.discover import cant_search_message
         config = load_config()
         state = _state()
         await state.init_db()
@@ -5416,17 +5499,25 @@ async def start_discovery(request: Request):
                                 status_code=409)
         cities = body.get("cities") if isinstance(body.get("cities"), list) else []
         try:
-            plan = so.plan_for_count(config, provider, count, cities, str(body.get("preset") or ""))
-        except (so.OrdersError, ValueError) as e:
+            p = _plan_sources(config, keys, count, cities, str(body.get("preset") or ""))
+        except ValueError as e:
             return JSONResponse({"success": False, "message": str(e)}, status_code=400)
-        # Spending stops a little over the estimate the person saw, never more.
-        max_spend = round(plan["estimate"] * so.APPROVED_SPEND_MARGIN, 4)
-        await state.set_setting("discovery_provider", provider)
-        _launch_discovery(state, config, provider, plan["queries"], max_spend, max_new=count)
-        skipped = plan["skipped"]
-        return {"success": True, "queries": len(plan["queries"]), "count": count,
-                "max_spend": max_spend, "skipped": skipped,
-                "skipped_message": cant_search_message(provider, skipped, False) if skipped else ""}
+        if not p["runs"]:
+            return JSONResponse({"success": False, "message": "; ".join(
+                f"{r['label']}: {r['problem']}" for r in p["rows"])}, status_code=400)
+        # Spending stops a little over the most the person saw, never more. The
+        # sources run in their order, each only while the ones before are short.
+        max_spend = round(p["cost_most"] * so.APPROVED_SPEND_MARGIN, 4)
+        lead, rest = p["runs"][0], p["runs"][1:]
+        await state.set_setting("discovery_provider", lead["provider"])
+        await state.set_setting(DISCOVERY_PICKS, json.dumps(keys))
+        _launch_discovery(state, config, lead["provider"], lead["plan"]["queries"], max_spend, max_new=count,
+                          also=[(r["provider"], r["plan"]["queries"]) for r in rest])
+        return {"success": True, "queries": sum(r["query_count"] for r in p["runs"]), "count": count,
+                "max_spend": max_spend, "skipped": lead["plan"]["skipped"],
+                "sources": [r["provider"] for r in p["runs"]],
+                "not_run": [{"provider": r["provider"], "problem": r["problem"]} for r in p["rows"] if r["problem"]],
+                "skipped_message": lead["skipped_message"]}
     except Exception as e:
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
 

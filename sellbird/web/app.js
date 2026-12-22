@@ -157,14 +157,18 @@ function badge(status) {
   return '<span class="badge t-' + m.tone + '">' + escHtml(m.label) + '</span>';
 }
 
-function formatDate(d) {
+function isoUtc(d) {
+  const t = String(d).trim().replace(' ', 'T');
+  return /^\d{4}-\d\d-\d\dT/.test(t) && !/[zZ]$|[+-]\d\d:?\d\d$/.test(t) ? t + 'Z' : t;  // stored UTC
+}
+
+// zone: show it in that time zone instead of this computer's.
+function formatDate(d, zone) {
   if (!d) return '';
   try {
-    let t = String(d).trim().replace(' ', 'T');
-    if (/^\d{4}-\d\d-\d\dT/.test(t) && !/[zZ]$|[+-]\d\d:?\d\d$/.test(t)) t += 'Z';  // stored UTC
-    const dt = new Date(t);
+    const dt = new Date(isoUtc(d));
     if (isNaN(dt)) return escHtml(d);
-    return dt.toLocaleString('en-US', {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});
+    return dt.toLocaleString('en-US', {month:'short',day:'numeric',hour:'numeric',minute:'2-digit', ...(zone ? {timeZone: zone} : {})});
   } catch { return escHtml(d); }
 }
 
@@ -1595,7 +1599,7 @@ async function setSignals(codes, status) {
 
 // ── Discover: pick a source, price it, then run it ──
 
-let _provider = null;
+let _picks = null;   // the sources picked on Find businesses, in the order they run
 let _discoverPoll = null;
 
 async function loadDiscoverProviders() {
@@ -1607,10 +1611,11 @@ async function loadDiscoverProviders() {
   // Never start on a source that can only fail: the saved one if it can search
   // what they sell to, else the first ready one that can.
   const usable = p => p && p.configured && p.can_search !== false;
-  if (!_provider) {
+  if (!_picks) {
+    const known = (data.picks || []).filter(k => data.providers.some(p => p.key === k));
     const saved = data.providers.find(p => p.key === (data.selected || data.default));
-    _provider = usable(saved) ? saved.key
-      : ((data.providers.find(usable) || saved || data.providers[0]).key);
+    _picks = known.length ? known : [usable(saved) ? saved.key
+      : ((data.providers.find(usable) || saved || data.providers[0]).key)];
   }
   renderProviderList();
 
@@ -1716,36 +1721,127 @@ function openProvider(key) {
       (p.caveat ? '<div class="caveat">' + escHtml(p.caveat) + '</div>' : '') +
     '</div>' +
     '<div class="modal-foot"><button class="btn btn-primary btn-sm" onclick="pickProvider(' + jsq(p.key) +
-      ');document.getElementById(\'prov-dialog\').close()">' + (p.key === _provider ? 'Selected' : 'Use this source') + '</button></div>';
+      ');document.getElementById(\'prov-dialog\').close()">' + ((_picks || []).includes(p.key) ? 'Picked' : 'Use this source') + '</button></div>';
   d.showModal();
 }
 
-// The Source list in the Plan card: pick a row; (i) opens what it does, costs
-// and needs. A source that can't search what they sell to says so on its row.
+// The Source list in the Plan card: tick the sources, drag them into the order
+// they run; (i) opens what one does, costs and needs. A source that can't
+// search what they sell to says so on its row.
 function renderProviderList() {
   const el = document.getElementById('discover-providers');
   if (!el) return;
-  el.innerHTML = '<div class="prov-list" role="radiogroup" aria-label="Source">' + _providers.map(p => {
-    const on = p.key === _provider;
-    const tag = p.can_search === false
-      ? '<span class="badge t-waiting">can\'t search your industries</span>'
-      : p.configured ? '<span class="badge t-good">ready</span>'
-      : '<span class="badge t-waiting">needs a key</span>';
-    return '<div class="prov-row' + (on ? ' selected' : '') + '" role="radio" tabindex="0" aria-checked="' + on +
-      '" onclick="pickProvider(' + jsq(p.key) + ')" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();pickProvider(' + jsq(p.key) + ')}">' +
-      '<span class="prov-radio" aria-hidden="true"></span>' +
-      '<span class="prov-name">' + escHtml(p.label) + '</span>' +
-      '<span class="prov-cost">' + escHtml(p.cost_note) + '</span>' + tag +
-      '<button type="button" class="btn btn-ghost btn-sm btn-icon prov-info" aria-label="About ' + escHtml(p.label) +
-        '" title="Details" onclick="event.stopPropagation();openProvider(' + jsq(p.key) + ')">' + icon('info') + '</button>' +
-    '</div>';
-  }).join('') + '</div>';
+  el.innerHTML = srcPickHtml('disc', _providers, _picks || [], p =>
+    (p.can_search === false ? '<span class="badge t-waiting">can\'t search your industries</span>'
+      : p.configured ? '<span class="badge t-good">ready</span>' : '<span class="badge t-waiting">needs a key</span>') +
+    '<button type="button" class="btn btn-ghost btn-sm btn-icon prov-info" aria-label="About ' + escHtml(p.label) +
+      '" title="Details" onclick="openProvider(' + jsq(p.key) + ')">' + icon('info') + '</button>',
+    picks => { _picks = picks; planChanged(); });
+}
+
+// ── Sources in an order: tick to use one, drag (or ↑ ↓) to set the order ──
+// Find businesses (your own run) and Auto-search (the order the agent and
+// Sellbird try them in) both use this. Only ticked ones have an order.
+const _srcPick = {};
+let _srcDrag = null;
+
+function srcPickHtml(name, all, picked, extra, onChange) {
+  const on = picked.filter(k => all.some(p => p.key === k));
+  _srcPick[name] = {all, picked: on, extra, onChange};
+  const rows = [...on.map(k => all.find(p => p.key === k)), ...all.filter(p => !on.includes(p.key))];
+  const btn = (p, i, step, sym) => '<button type="button" class="btn btn-ghost btn-sm btn-icon src-move" aria-label="Move ' +
+    escHtml(p.label) + (step < 0 ? ' up' : ' down') + '" onclick="srcMove(' + jsq(name) + ',' + jsq(p.key) + ',' + step + ')"' +
+    ((step < 0 ? i === 0 : i === on.length - 1) ? ' disabled' : '') + '>' + sym + '</button>';
+  return '<div class="prov-list src-pick" id="srcpick-' + name + '" data-name="' + escHtml(name) + '" ondragover="srcOver(event)" ondrop="event.preventDefault()">' +
+    rows.map(p => {
+      const i = on.indexOf(p.key), ticked = i >= 0;
+      return '<div class="prov-row src-row' + (ticked ? ' selected' : '') + '" data-key="' + escHtml(p.key) + '"' +
+        (ticked ? ' draggable="true" ondragstart="srcStart(event)" ondragend="srcEnd()"' : '') + '>' +
+        '<span class="src-grip" aria-hidden="true">' + (ticked ? '⠿' : '') + '</span>' +
+        '<label class="src-main"><input type="checkbox"' + (ticked ? ' checked' : '') + ' onchange="srcTick(' + jsq(name) + ',' +
+          jsq(p.key) + ',this.checked)"><span class="src-n">' + (ticked ? i + 1 : '') + '</span>' +
+          '<span class="prov-name">' + escHtml(p.label) + '</span></label>' +
+        '<span class="prov-cost">' + escHtml(p.cost_note || '') + '</span>' + (extra ? extra(p) : '') +
+        (ticked && on.length > 1 ? btn(p, i, -1, '↑') + btn(p, i, 1, '↓') : '') + '</div>';
+    }).join('') + '</div>';
+}
+
+// Rows slide to their new place instead of jumping (none with reduced motion).
+function srcSlide(rows, before) {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  rows.forEach(r => {
+    const d = before.get(r.dataset.key) - r.getBoundingClientRect().top;
+    if (d) r.animate([{transform: 'translateY(' + d + 'px)'}, {transform: 'none'}], {duration: 200, easing: 'cubic-bezier(.2,.8,.2,1)'});
+  });
+}
+function srcTops(box) {
+  return new Map([...box.querySelectorAll('.src-row')].map(r => [r.dataset.key, r.getBoundingClientRect().top]));
+}
+
+function srcSet(name, picked) {
+  const s = _srcPick[name], el = document.getElementById('srcpick-' + name);
+  if (!s || !el) return;
+  const before = srcTops(el);
+  el.outerHTML = srcPickHtml(name, s.all, picked, s.extra, s.onChange);
+  const box = document.getElementById('srcpick-' + name);
+  srcSlide([...box.querySelectorAll('.src-row')].filter(r => before.has(r.dataset.key)), before);
+  if (s.onChange) s.onChange(_srcPick[name].picked.slice());
+}
+
+function srcTick(name, key, on) {
+  const p = _srcPick[name].picked.filter(k => k !== key);
+  srcSet(name, on ? [...p, key] : p);
+}
+
+function srcMove(name, key, step) {
+  const p = _srcPick[name].picked.slice(), i = p.indexOf(key), j = i + step;
+  if (i < 0 || j < 0 || j >= p.length) return;
+  [p[i], p[j]] = [p[j], p[i]];
+  srcSet(name, p);
+  const b = document.querySelector('#srcpick-' + name + ' [data-key="' + CSS.escape(key) + '"] .src-move:not([disabled])');
+  if (b) b.focus();
+}
+
+// Dragging: the row moves through the list as you go and the others slide
+// out of its way; letting go keeps the order you see.
+function srcStart(e) {
+  _srcDrag = e.currentTarget;
+  e.dataTransfer.effectAllowed = 'move';
+  e.dataTransfer.setData('text/plain', _srcDrag.dataset.key);
+  requestAnimationFrame(() => _srcDrag && _srcDrag.classList.add('dragging'));
+}
+
+function srcOver(e) {
+  const row = _srcDrag && e.target.closest && e.target.closest('.src-row.selected');
+  if (!_srcDrag) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  if (!row || row === _srcDrag || row.parentNode !== _srcDrag.parentNode) return;
+  const box = row.parentNode, rows = [...box.querySelectorAll('.src-row.selected')];
+  const below = rows.indexOf(_srcDrag) < rows.indexOf(row), r = row.getBoundingClientRect();
+  // Only once past the middle of the row, so it doesn't flicker back and forth.
+  if (below ? e.clientY < r.top + r.height / 2 : e.clientY > r.top + r.height / 2) return;
+  const before = srcTops(box);
+  box.insertBefore(_srcDrag, below ? row.nextSibling : row);
+  box.querySelectorAll('.src-row.selected').forEach((x, i) => { x.querySelector('.src-n').textContent = i + 1; });
+  srcSlide([...box.querySelectorAll('.src-row')].filter(x => x !== _srcDrag), before);
+}
+
+function srcEnd() {
+  const row = _srcDrag;
+  _srcDrag = null;
+  if (!row) return;
+  row.classList.remove('dragging');
+  const box = row.parentNode, name = box && box.dataset.name;
+  if (!name || !_srcPick[name]) return;
+  const order = [...box.querySelectorAll('.src-row.selected')].map(x => x.dataset.key);
+  if (order.join() !== _srcPick[name].picked.join()) srcSet(name, order);
 }
 
 function discoverInputs() {
   const raw = document.getElementById('disc-cities').value.trim();
   return {
-    provider: _provider,
+    providers: _picks || [],
     // Semicolons or newlines, never commas: "Denver, CO" is one city.
     cities: raw ? raw.split(/[;\n]/).map(c => c.trim()).filter(Boolean) : [],
     preset: document.getElementById('disc-preset').value || '',
@@ -1753,7 +1849,11 @@ function discoverInputs() {
   };
 }
 
-function _money(d) { return d.free ? 'free' : 'about $' + d.estimated_cost.toFixed(2); }
+function _money(d) {
+  const most = d.cost_most !== undefined ? d.cost_most : d.estimated_cost, least = d.cost_least !== undefined ? d.cost_least : most;
+  if (!most) return 'free';
+  return least < most ? (least ? '$' + least.toFixed(2) : 'free') + ' to $' + most.toFixed(2) : 'about $' + most.toFixed(2);
+}
 
 function raiseLimitLink() {
   return '<a href="#limits" onclick="showTab(\'limits\');return false">Raise the limit</a>';
@@ -1783,16 +1883,27 @@ async function estimatePlan() {
     return;
   }
   _estimated = {body, d};
-  const src = _providers.find(p => p.key === body.provider);
   const notes = [];
   if (d.count > d.most) notes.push('These searches find ' + d.most + ' at most. Add places or industries for more.');
-  if (src && !src.configured) notes.push(escHtml(src.label) + ' needs a key in .env before it can run.');
+  const srcs = d.sources || [];
+  const runs = srcs.filter(s => !s.problem);
+  const money = v => !v ? 'Free' : v < 0.01 ? 'under $0.01' : '$' + v.toFixed(2);
+  const range = d.cost_least < d.cost_most;
   out.innerHTML = '<div class="estimate-box"><div class="amount ' + (d.free ? 'free' : 'paid') + '">' +
-      (d.free ? 'Free' : '$' + d.estimated_cost.toFixed(2)) + '</div>' +
-    '<p class="disc-sum">' + d.count + ' companies: ' + d.query_count + ' search' + (d.query_count === 1 ? '' : 'es') +
-      ', up to ' + d.per_search + ' results each.</p>' +
+      (d.free ? 'Free' : range ? money(d.cost_least) + ' to $' + d.cost_most.toFixed(2) : '$' + d.cost_most.toFixed(2)) + '</div>' +
+    (srcs.length > 1
+      ? '<table class="src-cost-table"><tbody>' + srcs.map((s, i) => '<tr' + (s.problem ? ' class="muted"' : '') + '><td>' + (i + 1) + '. ' +
+          escHtml(s.label) + '</td><td>' + (s.problem ? 'Skipped: ' + escHtml(s.problem)
+            : s.query_count + ' search' + (s.query_count === 1 ? '' : 'es') + ', up to ' + s.per_search + ' results each' +
+              (runs.indexOf(s) > 0 ? ', only if still short' : '')) + '</td><td class="num">' +
+          (s.problem ? '' : (runs.indexOf(s) > 0 && s.estimated_cost >= 0.01 ? 'up to ' : '') + money(s.estimated_cost)) + '</td></tr>').join('') +
+        '</tbody></table>' +
+        (range ? '<p class="disc-sum">' + money(d.cost_least) + ' if ' + escHtml(runs[0].label) + ' finds them all, $' + d.cost_most.toFixed(2) +
+          ' at most if every source runs in full. It never spends more than that.</p>' : '')
+      : '<p class="disc-sum">' + d.count + ' companies: ' + d.query_count + ' search' + (d.query_count === 1 ? '' : 'es') +
+        ', up to ' + d.per_search + ' results each.</p>') +
     notes.map(n => '<p class="disc-sum muted">' + n + '</p>').join('') +
-    (d.skipped_message ? '<p class="disc-sum muted">' + escHtml(d.skipped_message) + '</p>' : '') +
+    (d.skipped_message && srcs.length < 2 ? '<p class="disc-sum muted">' + escHtml(d.skipped_message) + '</p>' : '') +
     '</div>';
   renderRunCard(d);
 }
@@ -1804,21 +1915,18 @@ function renderRunCard(d) {
   const btn = document.getElementById('disc-run');
   const busy = !!_discoverPoll;
   if (!d) {
-    room.textContent = 'Estimate a plan first. Then this runs it, inside your limits.';
+    // One button: Estimate while there's no plan, then Find once there is.
+    const ready = (_picks || []).length && Number((document.getElementById('disc-count') || {}).value) > 0;
+    room.textContent = ready ? 'Estimate the plan to see what it costs. Then this runs it, inside your limits.'
+      : 'Pick at least one source and say how many companies.';
     note.innerHTML = '';
-    btn.disabled = true; btn.textContent = 'Estimate first';
+    btn.disabled = !ready || busy; btn.textContent = 'Estimate';
     return;
   }
   room.innerHTML = d.new_left_today
     ? 'Today you can add <b>' + d.new_left_today + '</b> more new compan' + (d.new_left_today === 1 ? 'y' : 'ies') +
       ' (your limit is ' + d.per_day + ' a day). ' + raiseLimitLink() + '.'
     : 'Today\'s limit of <b>' + d.per_day + '</b> new companies is reached. ' + raiseLimitLink() + ', or run it tomorrow.';
-  const src = _providers.find(p => p.key === _estimated.body.provider);
-  if (src && !src.configured) {
-    note.innerHTML = '<div class="test-result error">' + escHtml(src.label) + ' needs a key in .env first. Pick another source, or add the key.</div>';
-    btn.disabled = true; btn.textContent = 'Can\'t run this source yet';
-    return;
-  }
   if (d.over_limit) {
     note.innerHTML = d.new_left_today
       ? '<div class="test-result error">Your plan is ' + d.count + ' companies, more than today\'s limit allows (' +
@@ -1839,13 +1947,20 @@ function fitPlanToLimit(n) {
 }
 
 function pickProvider(key) {
-  _provider = key;
+  if ((_picks || []).includes(key)) return;
+  _picks = [...(_picks || []), key];
   renderProviderList();
   planChanged();
 }
 
 async function runDiscovery() {
-  if (!_estimated) return;
+  if (!_estimated) {
+    const btn = document.getElementById('disc-run');
+    btn.disabled = true; btn.textContent = 'Estimating…';
+    await estimatePlan();
+    if (!_estimated) renderRunCard(null);
+    return;
+  }
   const btn = document.getElementById('disc-run');
   btn.disabled = true;
   btn.textContent = 'Starting…';
@@ -1854,8 +1969,9 @@ async function runDiscovery() {
     body: JSON.stringify(_estimated.body),
   });
   if (data && data.success) {
+    const skip = (data.not_run || []).map(r => ((_providers.find(p => p.key === r.provider) || {}).label || r.provider) + ' is skipped: ' + r.problem + '.');
     showToast('Finding ' + data.count + ' companies. Progress is at the top of this page.' +
-      (data.skipped_message ? ' ' + data.skipped_message : ''), 'success');
+      (data.skipped_message ? ' ' + data.skipped_message : '') + (skip.length ? ' ' + skip.join(' ') : ''), 'success');
     window.scrollTo({top: 0, behavior: 'smooth'});
     loadJobChip();
   } else {
@@ -1951,6 +2067,10 @@ function renderDiscoverResult(report, running) {
       (report.profiled_companies ? stat('Websites read', report.profiled_companies) : '') +
       stat('Actual cost', report.actual_cost ? '$' + report.actual_cost.toFixed(4) : 'free') +
     '</div>' +
+    ((report.sources || []).length > 1 ? '<table class="src-cost-table"><tbody>' + report.sources.map((s, i) =>
+      '<tr><td>' + (i + 1) + '. ' + escHtml((_providers.find(p => p.key === s.provider) || {}).label || s.provider) + '</td><td>' +
+      (s.new_companies || 0) + ' new' + (s.stopped ? ' · ' + escHtml(s.stopped) : '') + '</td><td class="num">' +
+      (s.cost ? '$' + s.cost.toFixed(4) : 'free') + '</td></tr>').join('') + '</tbody></table>' : '') +
     discoverOutcome(report) +
     ((report.errors || []).length
       ? '<div class="card" style="margin-top:14px"><h2>Problems</h2>' +
@@ -2688,11 +2808,11 @@ async function loadOutbox() {
     table('Approved and scheduled', data.approved, [
       ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Step', r => r.step], ['Subject', r => r.subject],
       ['From', r => fromCell(r), true, true],
-      ['Sends', r => r.status === 'sending' ? badge(r.status) : escHtml(formatDate(r.send_at)), true, true],
+      ['Sends', r => r.status === 'sending' ? badge(r.status) : tzTime(r, r.send_at), true, true],
     ], cloudButton(data.approved) + go('See the calendar', "goTab('calendar')")) +
     table('Going out even if this PC is off', cloud, [
       ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Subject', r => r.subject],
-      ['From', r => fromCell(r), true, true], ['Sends', r => formatDate(r.send_at), true],
+      ['From', r => fromCell(r), true, true], ['Sends', r => tzTime(r, r.send_at), true, true],
       ['', r => '<button type="button" class="btn btn-ghost btn-sm" onclick="cloudTakeBack(' + jsq(r.id) + ')">Take back</button>', false, true],
     ], '<button type="button" class="btn btn-ghost btn-sm" onclick="cloudTakeBack()">Take all back</button>') + cloudNote(cloud, data.cloud_problem) +
     table('You\'re sending these', mine, [
@@ -2703,7 +2823,7 @@ async function loadOutbox() {
       'Once scheduled in Gmail, only Gmail can stop it: pausing Sellbird doesn\'t.</p>' : '') +
     table('Recently sent', data.sent, [
       ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Step', r => r.step || '—'], ['Subject', r => r.subject],
-      ['Sent', r => formatDate(r.sent_at) + (r.sent_by === 'you' ? ' · by you' : ''), true],
+      ['Sent', r => tzTime(r, r.sent_at) + (r.sent_by === 'you' ? ' · by you' : ''), true, true],
       ['Opened', r => openedCell(r), true, true],
     ], go('Open the numbers', "openStat('sent')"), sentBar) +
     table('Didn\'t send', data.failed, [
@@ -2861,6 +2981,61 @@ async function byYou(id, on) {
   loadOutbox();
 }
 
+// ── A time in the recipient's own time zone (GET /api/outbox/{id}/zone) ──
+// The clock beside a time flips that row between your time and theirs. What's
+// flipped stays flipped when the Outbox redraws.
+const _tzZone = {}, _tzOn = new Set();
+
+function tzTime(r, iso, plain) {
+  if (!iso) return '';
+  const on = _tzOn.has(r.id) && _tzZone[r.id];
+  const text = on ? formatDate(iso, _tzZone[r.id]) + ' ' + tzName(iso, _tzZone[r.id]) : formatDate(iso);
+  return '<span class="tz-time' + (on ? ' on' : '') + '" data-tz="' + escHtml(r.id) + '" data-at="' + escHtml(iso) + '">' +
+    '<span class="tz-v">' + escHtml(text) + '</span>' + (plain ? '' :
+    '<button type="button" class="tz-btn" aria-pressed="' + !!on + '" title="' + (on ? 'Show your time' : 'Show their time') +
+    '" aria-label="' + (on ? 'Show your time' : 'Show their time') + '" onclick="tzFlip(' + jsq(r.id) + ')">' + icon('clock') + '</button>') + '</span>';
+}
+
+function tzName(iso, zone) {
+  try {
+    const p = new Intl.DateTimeFormat('en-US', {timeZone: zone, timeZoneName: 'short', hour: 'numeric'}).formatToParts(new Date(isoUtc(iso)));
+    return (p.find(x => x.type === 'timeZoneName') || {}).value || zone;
+  } catch { return zone; }
+}
+
+async function tzFlip(id) {
+  if (_tzOn.has(id)) _tzOn.delete(id);
+  else {
+    if (!(id in _tzZone)) {
+      const d = await api('/api/outbox/' + encodeURIComponent(id) + '/zone');
+      if (!d || d.error) { showToast(failMsg(d, 'Couldn\'t find their time zone.'), 'error'); return; }
+      _tzZone[id] = d.zone || '';
+    }
+    if (!_tzZone[id]) { showToast('Sellbird doesn\'t know where they are, so it can\'t show their time.', 'error'); return; }
+    _tzOn.add(id);
+  }
+  document.querySelectorAll('.tz-time[data-tz="' + CSS.escape(id) + '"]').forEach(el => {
+    const holder = document.createElement('span');
+    holder.innerHTML = tzTime({id}, el.dataset.at, !el.querySelector('.tz-btn'));
+    el.replaceWith(holder.firstChild);
+  });
+  document.querySelectorAll('.tz-head[data-tzh="' + CSS.escape(id) + '"]').forEach(el => {
+    const holder = document.createElement('span');
+    holder.innerHTML = tzHead(id);
+    el.replaceWith(holder.firstChild);
+  });
+}
+
+// One clock for a whole box of times (the tracking box): flips every time in it.
+function tzHead(id) {
+  const on = _tzOn.has(id) && _tzZone[id];
+  const what = on ? 'Show your time' : 'Show their time';
+  return '<span class="tz-head tz-time' + (on ? ' on' : '') + '" data-tzh="' + escHtml(id) + '">' +
+    (on ? '<span class="tz-v">their time, ' + escHtml(tzName(new Date().toISOString(), _tzZone[id])) + '</span>' : '') +
+    '<button type="button" class="tz-btn" aria-pressed="' + !!on + '" title="' + what + '" aria-label="' + what +
+    '" onclick="tzFlip(' + jsq(id) + ')">' + icon('clock') + '</button></span>';
+}
+
 // Opens a tracked email had (sellbird/tracking.py): "—" when it wasn't tracked.
 function openedCell(r) {
   if (r.bounced_at) return '<span class="mini t-bad">Bounced</span>';
@@ -2868,7 +3043,7 @@ function openedCell(r) {
   const n = r.open_count || 0, c = r.click_count || 0;
   const clicks = c ? (c === 1 ? '1 click' : c + ' clicks') : '';
   if (!n) return clicks || 'Not yet';
-  return escHtml(formatDate(r.last_opened_at || r.first_opened_at)) + (n > 1 ? ' · ' + n + ' times' : '') + (clicks ? ' · ' + clicks : '');
+  return tzTime(r, r.last_opened_at || r.first_opened_at) + (n > 1 ? ' · ' + n + ' times' : '') + (clicks ? ' · ' + clicks : '');
 }
 
 // A short "What [agent] did here": the writing and sending lines of the log.
@@ -6574,9 +6749,8 @@ function ordersHtml(s) {
       '<button class="btn btn-primary btn-sm" onclick="ordersAnswer(' + jsq(r.id) + ',\'approve\')">Approve and search</button> ' +
       '<button class="btn btn-secondary btn-sm" onclick="ordersAnswer(' + jsq(r.id) + ',\'reject\')">Turn down</button></div>').join('') +
     '</div></section>' : '';
-  const src = (s.sources || []).map(x => '<label class="cohort-pick"><input type="checkbox" name="so-src" value="' + escHtml(x.key) + '"' +
-    ((o.providers || []).includes(x.key) ? ' checked' : '') + '> ' + escHtml(x.label) +
-    ' <span class="s">' + escHtml(x.cost_note || '') + (x.configured ? '' : ' (needs its key in .env)') + '</span></label>').join('<br>');
+  const src = srcPickHtml('so', s.sources || [], o.providers || [],
+    x => x.configured ? '' : '<span class="badge t-waiting">needs a key</span>');
   const num = (id, label, value, step, hint) => '<div class="form-group"><label class="form-label" for="' + id + '">' + label +
     '</label><input class="form-input" id="' + id + '" type="number" min="0" step="' + step + '" value="' + escHtml(String(value)) + '">' +
     (hint ? '<div class="form-hint">' + hint + '</div>' : '') + '</div>';
@@ -6592,7 +6766,8 @@ function ordersHtml(s) {
     '</p></div>' +
     '<span class="tag ' + (o.enabled ? 'good' : '') + '">' + (o.enabled ? 'On' : 'Off') + '</span></div>' +
     '<div style="padding:var(--sp-3) var(--sp-4)">' +
-    '<p class="form-label">Sources it may use without asking</p><div class="form-group">' + src + '</div>' +
+    '<p class="form-label">Sources it may use without asking</p><p class="s src-hint">It tries them in this order, and moves to the next only ' +
+      'while it still needs more. Drag to change the order.</p><div class="form-group">' + src + '</div>' +
     '<div class="form-row form-row-top">' +
     num('so-budget', 'Weekly budget ($)', o.max_spend_per_week, '0.5', '0 means free sources only.') +
     num('so-perday', 'New companies a day', o.max_new_companies_per_day, '1', 'The most it adds in one day.') +
@@ -6611,7 +6786,7 @@ async function ordersSave(enabled) {
   const on = id => { const el = document.getElementById(id); return !!(el && el.checked); };
   const body = {
     enabled: enabled,
-    providers: Array.from(document.querySelectorAll('input[name="so-src"]:checked')).map(x => x.value),
+    providers: ((_srcPick.so || {}).picked || []).slice(),
     max_spend_per_week: val('so-budget'), max_new_companies_per_day: val('so-perday'),
     min_untouched_companies: val('so-below'), agent_may_start: on('so-agent'), ask_before_each_run: on('so-ask'),
   };
@@ -6671,6 +6846,8 @@ function limitsHtml(d) {
       le('send_window', 'Sending hours', w ? 'Their local time' + (w.weekdays_only ? ', weekdays only' : '') + '. <code>channels.email.send_window</code>'
                           : 'No window set. <code>channels.email.send_window</code>',
         w ? escHtml(w.start) + ' to ' + escHtml(w.end) : 'Any time') +
+      le('cloud_days_ahead', 'Days ahead, while this PC is off', 'How far ahead emails are handed to the cloud. The daily limits and sending hours here still apply. <code>channels.email.cloud_days_ahead</code>',
+        Number(d.cloud_days_ahead) === 1 ? '1 day' : escHtml(String(d.cloud_days_ahead)) + ' days') +
       le('quiet_hours', 'Quiet hours', 'Sellbird does nothing in these hours, ' + escHtml(q.timezone || '') + '. <code>usage.quiet_hours</code>',
         escHtml(q.start || '') + ' to ' + escHtml(q.end || '')) +
       le('follow_ups', 'Follow-ups', 'They stop on a reply, a booked meeting or an opt-out. ' +
@@ -6736,6 +6913,8 @@ function limitEditor(key) {
       '<p class="s">New inboxes: keep it low (20 to 30 a day) for the first weeks.</p>';
     case 'per_inbox_daily_cap': return '<div class="lim-grid">' + num('Most one inbox sends a day', d.per_inbox_daily_cap, 1, 500) + '</div>' +
       '<p class="s">Around 30 to 50 per inbox keeps it out of spam.</p>';
+    case 'cloud_days_ahead': return '<div class="lim-grid">' + num('Days ahead (1 to 14)', d.cloud_days_ahead, 1, 14) + '</div>' +
+      '<p class="s">7 covers a weekend. Emails already in the cloud keep their times if you lower this.</p>';
     case 'max_bounce_rate': return '<div class="lim-grid">' + num('Pause all sending past this many bounces, in %', Math.round(d.max_bounce_rate * 100), 1, 20) + '</div>' +
       '<p class="s">5% is a safe line. Above 2% means the address checks need attention.</p>';
     case 'send_window': return limCheck('lim-on', 'Only send cold email in these hours', !!w, 'In each person\'s own time when Sellbird knows it. Replies are never held.') +
@@ -6799,7 +6978,7 @@ async function limitSave(key) {
   const v = id => ((document.getElementById(id) || {}).value || '').trim();
   const on = id => !!(document.getElementById(id) || {}).checked;
   let value;
-  if (['max_daily_sends', 'per_inbox_daily_cap', 'max_bounce_rate'].includes(key)) value = v('lim-v');
+  if (['max_daily_sends', 'per_inbox_daily_cap', 'max_bounce_rate', 'cloud_days_ahead'].includes(key)) value = v('lim-v');
   else if (key === 'send_window') value = {on: on('lim-on'), start: v('lim-start'), end: v('lim-end'), weekdays_only: on('lim-weekdays')};
   else if (key === 'quiet_hours') value = {start: v('lim-start'), end: v('lim-end'), timezone: v('lim-tz')};
   else if (key === 'text_quiet_hours') value = {start: v('lim-start'), end: v('lim-end')};
@@ -6999,21 +7178,23 @@ function trackHtml(e) {
   if (e.status !== 'sent') return '';
   const row = (k, v) => '<div><dt>' + k + '</dt><dd>' + v + '</dd></div>';
   const times = n => n === 1 ? 'Once' : n + ' times';
+  // Every time here flips together, with the clock in the box's header.
+  const at = iso => tzTime(e, iso, true);
   // Each time, behind one click so the box stays about as tall as the email.
   const list = (key, label, evs) => '<details data-k="' + escHtml(e.id + key) + '"><summary>' + label + '</summary><ul>' + evs.map(ev =>
-    '<li>' + escHtml(formatDate(ev.at)) + (ev.auto ? ' <span class="muted">mail scanner, not counted</span>' : '') + '</li>').join('') + '</ul></details>';
+    '<li>' + at(ev.at) + (ev.auto ? ' <span class="muted">mail scanner, not counted</span>' : '') + '</li>').join('') + '</ul></details>';
   const evs = e.events || [], opens = evs.filter(x => x.kind === 'open'), n = e.open_count || 0;
   // A box like the email's own, named after it.
   const box = inner => '<div class="thread-email trk-box"><div class="te-head">' + icon('usage') + '<b>' +
-    (e.kind === 'own' ? 'Your email' : e.kind === 'reply' ? 'Reply' : 'Email ' + escHtml(String(e.step))) + '</b><span>tracking</span></div><div class="trk-in">' + inner + '</div></div>';
-  let h = '<dl class="trk">' + row('Sent', escHtml(formatDate(e.sent_at))) +
+    (e.kind === 'own' ? 'Your email' : e.kind === 'reply' ? 'Reply' : 'Email ' + escHtml(String(e.step))) + '</b><span>tracking</span>' + tzHead(e.id) + '</div><div class="trk-in">' + inner + '</div></div>';
+  let h = '<dl class="trk">' + row('Sent', at(e.sent_at)) +
     row('Delivery', e.bounced_at ? '<span class="mini t-bad">Bounced</span>' : '<span class="mini t-good" title="Nothing came back. Gmail doesn\'t confirm delivery, so it can still be in spam.">No bounce</span>');
-  if (e.bounced_at) h += row('Came back', escHtml(formatDate(e.bounced_at)));
+  if (e.bounced_at) h += row('Came back', at(e.bounced_at));
   if (!e.track_id) return box(h + row('Opened', '<span class="muted">Not tracked</span>') + '</dl>');
   if (e.bounced_at && !n && !e.click_count) return box(h + '</dl>');
   h += row('Opened', n ? '<b>' + times(n) + '</b>' : 'Not yet');
-  if (n > 1) h += row('First', escHtml(formatDate(e.first_opened_at))) + row('Last', escHtml(formatDate(e.last_opened_at)));
-  else if (n) h += row('When', escHtml(formatDate(e.last_opened_at)));
+  if (n > 1) h += row('First', at(e.first_opened_at)) + row('Last', at(e.last_opened_at));
+  else if (n) h += row('When', at(e.last_opened_at));
   h += '</dl>';
   if (opens.length > 1) h += '<div class="trk-list">' + list('o', 'Every open', opens) + '</div>';
   const links = e.track_links || [];

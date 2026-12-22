@@ -50,7 +50,7 @@ MEMBER_ROUTES: tuple[str, ...] = (
     r"/api/campaigns", r"/api/campaigns/[^/]+/report",
     r"/api/companies", r"/api/companies/[^/]+/(?:contacts|profile)",
     r"/api/prospects", r"/api/prospects/[^/]+", r"/api/prospects/[^/]+/stage",
-    r"/api/conversations", r"/api/outbox", r"/api/signals", r"/api/leads",
+    r"/api/conversations", r"/api/outbox", r"/api/outbox/[^/]+/zone", r"/api/signals", r"/api/leads",
     r"/api/mentions", r"/api/social", r"/api/social/playbooks/[^/]+", r"/api/texting",
 )
 _MEMBER = [re.compile(p) for p in MEMBER_ROUTES]
