@@ -311,6 +311,7 @@ _WORDS: tuple[tuple[str, str | None], ...] = (
     (r"/api/library(?:/.*)?", "changed the pictures and links"),
     (r"/api/companies/pick-setting", "changed whether new companies wait to be picked"),
     (r"/api/companies/look", None),
+    (r"/api/companies/[^/]+/location", "changed where a company is"),
     (r"/api/companies", "added a company"),
     (r"/api/feedback", "rated something"),
     (r"/api/texts", "drafted a text"),

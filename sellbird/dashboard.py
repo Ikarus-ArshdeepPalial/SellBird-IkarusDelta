@@ -1389,6 +1389,29 @@ async def get_company_profile(company_id: str):
     return {"company": rows[0], "register": register, "observations": observations}
 
 
+@app.post("/api/companies/{company_id}/location")
+async def company_location(company_id: str, request: Request):
+    """Say where a company is: {"location": "Austin, TX"}. Its people's time
+    zones are worked out again from it, for sending hours and the clock in
+    Outbound. Empty clears it."""
+    body = await _json_body(request)
+    location = " ".join(str(body.get("location") or "").split())[:120]
+    state = _state()
+    await state.init_db()
+    if not await state.get_company(company_id):
+        return _refuse("No such company.", 404)
+    cleared = await state.set_company_location(company_id, location)
+    from sellbird.send_window import zone_for
+    zone = zone_for(location) if location else ""
+    await state.log_action(action_type="company_location_set", agent=_who(request),
+                           details={"company_id": company_id, "location": location, "zone": zone})
+    msg = "Location saved." if location else "Location cleared."
+    if location:
+        msg += f" Their time zone is {zone}." if zone else (
+            " Sellbird can't tell the time zone from it yet: add the state, province or country.")
+    return {"success": True, "message": msg, "zone": zone, "people": cleared}
+
+
 @app.get("/api/companies/{company_id}/contacts")
 async def get_company_contacts(company_id: str):
     """Get all contacts for a specific company."""
@@ -3414,6 +3437,7 @@ async def get_limits():
         "max_daily_sends": email.max_daily_sends,
         "per_inbox_daily_cap": email.per_inbox_daily_cap,
         "cloud_days_ahead": email.cloud_days_ahead,
+        "unknown_timezone": (window.unknown_timezone if window else ""),
         "max_bounce_rate": email.max_bounce_rate,
         "send_to_risky": bool(email.send_to_risky),
         "follow_ups": bool(email.follow_ups),
@@ -3748,10 +3772,12 @@ async def get_outbox_api(sent: str = "all"):
 
 @app.get("/api/outbox/{item_id}/zone")
 async def outbox_zone(item_id: str):
-    """The recipient's time zone, so the Outbox can show a time as theirs.
-    {"zone": ""} when Sellbird can't tell where they are."""
+    """The recipient's time zone, so the Outbox can show a time as theirs:
+    {"zone", "likely"}. "likely" when it's a guess (their email's country
+    ending, prospect_country, a country's main zone). {"zone": ""} when
+    Sellbird can't tell, with "fallback": the zone their emails go out in."""
     from sellbird.config import load_config
-    from sellbird.send_window import recipient_zone
+    from sellbird.send_window import recipient_zone, unknown_zone
     state = _state()
     await state.init_db()
     row = await state.get_outbox_item(item_id)
@@ -3759,11 +3785,14 @@ async def outbox_zone(item_id: str):
         return JSONResponse({"error": "No such email."}, status_code=404)
     prospect = await state.get_prospect(row["prospect_id"]) if row["prospect_id"] else None
     try:
-        zone = await recipient_zone(state, prospect, load_config(str(_resolve_config_file())))
+        config = load_config(str(_resolve_config_file()))
+        zone = await recipient_zone(state, prospect, config)
+        fallback = unknown_zone(config)
     except Exception as e:
         logger.warning(f"Outbox: couldn't work out a time zone ({type(e).__name__})")
-        zone = ""
-    return {"zone": zone}
+        zone, fallback = "", ""
+    likely = bool(zone) and zone != (getattr(prospect, "timezone", "") or "")
+    return {"zone": zone, "likely": likely, "fallback": fallback}
 
 
 @app.get("/api/sending-mode")
@@ -3856,12 +3885,21 @@ async def outbox_approve(item_id: str):
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
 
 
+# The gate's words for an address nobody could check (sellbird/gate.py).
+UNCHECKED_RE = re.compile(r"email_status '([^']*)' is not deliverable")
+
+
 @app.post("/api/outbox/{item_id}/resend")
 async def outbox_resend(item_id: str, request: Request):
     """Send a failed email again (or one whose inbox was removed, once that
     address is connected again): asking for it is your approval, so it goes out
     at the time you chose (or as soon as your limits allow), inside your
-    sending hours and daily limit. Its cancelled follow-ups come back too."""
+    sending hours and daily limit. Its cancelled follow-ups come back too.
+
+    One that failed because nobody could check the address (status 'guess'):
+    asking again is the person saying the address works, so it's marked
+    verified, as an address added with the check unticked is. One a checker
+    said doesn't exist ('invalid') is refused: it would only bounce."""
     try:
         body = await request.json()
     except Exception:
@@ -3893,18 +3931,35 @@ async def outbox_resend(item_id: str, request: Request):
         if item.get("kind") == "sequence" and person and person.status in STOP_STATUSES:
             return _refuse("They already replied or stopped, so Sellbird won't send them this.")
         inbox_back = await inbox_is_back(MailboxStore(db_path=str(DB_PATH)), item)
+    unchecked = UNCHECKED_RE.search(was) if item and item.get("status") == "failed" else None
+    vouch = unchecked and unchecked.group(1) not in ("verified", "risky")
+    if vouch and unchecked.group(1) == "invalid":
+        return _refuse("A check said this address doesn't exist, so it would only bounce. If you know it works, "
+                       "change their email on their page with the check unticked, then send it again.")
     ok, why, revived = await state.resend_outbox_item(
         item_id, when.astimezone(timezone.utc).replace(tzinfo=None).isoformat(),
         inbox_back=inbox_back)
     if not ok:
         return _refuse(why)
+    vouched = False
+    if vouch:
+        person = await state.get_prospect(item.get("prospect_id") or "")
+        if person and (person.email or "").lower() == str(item.get("to_email") or "").lower() \
+                and person.email_status not in ("verified", "risky", "invalid"):
+            await state.update_prospect_email(person.id, person.email, "verified")
+            await state.log_action("contact_email_vouched", "you", {
+                "prospect_id": person.id, "email": person.email, "was": person.email_status or "guess",
+                "outbox_id": item_id})
+            vouched = True
     await state.log_action(action_type="outbox_resend", agent="you",
-                           details={"outbox_id": item_id, "follow_ups": revived})
+                           details={"outbox_id": item_id, "follow_ups": revived, "vouched": vouched})
     msg = "It's in Approved and scheduled"
     msg += (", and goes out at the time you chose." if raw and when > now + timedelta(minutes=1)
             else ", and goes out as soon as your sending hours and daily limit allow.")
     if revived:
         msg += f" {revived} follow-up{'s' if revived != 1 else ''} came back with it."
+    if vouched:
+        msg += " Its address now counts as one you know works."
     try:
         from sellbird.config import load_config
         if "'risky'" in was and not load_config(str(_resolve_config_file())).channels.email.send_to_risky:

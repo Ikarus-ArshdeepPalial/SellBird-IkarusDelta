@@ -303,3 +303,49 @@ def test_dashboard_saves_the_cap_and_people_and_never_echoes_the_key(authed, env
     view = authed.get("/api/settings").json()["apollo"]
     assert view["key_set"] and view["people_per_company"] == 4 and view["credits_used"] == 0
     monkeypatch.delenv("APOLLO_API_KEY", raising=False)
+
+
+# ── Where they are, from the same Apollo answer ──
+
+@pytest.mark.asyncio
+async def test_apollo_fills_the_company_location_and_the_persons_zone(monkeypatch):
+    searched, enriched = [], []
+    fake_apollo(monkeypatch, searched, enriched)
+    monkeypatch.setitem(RECORDS, "a2", {**RECORDS["a2"], "city": "Denver", "state": "Colorado", "country": "United States",
+                                        "organization": {"city": "Austin", "state": "Texas", "country": "United States"}})
+    places, zones = {}, {}
+    scout = make_scout([{"id": "c1", "domain": DOMAIN, "name": "Lantern", "industry": "Roofing", "location": "United States"}])
+
+    async def set_company_details(cid, notes=None, location=None):
+        places[cid] = location
+
+    async def set_prospect_timezone(pid, zone):
+        zones[pid] = zone
+    scout.state.set_company_details = set_company_details
+    scout.state.set_prospect_timezone = set_prospect_timezone
+
+    assert await scout._prospect_via_apollo() == 1
+    assert places == {"c1": "Austin, Texas, United States"}     # "United States" alone said nothing
+    assert zones == {"p1": "America/Denver"}                    # the person's own city wins for them
+
+
+@pytest.mark.asyncio
+async def test_apollo_never_replaces_a_real_location(monkeypatch):
+    searched, enriched = [], []
+    fake_apollo(monkeypatch, searched, enriched)
+    monkeypatch.setitem(RECORDS, "a2", {**RECORDS["a2"], "organization": {"city": "Austin", "state": "Texas"}})
+    places = {}
+    scout = make_scout([{"id": "c1", "domain": DOMAIN, "name": "Lantern", "industry": "Roofing", "location": "Toronto, ON"}])
+
+    async def set_company_details(cid, notes=None, location=None):
+        places[cid] = location
+    scout.state.set_company_details = set_company_details
+    await scout._prospect_via_apollo()
+    assert places == {}
+
+
+def test_sure_zone_only_for_a_place_that_settles_it():
+    from sellbird.send_window import sure_zone
+    assert sure_zone("Austin, TX") == "America/Chicago"
+    assert sure_zone("Vancouver, British Columbia, Canada") == "America/Vancouver"
+    assert sure_zone("United States") == "" and sure_zone("Canada") == "" and sure_zone("") == ""

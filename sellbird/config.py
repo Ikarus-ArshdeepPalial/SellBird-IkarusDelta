@@ -163,15 +163,27 @@ class SendWindowConfig(BaseModel):
     only between ``start`` and ``end`` (on weekdays, with ``weekdays_only``)
     in the recipient's own time zone, worked out from what Sellbird knows
     about them (see sellbird/send_window.py). Recipients whose zone can't be
-    told get the window in ``usage.quiet_hours.timezone``; so does everyone
-    with ``recipient_timezone: false``. Follow-ups keep their delay_days and
-    move into the window. Replies are never held.
+    told get the window in ``unknown_timezone``, or in
+    ``usage.quiet_hours.timezone`` when that's empty; everyone with
+    ``recipient_timezone: false`` gets quiet_hours.timezone. Follow-ups keep
+    their delay_days and move into the window. Replies are never held.
     """
 
     start: str = "08:00"
     end: str = "17:00"
     weekdays_only: bool = True     # Monday to Friday, in every country
     recipient_timezone: bool = True
+    unknown_timezone: str = ""     # where most prospects are, for those Sellbird can't place
+
+    @field_validator("unknown_timezone", mode="before")
+    @classmethod
+    def _valid_unknown_zone(cls, v):
+        v = str(v or "").strip()
+        if v:
+            import pytz
+            if v not in pytz.all_timezones_set:
+                raise ValueError(f"'{v}' isn't a time zone Sellbird knows (use one like America/New_York)")
+        return v
 
     @field_validator("start", "end", mode="before")
     @classmethod

@@ -238,12 +238,30 @@ def test_a_closed_role_shows_as_not_hiring_to_the_reviewer(client):
 
 def test_the_outbox_can_show_a_time_in_their_time_zone(client):
     _, item_id = asyncio.run(_seed(client.db_path, status="sent"))
-    assert client.get(f"/api/outbox/{item_id}/zone").json() == {"zone": ""}     # nowhere known yet
+    first = client.get(f"/api/outbox/{item_id}/zone").json()
+    assert first["zone"] == "" and first["fallback"]                       # nowhere known yet: says where it sends
 
     async def place():
         state = StateManager(str(client.db_path))
         row = await state.get_outbox_item(item_id)
         await state.set_prospect_timezone(row["prospect_id"], "America/Toronto")
     asyncio.run(place())
-    assert client.get(f"/api/outbox/{item_id}/zone").json() == {"zone": "America/Toronto"}
+    known = client.get(f"/api/outbox/{item_id}/zone").json()
+    assert known["zone"] == "America/Toronto" and known["likely"] is False
     assert client.get("/api/outbox/nope/zone").status_code == 404
+
+
+def test_a_company_location_set_by_hand_places_its_people(client):
+    _, item_id = asyncio.run(_seed(client.db_path, status="sent"))
+
+    async def company_of():
+        s = StateManager(str(client.db_path))
+        row = await s.get_outbox_item(item_id)
+        return (await s.get_prospect(row["prospect_id"])).company_id
+    cid = asyncio.run(company_of())
+    r = client.post(f"/api/companies/{cid}/location", json={"location": "Austin, TX"}).json()
+    assert r["success"] and r["zone"] == "America/Chicago"
+    assert client.get(f"/api/outbox/{item_id}/zone").json()["zone"] == "America/Chicago"
+    r = client.post(f"/api/companies/{cid}/location", json={"location": "Somewhere"}).json()
+    assert r["success"] and r["zone"] == "" and "can't tell" in r["message"]
+    assert client.post("/api/companies/nope/location", json={"location": "Austin, TX"}).status_code == 404

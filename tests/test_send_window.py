@@ -563,8 +563,9 @@ def precleared_mock(calls, body):
 
 @pytest.mark.asyncio
 async def test_precleared_country_sets_the_zone_when_nothing_else_does(state, monkeypatch):
-    pid = await seed_at(state, "", "kate@uk-acme.co.uk")
-    item = await approved(state, pid, "kate@uk-acme.co.uk")
+    # A .com: nothing in the address says where they are.
+    pid = await seed_at(state, "", "kate@uk-acme.com")
+    item = await approved(state, pid, "kate@uk-acme.com")
     calls = []
     provider = FakeProvider()
     sender = window_sender(state, provider, monkeypatch, operator_zone="Asia/Tokyo")
@@ -581,7 +582,7 @@ async def test_precleared_country_sets_the_zone_when_nothing_else_does(state, mo
     # Later that morning in London it goes, on the cached verdict.
     pin_now(monkeypatch, datetime(2026, 10, 21, 9, 0))
     await sender._drain_due()
-    assert [m["to"] for m in provider.sent] == ["kate@uk-acme.co.uk"]
+    assert [m["to"] for m in provider.sent] == ["kate@uk-acme.com"]
     assert len(calls) == 1
 
 
@@ -988,3 +989,42 @@ async def test_existing_prospects_get_an_empty_zone_on_upgrade(tmp_path):
     assert (await sm.get_prospect("p1")).timezone == ""
     await sm.set_prospect_timezone("p1", "Europe/Oslo")
     assert (await sm.get_prospect("p1")).timezone == "Europe/Oslo"
+
+
+# ── Their email's country ending, and a zone for people nobody can place ──
+
+def test_email_country_ending():
+    from sellbird.send_window import email_country
+    assert email_country("a@shop.ca") == "CA"
+    assert email_country("a@firm.co.uk") == "GB"
+    assert email_country("a@studio.com.au") == "AU"
+    assert email_country("a@company.com") == ""
+    assert email_country("a@startup.io") == ""     # sold to anyone
+    assert email_country("") == ""
+
+
+@pytest.mark.asyncio
+async def test_an_email_ending_gives_a_likely_zone_that_isnt_stored(state):
+    cfg = SimpleNamespace(compliance=None)
+    pid = await seed_at(state, "", "jo@maple.ca")
+    prospect = await state.get_prospect(pid)
+    assert await recipient_zone(state, prospect, cfg) == "America/Toronto"
+    assert (await state.get_prospect(pid)).timezone == ""       # a guess: never stored
+    # A real location wins.
+    pid2 = await seed_at(state, "Vancouver, BC", "al@cedar.ca")
+    assert await recipient_zone(state, await state.get_prospect(pid2), cfg) == "America/Vancouver"
+    # A .com with nothing else stays unknown.
+    pid3 = await seed_at(state, "", "sam@oak.com")
+    assert await recipient_zone(state, await state.get_prospect(pid3), cfg) == ""
+
+
+def test_unknown_zone_falls_back_to_quiet_hours():
+    from sellbird.send_window import unknown_zone
+    quiet = SimpleNamespace(quiet_hours=SimpleNamespace(timezone="Asia/Kolkata"))
+    none_set = SimpleNamespace(usage=quiet, channels=SimpleNamespace(email=SimpleNamespace(send_window=SendWindowConfig())))
+    assert unknown_zone(none_set) == "Asia/Kolkata"
+    set_ = SimpleNamespace(usage=quiet, channels=SimpleNamespace(email=SimpleNamespace(
+        send_window=SendWindowConfig(unknown_timezone="America/New_York"))))
+    assert unknown_zone(set_) == "America/New_York"
+    with pytest.raises(Exception):
+        SendWindowConfig(unknown_timezone="Mars/Olympus")
