@@ -2707,10 +2707,29 @@ async function loadUsage() {
 // Recently sent, narrowed by what tracking says (SENT_SHOWS in dashboard.py).
 const SENT_FILTERS = [['all', 'All'], ['opened', 'Opened'], ['not_opened', 'Not opened'], ['clicked', 'Clicked a link'], ['bounced', 'Bounced']];
 let _sentShow = 'all';
-function sentFilter(k) { _sentShow = k; loadOutbox(); }
+// The tab moves at once and the list dims with a spinner until its answer comes.
+function sentFilter(k, btn) {
+  if (k === _sentShow) return;
+  _sentShow = k;
+  const bar = btn && btn.parentElement;
+  if (bar) {
+    bar.querySelectorAll('.chip-btn').forEach(b => {
+      b.classList.toggle('on', b === btn); b.setAttribute('aria-pressed', b === btn);
+      const s = b.querySelector('.spinner'); if (s) s.remove();
+    });
+    btn.insertAdjacentHTML('beforeend', '<span class="spinner" aria-hidden="true"></span>');
+    const sec = bar.closest('.sec');
+    if (sec) { sec.classList.add('loading'); sec.setAttribute('aria-busy', 'true'); }
+  }
+  loadOutbox();
+}
 
+// Only the newest read is drawn: quick clicks never leave an older list showing.
+let _outboxSeq = 0;
 async function loadOutbox() {
+  const seq = ++_outboxSeq;
   const [data, mode] = await Promise.all([api('/api/outbox?sent=' + _sentShow), api('/api/sending-mode')]);
+  if (seq !== _outboxSeq) return;
   _sendingMode = mode && !mode.error ? mode : null;
   const banner = document.getElementById('outbox-banner');
   const desk = document.getElementById('outbox-desk');
@@ -2800,7 +2819,7 @@ async function loadOutbox() {
   const sentBar = tells || _sentShow !== 'all' ? {n: sc[_sentShow] || 0, bar: '<div class="chips" role="group" aria-label="Filter sent emails">' +
     SENT_FILTERS.filter(f => f[0] !== 'clicked' || sc.clicked || _sentShow === 'clicked').map(f =>
       '<button type="button" class="chip-btn' + (f[0] === _sentShow ? ' on' : '') + '" aria-pressed="' + (f[0] === _sentShow) +
-      '" onclick="sentFilter(\'' + f[0] + '\')">' + f[1] + ' <b>' + (sc[f[0]] || 0) + '</b></button>').join('') + '</div>'} : null;
+      '" onclick="sentFilter(\'' + f[0] + '\', this)">' + f[1] + ' <b>' + (sc[f[0]] || 0) + '</b></button>').join('') + '</div>'} : null;
 
   const mine = data.by_you || [], cloud = data.cloud || [];
   if (data.approved) data.approved.total = data.approved_total || 0;
