@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from sellbird.state import MAYBE_SENT_PREFIX
+from tests.test_outbox_review import client  # noqa: F401  (fixture)
 from tests.test_outbox_native import (  # noqa: F401  (fixture)
     FakeProvider, _now_iso, make_sender, seed_campaign, seed_prospect, state,
 )
@@ -70,3 +71,32 @@ async def test_only_failed_emails_and_never_one_that_may_have_gone_out(state):
 def test_the_agent_cannot_send_again():
     from sellbird import agent_policy
     assert not agent_policy.agent_may("POST", "/api/outbox/abc/resend")
+
+
+
+def test_send_again_on_an_unchecked_address_means_you_know_it_works(client):  # noqa: F811
+    """Asking to send again is the person vouching for the address; an address a
+    check said doesn't exist is still refused."""
+    import asyncio
+    from sellbird.state import StateManager
+    from tests.test_outbox_review import _seed
+
+    _, item_id = asyncio.run(_seed(client.db_path, status="failed"))
+
+    async def mark(status):
+        s = StateManager(str(client.db_path))
+        item = await s.get_outbox_item(item_id)
+        p = await s.get_prospect(item["prospect_id"])
+        await s.update_prospect_email(p.id, p.email, status)
+        await s.update_outbox_item(item_id, status="failed", error=f"gate: email_status '{status}' is not deliverable")
+        return s, p.id
+
+    asyncio.run(mark("invalid"))
+    r = client.post(f"/api/outbox/{item_id}/resend", json={})
+    assert r.status_code >= 400 and "doesn't exist" in r.json()["message"]
+
+    s, pid = asyncio.run(mark("guess"))
+    r = client.post(f"/api/outbox/{item_id}/resend", json={}).json()
+    assert r["success"] and "counts as one you know works" in r["message"]
+    assert asyncio.run(s.get_prospect(pid)).email_status == "verified"
+    assert asyncio.run(s.get_outbox_item(item_id))["status"] == "approved"

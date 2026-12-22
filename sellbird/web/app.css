@@ -2648,3 +2648,4 @@ th.cc-act, td.cc-act { white-space: nowrap; }
 /* A confirm in a selection bar: the question on its own line, then what it does. */
 .co-warn .co-ask { display: block; margin: 0 0 2px; color: var(--text); font-weight: 600; }
 .co-actions:has(.co-ask) { align-items: center; padding-top: var(--sp-3); padding-bottom: var(--sp-3); }
+.co-loc-form { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; } .co-loc-form .form-input { flex: 1 1 240px; max-width: 360px; }

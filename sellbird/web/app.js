@@ -2932,6 +2932,10 @@ function resendOpen(id) {
     : r.resend.answered ? 'There\'s already a newer answer to this person. Sending this one too means they get two.'
       : 'If you already answered them yourself, don\'t send this one, or they get two answers.';
   const risky = /'risky'/.test(r.error || '');
+  // Failed because nobody could check the address: sending again says it works.
+  const status = (/email_status '([^']*)' is not deliverable/.exec(r.error || '') || [])[1];
+  const unchecked = status !== undefined && !['verified', 'risky', 'invalid'].includes(status);
+  const invalid = status === 'invalid';
   const soon = new Date(Date.now() + 60 * 60 * 1000);
   const local = new Date(soon.getTime() - soon.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   inboxDialog(inboxDialogHead('Send again', escHtml(r.to_email || '')) +
@@ -2942,6 +2946,10 @@ function resendOpen(id) {
       '<div class="dlg-mail"><div class="subject">' + escHtml(r.subject || '(no subject)') + '</div>' +
         '<div class="body">' + mailBody(r.body) + '</div></div>' +
       (answered ? '<div class="notice wait">' + escHtml(answered) + '</div>' : '') +
+      (unchecked ? '<div class="notice wait">It failed because Sellbird couldn\'t check this address. Sending it again tells ' +
+        'Sellbird you know the address works: it then counts as checked, so this email and the ones after it can go.</div>' : '') +
+      (invalid ? '<div class="notice bad">A check said this address doesn\'t exist, so it would only bounce. If you know it works, ' +
+        'change their email on their page with the check unticked, then send it again.</div>' : '') +
       (risky ? '<div class="notice wait">It failed because the address is catch-all. Turn on <b>Catch-all addresses</b> ' +
         'in Set up, Limits and rules first, or it fails again.</div>' : '') +
       '<div class="dlg-option"><span class="form-label">When</span>' +
@@ -2951,7 +2959,8 @@ function resendOpen(id) {
           '<span>At a time I pick</span></label></div>' +
       '<div id="rs-at-box" hidden><label class="form-group"><span class="form-label">Send at (your time)</span>' +
         '<input class="form-input" id="rs-at" type="datetime-local" value="' + local + '"></label></div>' +
-      '<div class="form-actions dlg-actions"><button type="submit" class="btn btn-primary btn-sm" id="rs-go">Approve and send</button>' +
+      '<div class="form-actions dlg-actions"><button type="submit" class="btn btn-primary btn-sm" id="rs-go"' + (invalid ? ' disabled' : '') + '>' +
+        (unchecked ? 'I know it works, send it' : 'Approve and send') + '</button>' +
         '<button type="button" class="btn btn-ghost btn-sm" onclick="closeInboxDialog()">Cancel</button></div>' +
     '</form></div>');
 }
@@ -3028,7 +3037,9 @@ async function tzFlip(id) {
     if (!(id in _tzZone)) {
       const d = await api('/api/outbox/' + encodeURIComponent(id) + '/zone');
       if (!d || d.error) { showToast(failMsg(d, 'Couldn\'t find their time zone.'), 'error'); return; }
-      _tzZone[id] = d.zone || '';
+      // Nowhere known: show the zone their emails go out in, the one you picked
+      // for people Sellbird can't place.
+      _tzZone[id] = d.zone || d.fallback || '';
     }
     if (!_tzZone[id]) { showToast('Sellbird doesn\'t know where they are, so it can\'t show their time.', 'error'); return; }
     _tzOn.add(id);
@@ -3050,7 +3061,7 @@ function tzHead(id) {
   const on = _tzOn.has(id) && _tzZone[id];
   const what = on ? 'Show your time' : 'Show their time';
   return '<span class="tz-head tz-time' + (on ? ' on' : '') + '" data-tzh="' + escHtml(id) + '">' +
-    (on ? '<span class="tz-v">their time, ' + escHtml(tzName(new Date().toISOString(), _tzZone[id])) + '</span>' : '') +
+    (on ? '<span class="tz-v">their time, ' + '' + escHtml(tzName(new Date().toISOString(), _tzZone[id])) + '</span>' : '') +
     '<button type="button" class="tz-btn" aria-pressed="' + !!on + '" title="' + what + '" aria-label="' + what +
     '" onclick="tzFlip(' + jsq(id) + ')">' + icon('clock') + '</button></span>';
 }
@@ -4007,6 +4018,41 @@ function renderCompaniesPage(page) {
   renderCoActions();
 }
 
+// Where a company is, and changing it by hand: it sets its people's time zones.
+function coLocView(c) {
+  return (c.location ? escHtml(c.location) : '<span class="muted">Not known: its people get the fallback time zone</span>') +
+    ' <button type="button" class="link-btn" onclick="coLocEdit(' + jsq(c.id) + ',' + jsq(c.location || '') + ')">' + (c.location ? 'Change' : 'Add') + '</button>';
+}
+function coLocEdit(id, now) {
+  const el = document.getElementById('co-loc');
+  if (!el) return;
+  el.innerHTML = '<form class="co-loc-form" onsubmit="coLocSave(' + jsq(id) + ');return false" novalidate>' +
+    '<input class="form-input" id="co-loc-v" value="' + escHtml(now) + '" placeholder="Austin, TX or Toronto, ON, Canada" maxlength="120" autocomplete="off">' +
+    '<button type="submit" class="btn btn-primary btn-sm" id="co-loc-go">Save</button>' +
+    '<button type="button" class="btn btn-ghost btn-sm" onclick="coLocCancel(' + jsq(id) + ')">Cancel</button></form>' +
+    '<p class="s">A city with its state, province or country. It sets the time zone their emails go out in.</p>';
+  document.getElementById('co-loc-v').focus();
+}
+function coLocCancel(id) {
+  const c = _companies.find(x => x.id === id) || {id};
+  const el = document.getElementById('co-loc');
+  if (el) el.innerHTML = coLocView(c);
+}
+async function coLocSave(id) {
+  const btn = document.getElementById('co-loc-go');
+  if (btn) btn.disabled = true;
+  const location = ((document.getElementById('co-loc-v') || {}).value || '').trim();
+  const res = await api('/api/companies/' + encodeURIComponent(id) + '/location', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({location})});
+  if (btn) btn.disabled = false;
+  if (!res || !res.success) { showToast(failMsg(res, 'Couldn\'t save the location.'), 'error'); return; }
+  const c = _companies.find(x => x.id === id);
+  if (c) c.location = location;
+  for (const k of Object.keys(_tzZone)) delete _tzZone[k];   // their zones are worked out again
+  coLocCancel(id);
+  showToast(res.message, res.zone || !location ? 'success' : 'error');
+}
+
 // Basic facts about one company, above its contacts: where it came from,
 // why it fits, what's been done, and what Sellbird saw on its own site.
 function companyInfoCard(company, profile) {
@@ -4037,7 +4083,8 @@ function companyInfoCard(company, profile) {
     '<table><tbody>' +
     row('Website', link(website, c.domain || website)) +
     row('Sector', escHtml(c.industry)) +
-    row('Area', escHtml(c.location)) +
+    '<tr><td class="muted" style="width:170px;vertical-align:top">Area</td><td style="white-space:normal" id="co-loc">' +
+      coLocView(c) + '</td></tr>' +
     row('Your note', escHtml(c.notes).replace(/\n/g, '<br>')) +
     row('Why selected', escHtml(reg.why_selected || (company.fit_reasons || []).join(' · '))) +
     row('Status', '<b>' + escHtml(reg.status || company.register_status || '') + '</b>' +
@@ -6970,6 +7017,10 @@ function limitsHtml(d) {
       le('send_window', 'Sending hours', w ? 'Their local time' + (w.weekdays_only ? ', weekdays only' : '') + '. <code>channels.email.send_window</code>'
                           : 'No window set. <code>channels.email.send_window</code>',
         w ? escHtml(w.start) + ' to ' + escHtml(w.end) : 'Any time') +
+      (w ? le('unknown_timezone', 'When their time zone is unknown', 'Sending hours for people Sellbird can\'t place (no company location, ' +
+          'a .com address). Use where most of your prospects are. <code>channels.email.send_window.unknown_timezone</code>',
+        escHtml(({'America/Chicago': 'America (US Central)', 'Europe/Paris': 'Europe (Central European)', 'Asia/Bangkok': 'Asia (Bangkok)'})[d.unknown_timezone]
+          || d.unknown_timezone || ('Yours, ' + (q.timezone || 'UTC')))) : '') +
       le('cloud_days_ahead', 'Days ahead, while this PC is off', 'How far ahead emails are handed to the cloud. The daily limits and sending hours here still apply. <code>channels.email.cloud_days_ahead</code>',
         Number(d.cloud_days_ahead) === 1 ? '1 day' : escHtml(String(d.cloud_days_ahead)) + ' days') +
       le('quiet_hours', 'Quiet hours', 'Sellbird does nothing in these hours, ' + escHtml(q.timezone || '') + '. <code>usage.quiet_hours</code>',
@@ -7044,6 +7095,23 @@ function limitEditor(key) {
     case 'send_window': return limCheck('lim-on', 'Only send cold email in these hours', !!w, 'In each person\'s own time when Sellbird knows it. Replies are never held.') +
       '<div class="lim-grid">' + limField('lim-start', 'From', 'time', w ? w.start : '08:00') + limField('lim-end', 'To', 'time', w ? w.end : '17:00') + '</div>' +
       limCheck('lim-weekdays', 'Weekdays only', w ? !!w.weekdays_only : true);
+    case 'unknown_timezone': {
+      // One zone per part of the world, picked to sit in its middle.
+      const now = d.unknown_timezone || '';
+      const groups = [['', [
+        ['America/Chicago', 'America: US Central time. The US and Canada are within 2 hours of it, Mexico the same'],
+        ['Europe/Paris', 'Europe: Central European time. The UK to Greece are within 1 hour of it'],
+        ['Asia/Bangkok', 'Asia: Bangkok time. Dubai to Tokyo are within 3 hours of it, India 1.5'],
+      ]]];
+      const known = groups.flatMap(g => g[1].map(z => z[0]));
+      const opt = ([z, label]) => '<option value="' + escHtml(z) + '"' + (z === now ? ' selected' : '') + '>' + escHtml(label) + '</option>';
+      return '<div class="lim-grid"><label class="form-group"><span class="form-label">Time zone</span><select class="form-input" id="lim-tz">' +
+          '<option value=""' + (now ? '' : ' selected') + '>Yours (' + escHtml(q.timezone || 'UTC') + ')</option>' +
+          (now && !known.includes(now) ? opt([now, now]) : '') +    // one set in the file, kept
+          groups[0][1].map(opt).join('') +
+        '</select></label></div>' +
+        '<p class="s">People Sellbird can place always get their own time.</p>';
+    }
     case 'quiet_hours': return '<div class="lim-grid">' + limField('lim-start', 'From', 'time', q.start) + limField('lim-end', 'To', 'time', q.end) +
       limField('lim-tz', 'Time zone', 'text', q.timezone, 'list="lim-tzs" autocomplete="off"') + '</div>' +
       '<datalist id="lim-tzs">' + (typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone').map(z => '<option value="' + z + '">').join('') : '') + '</datalist>' +
@@ -7103,6 +7171,7 @@ async function limitSave(key) {
   const on = id => !!(document.getElementById(id) || {}).checked;
   let value;
   if (['max_daily_sends', 'per_inbox_daily_cap', 'max_bounce_rate', 'cloud_days_ahead'].includes(key)) value = v('lim-v');
+  else if (key === 'unknown_timezone') value = v('lim-tz');
   else if (key === 'send_window') value = {on: on('lim-on'), start: v('lim-start'), end: v('lim-end'), weekdays_only: on('lim-weekdays')};
   else if (key === 'quiet_hours') value = {start: v('lim-start'), end: v('lim-end'), timezone: v('lim-tz')};
   else if (key === 'text_quiet_hours') value = {start: v('lim-start'), end: v('lim-end')};

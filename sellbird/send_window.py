@@ -608,11 +608,64 @@ async def recipient_country(state, prospect) -> str:
     return ""
 
 
+# Country endings of email domains that mean the country. Endings sold to
+# anyone (.io, .co, .ai, .me, .tv ...) aren't here: they say nothing.
+_TLD_COUNTRY = {
+    "ca": "CA", "au": "AU", "uk": "GB", "ie": "IE", "nz": "NZ", "us": "US", "de": "DE", "fr": "FR",
+    "es": "ES", "it": "IT", "nl": "NL", "be": "BE", "ch": "CH", "at": "AT", "se": "SE", "no": "NO",
+    "dk": "DK", "fi": "FI", "pt": "PT", "pl": "PL", "cz": "CZ", "gr": "GR", "hu": "HU", "ro": "RO",
+    "in": "IN", "sg": "SG", "za": "ZA", "jp": "JP", "br": "BR", "mx": "MX", "ae": "AE", "il": "IL",
+    "hk": "HK", "ph": "PH", "my": "MY", "ar": "AR", "cl": "CL", "is": "IS", "lu": "LU", "ee": "EE",
+}
+
+
+def sure_zone(location: str) -> str:
+    """The zone a place settles for certain ("Austin, TX"), or "" when it's
+    only a guess ("Canada") or nothing ("United States")."""
+    zone, guessed = _resolve(location or "")
+    return "" if guessed or not zone or _main_zone_only_text(location) else zone
+
+
+def _main_zone_only_text(location: str) -> bool:
+    """Whether a place names only a country with several zones (its main zone
+    is a guess)."""
+    parts = _parts(location or "")
+    country, _ = _country(parts, None, "")
+    return bool(country) and not _region(parts, country, "") and _main_zone_only(country, None)
+
+
+def apollo_place(record: dict) -> str:
+    """"City, State, Country" from an Apollo record's own fields, or ""."""
+    if not isinstance(record, dict):
+        return ""
+    parts = [str(record.get(k) or "").strip() for k in ("city", "state", "country")]
+    return ", ".join(p for p in parts if p)
+
+
+def email_country(email: str) -> str:
+    """The country an email address's ending names ("a@shop.ca" -> "CA",
+    "a@firm.co.uk" -> "GB"), or "" for .com and other endings anyone uses.
+    A hint only: never stored, and anything better wins."""
+    domain = str(email or "").rsplit("@", 1)[-1].strip().lower().rstrip(".")
+    return _TLD_COUNTRY.get(domain.rsplit(".", 1)[-1], "") if "." in domain else ""
+
+
+def unknown_zone(config) -> str:
+    """The zone for a recipient Sellbird can't place: send_window.unknown_timezone,
+    else usage.quiet_hours.timezone (what Sellbird did before)."""
+    from sellbird.config import operator_timezone
+    window = getattr(getattr(getattr(config, "channels", None), "email", None), "send_window", None)
+    return (getattr(window, "unknown_timezone", "") or "") or operator_timezone(config)
+
+
 async def recipient_zone(state, prospect, config, country: str = "") -> str:
     """This recipient's zone, worked out once and stored on the prospect.
 
     ``country`` is the recipient's country from Precleared, when a check
-    returned one. Returns "" when nothing settles it."""
+    returned one. Returns "" when nothing settles it. A zone that is only a
+    likely one (the email's country ending, prospect_country, a country's
+    main zone) is returned but not stored: ``zone != prospect.timezone``
+    afterwards says it's a guess."""
     if prospect is None:
         return ""
     if getattr(prospect, "timezone", ""):
@@ -626,7 +679,13 @@ async def recipient_zone(state, prospect, config, country: str = "") -> str:
     # Not stored while a country found later (Precleared's) could still
     # change it: a zone only the configured prospect_country settles, or a
     # code that is a state and a country ("Berlin, DE") read by convention.
-    fallback = _prospect_country(config)
-    if fallback and not country_code(country):
-        return _resolve(location, fallback, point)[0] or zone
+    if not country_code(country):
+        fallback = _prospect_country(config)
+        if fallback:
+            zone = _resolve(location, fallback, point)[0] or zone
+        if not zone:
+            # Last: the country the address's own ending names (.ca, .co.uk).
+            hint = email_country(getattr(prospect, "email", ""))
+            if hint:
+                zone = _resolve(location, hint, point)[0]
     return zone

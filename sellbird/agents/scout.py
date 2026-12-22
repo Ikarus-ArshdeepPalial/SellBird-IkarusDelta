@@ -776,11 +776,13 @@ class Scout:
                     return count
 
                 added = 0
+                await self._apollo_company_place(company, enriched.people)
                 for person in enriched.people:
                     prospect = await self._apollo_prospect(person, company, domain, default_industry)
                     if prospect is None or await self._is_duplicate_prospect(prospect):
                         continue
-                    await self.state.add_prospect(prospect)
+                    pid = await self.state.add_prospect(prospect)
+                    await self._apollo_person_zone(pid, person)
                     self._remember_prospect(prospect)
                     added += 1
                     logger.info(f"Scout: Added {prospect.full_name()} ({prospect.title}) "
@@ -797,6 +799,36 @@ class Scout:
                 if count >= MAX_PROSPECTS_PER_CYCLE:
                     break
         return count
+
+    async def _apollo_company_place(self, company: dict, people: list[dict]) -> None:
+        """Where the company is, from the organization Apollo sent with its
+        people (no extra credits). Fills a company with no location, or one
+        whose location only names a country ("United States" from a
+        country-wide search); never replaces a real one."""
+        from sellbird.send_window import apollo_place, sure_zone
+        have = str(company.get("location") or "")
+        if sure_zone(have):
+            return
+        for person in people or []:
+            place = apollo_place(person.get("organization") if isinstance(person, dict) else None)
+            if place and (not have or sure_zone(place)):
+                try:
+                    await self.state.set_company_details(company["id"], location=place)
+                    company["location"] = place
+                except Exception as e:
+                    logger.debug(f"Scout: couldn't save Apollo's location for {company.get('domain')}: {e}")
+                return
+
+    async def _apollo_person_zone(self, prospect_id, person: dict) -> None:
+        """The person's own time zone, when Apollo's city for them settles it:
+        someone can work far from head office."""
+        from sellbird.send_window import apollo_place, sure_zone
+        zone = sure_zone(apollo_place(person))
+        if zone and prospect_id:
+            try:
+                await self.state.set_prospect_timezone(str(prospect_id), zone)
+            except Exception as e:
+                logger.debug(f"Scout: couldn't save a time zone from Apollo: {e}")
 
     async def _apollo_prospect(self, person: dict, company: dict, domain: str,
                                default_industry: str) -> Prospect | None:

@@ -86,3 +86,14 @@ def test_writer_uses_the_users_gaps():
 def test_the_agent_cannot_change_limits():
     from sellbird import agent_policy
     assert not agent_policy.agent_may("POST", "/api/limits")
+
+
+def test_unknown_zone(cfg):
+    with pytest.raises(limits.LimitError):
+        limits.save_limit(cfg, "unknown_timezone", "Not/AZone")
+    limits.save_limit(cfg, "send_window", {"on": True, "start": "08:00", "end": "17:00", "weekdays_only": True})
+    limits.save_limit(cfg, "unknown_timezone", "America/New_York")
+    c = load_config(str(cfg))
+    assert c.channels.email.send_window.unknown_timezone == "America/New_York"
+    limits.save_limit(cfg, "send_window", {"on": True, "start": "09:00", "end": "17:00", "weekdays_only": True})
+    assert load_config(str(cfg)).channels.email.send_window.unknown_timezone == "America/New_York"   # kept

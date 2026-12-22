@@ -26,7 +26,7 @@ from sellbird.config import (
 from sellbird import cloud_send, extensions, sent_sync, tracking, updater
 from sellbird.gate import autopilot_review, do_not_contact_match, pre_send_check
 from sellbird.send_hooks import NO_HEADERS_HOLD, SendCheck, SendHookError, extra_headers, first_verdict
-from sellbird.send_window import in_window, next_send_time, recipient_country, recipient_zone
+from sellbird.send_window import in_window, next_send_time, recipient_country, recipient_zone, unknown_zone
 from sellbird.integrations.instantly import InstantlyClient
 from sellbird.integrations.mail_provider import NATIVE_PROVIDERS, get_mail_provider
 from sellbird.integrations.precleared import (
@@ -153,8 +153,7 @@ class Sender:
                 country = await self.precleared.known_country(
                     prospect.email, self.state, given, company=company, name=name)
             zone = await recipient_zone(self.state, prospect, self.config, country)
-            if zone:
-                return zone
+            return zone or unknown_zone(self.config)
         return operator_timezone(self.config)
 
     async def _zone_or_default(self, prospect, country: str = "", given: str = "",
@@ -167,8 +166,8 @@ class Sender:
         except Exception as e:
             logger.warning(
                 f"Sender: couldn't work out the time zone for "
-                f"{getattr(prospect, 'email', '?')}, using quiet_hours.timezone: {e}")
-            return operator_timezone(self.config)
+                f"{getattr(prospect, 'email', '?')}, using the unknown-recipient zone: {e}")
+            return unknown_zone(self.config)
 
     async def _recipient_country(self, prospect) -> str:
         """The recipient's country when Sellbird is sure of it, for the

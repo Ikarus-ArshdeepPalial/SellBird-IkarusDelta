@@ -1276,6 +1276,20 @@ class StateManager:
                 rows = await cursor.fetchall()
                 return [self._prospect_from_row(r) for r in rows]
 
+    async def set_company_location(self, company_id: str, location: str) -> int:
+        """Set where a company is, by hand. The zones worked out for its people
+        are forgotten, so the next email works them out again from this.
+        Returns how many people's zones were cleared."""
+        now = _utcnow().isoformat()
+        async with self._connect() as db:
+            await db.execute("UPDATE companies SET location = ?, updated_at = ? WHERE id = ?",
+                             (location, now, company_id))
+            cur = await db.execute(
+                "UPDATE prospects SET timezone = '' WHERE company_id = ? AND COALESCE(timezone, '') != ''",
+                (company_id,))
+            await db.commit()
+            return cur.rowcount or 0
+
     async def set_prospect_timezone(self, prospect_id: str, zone: str):
         """Remember a recipient's time zone. Leaves updated_at alone: it
         isn't a change anyone made to the prospect."""
@@ -3686,7 +3700,7 @@ class StateManager:
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
-                f"""SELECT c.id, c.name, c.domain, c.industry
+                f"""SELECT c.id, c.name, c.domain, c.industry, COALESCE(c.location, '') AS location
                    FROM companies c
                    LEFT JOIN prospects p ON p.company_id = c.id
                    WHERE c.domain != '' AND {_NOT_HELD}

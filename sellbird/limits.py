@@ -130,6 +130,16 @@ def _apply(data: dict, key: str, value) -> None:
         email()["tracking"] = {"enabled": on, "url": url}
         if on and _flag(value.get("clicks", False)):
             email()["tracking"]["clicks"] = True
+    elif key == "unknown_timezone":
+        tz = str(value or "").strip()
+        if tz:
+            import pytz
+            if tz not in pytz.all_timezones_set:
+                raise LimitError(f"'{tz}' isn't a time zone Sellbird knows (use one like America/New_York)")
+        window = email().get("send_window")
+        if not isinstance(window, dict):
+            raise LimitError("turn on Sending hours first: this zone is for their sending hours")
+        window["unknown_timezone"] = tz
     elif key == "reply_to_inbound":
         _section(data, "texting")["reply_to_inbound"] = _flag(value)
     else:
@@ -138,7 +148,7 @@ def _apply(data: dict, key: str, value) -> None:
 
 EDITABLE = ("max_daily_sends", "per_inbox_daily_cap", "max_bounce_rate", "send_to_risky",
             "send_window", "quiet_hours", "follow_ups", "text_quiet_hours", "reply_to_inbound",
-            "track_opens", "cloud_days_ahead")
+            "track_opens", "cloud_days_ahead", "unknown_timezone")
 
 
 def save_limit(config_file: Path, key: str, value) -> None:

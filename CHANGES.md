@@ -655,6 +655,36 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
 - Opened has its own clock too, and either clock flips the row. The tracking box on a person's page has one clock in its
   header that flips every time in the box (`tzHead`).
 
+## Built: locations from Apollo
+
+- When Apollo looks up people at a company, the same answer carries the company's city, state and country and each
+  person's. Sellbird now keeps them, at no extra credit: the company's location is filled when it had none or only
+  named a country ("United States" from a country-wide search), never replacing a real one; a person whose own city
+  settles a time zone gets it stored, so someone working away from head office gets their own hours.
+  `Scout._apollo_company_place`, `_apollo_person_zone`, `send_window.sure_zone`. Companies Apollo already looked at
+  aren't asked again (that would spend credits).
+
+## Built: placing people Sellbird can't place
+
+- **When their time zone is unknown** (Limits and rules, `channels.email.send_window.unknown_timezone`): the zone
+  sending hours use for people Sellbird can't place, picked from a list. Empty keeps the old behaviour (`usage.quiet_hours.timezone`),
+  which for a team outside North America meant US prospects got emails at night. `send_window.unknown_zone`.
+- **Email country endings** (`send_window.email_country`): `.ca`, `.co.uk`, `.com.au` and others name a likely
+  country when nothing else does, after prospect_country. Endings anyone can buy (.com, .io, .co) say nothing. A
+  likely zone is used but never stored.
+- **A company's location by hand**: Area on a company's card has Add / Change (`POST /api/companies/{id}/location`).
+  Its people's stored zones are cleared and worked out again from it; the toast names the zone, or says it can't
+  tell. For someone nobody can place, the clock in Outbound shows the time in that fallback zone.
+
+## Built: Send again when the address couldn't be checked
+
+- An email that failed with "email_status 'guess' is not deliverable" used to fail again on Send again. Now Send again
+  is you saying the address works: the person's address is marked verified (as one added with the check unticked is),
+  logged as `contact_email_vouched`, and the email and its follow-ups can go. The dialog says so, and its button reads
+  "I know it works, send it".
+- An address a check said doesn't exist (`invalid`) is still refused: the dialog says to change their email with the
+  check unticked if you know it works.
+
 ## Built: changing several people at once, and Skip for people
 
 - People has a checkbox on each row (shift-click for a run) and one in a header strip for everyone shown. A bar slides
