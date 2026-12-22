@@ -2629,3 +2629,6 @@ th.cc-act, td.cc-act { white-space: nowrap; }
 .te-head .tz-head { margin-left: auto; overflow: visible; }
 .te-head .tz-head .tz-btn .icon { color: inherit; }
 .te-head .tz-head .tz-v { font-size: var(--fs-caption); }
+/* A filter tab that's loading: the old list stays, dimmed, until the new one comes. */
+.chip-btn .spinner { display: inline-block; width: 11px; height: 11px; margin-left: 6px; vertical-align: -1px; }
+.sec.loading .table-scroll, .sec.loading > p.muted { opacity: .45; transition: opacity .15s; pointer-events: none; }
