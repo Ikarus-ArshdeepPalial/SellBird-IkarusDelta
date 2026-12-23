@@ -660,6 +660,8 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
 - People, bulk bar: **Mark as verified** is you saying Unverified addresses work, so Sellbird can write to them. An
   address that bounced or that a check said doesn't exist, and catch-all ones, are left out. Logged as
   `contact_email_vouched`; members and the agent can't call it (`POST /api/prospects/bulk`, action `verify`).
+- **Mark as unverified** is the opposite, for verified addresses you doubt: nothing more is written to them, and cold
+  email still waiting here fails at the send check. Logged as `contact_email_unvouched` (action `unverify`).
 - Checks gave up after 20 seconds, so good addresses ended up Unverified. Reoon, ZeroBounce and Hunter now get up to
   90 seconds, and Hunter is asked again (3 tries) when it says it's still checking. `email_finder.VERIFY_TIMEOUT`.
 

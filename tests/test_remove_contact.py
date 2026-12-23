@@ -132,6 +132,14 @@ def test_mark_as_verified_only_touches_unverified_people(monkeypatch, tmp_path):
             asyncio.run(s.update_prospect_email(jane, "jane@acme.example", status))
             r = c.post("/api/prospects/bulk", json={"ids": [jane], "action": "verify"}).json()
             assert r["success"] and r["changed"] == (after == "verified")
+            assert ("Only Unverified people are changed: 1 left" in r["message"]) == (after != "verified")
+            assert asyncio.run(s.get_prospect(jane)).email_status == after
+
+        for status, after in (("verified", "guess"), ("guess", "guess"), ("risky", "risky"), ("invalid", "invalid")):
+            asyncio.run(s.update_prospect_email(jane, "jane@acme.example", status))
+            r = c.post("/api/prospects/bulk", json={"ids": [jane], "action": "unverify"}).json()
+            assert r["success"] and r["changed"] == (status == "verified")
+            assert ("Only Verified people are changed: 1 left" in r["message"]) == (status != "verified")
             assert asyncio.run(s.get_prospect(jane)).email_status == after
 
         asyncio.run(s.update_prospect_email(sam, "sam@acme.example", "guess"))

@@ -4724,8 +4724,9 @@ function renderPpActions() {
   const wasOpen = el.classList.contains('open');
   const chosen = _prospects.filter(p => _ppSel.has(p.id));
   const anySkipped = chosen.some(p => p.status === 'removed'), anyActive = chosen.some(p => p.status !== 'removed');
-  const unverified = chosen.filter(p => p.email && !['removed', 'opted_out'].includes(p.status) &&
-    !['verified', 'risky', 'invalid'].includes(p.email_status)).length;
+  const graded = s => chosen.filter(p => p.email && !['removed', 'opted_out'].includes(p.status) && (p.email_status || 'guess') === s).length;
+  const unverified = graded('guess'), verified = graded('verified');
+  const leftOut = k => n > k ? '; the other ' + (n - k) + ' you selected (catch-all ones too) stay' + (n - k === 1 ? 's' : '') + ' as they are' : '';
   const cancel = '<button type="button" class="btn btn-ghost btn-sm" onclick="_ppArmed=\'\';renderPpActions()">Cancel</button>';
   el.innerHTML = '<div class="co-actions-clip"><div class="co-actions" role="region" aria-label="Selected people">' +
     (_ppArmed ? '' : '<b>' + who + ' selected</b>') +    // a confirm names the count itself
@@ -4738,17 +4739,22 @@ function renderPpActions() {
           : 'Their addresses go on your never-email list, so Sellbird never emails them again, even if it finds them again. They\'re skipped too.') + '</span>' +
         '<button type="button" class="btn btn-danger btn-sm" id="pp-rm-go" onclick="ppAct(\'never_email\')">Yes, never email</button>' + cancel
       : _ppArmed === 'verify'
-      ? '<span class="co-warn"><b class="co-ask">Mark ' + plural(unverified, 'person', 'people') + ' as verified?</b>Do this only for addresses you know work. ' +
+      ? '<span class="co-warn"><b class="co-ask">Mark ' + plural(unverified, 'person', 'people') + ' as verified?</b>Only Unverified people are changed' + leftOut(unverified) + '. Do this only for addresses you know work. ' +
           'Sellbird can then write to them, and a wrong address bounces: too many bounces pause all sending.</span>' +
         '<button type="button" class="btn btn-primary btn-sm" id="pp-rm-go" onclick="ppAct(\'verify\')">Yes, mark as verified</button>' + cancel
+      : _ppArmed === 'unverify'
+      ? '<span class="co-warn"><b class="co-ask">Mark ' + plural(verified, 'person', 'people') + ' as unverified?</b>Only Verified people are changed' + leftOut(verified) + '. Sellbird stops writing to them, ' +
+          'and cold emails still waiting here fail instead of going out. You can mark them as verified again later.</span>' +
+        '<button type="button" class="btn btn-primary btn-sm" id="pp-rm-go" onclick="ppAct(\'unverify\')">Yes, mark as unverified</button>' + cancel
       : (anyActive ? '<button type="button" class="btn btn-secondary btn-sm" onclick="_ppArmed=\'skip\';renderPpActions()">Skip</button>' : '') +
         (anySkipped ? '<button type="button" class="btn btn-secondary btn-sm" onclick="ppAct(\'unskip\')">Unskip</button>' : '') +
         (unverified ? '<button type="button" class="btn btn-secondary btn-sm" onclick="_ppArmed=\'verify\';renderPpActions()">Mark as verified</button>' : '') +
+        (verified ? '<button type="button" class="btn btn-secondary btn-sm" onclick="_ppArmed=\'unverify\';renderPpActions()">Mark as unverified</button>' : '') +
         '<button type="button" class="btn btn-danger btn-sm" onclick="_ppArmed=\'never\';renderPpActions()">Never email</button>' +
         '<select class="form-input stage-move" aria-label="Move the selected people to a stage" onchange="ppAct(\'stage\',this.value)">' +
           '<option value="">Move to</option>' + stages.map(k => '<option value="' + k + '">' + escHtml(stageNames()[k]) + '</option>').join('') + '</select>' +
         '<button type="button" class="btn btn-ghost btn-sm" onclick="ppSelectNone()">Clear selection</button>') +
-    '</div>' + (_ppArmed === 'verify' ? '' : ppLastWarn()) + '</div>';
+    '</div>' + (['verify', 'unverify'].includes(_ppArmed) ? '' : ppLastWarn()) + '</div>';
   if (!wasOpen) { void el.offsetHeight; el.classList.add('open'); }
 }
 
