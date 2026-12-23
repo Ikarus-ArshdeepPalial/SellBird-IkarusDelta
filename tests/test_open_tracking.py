@@ -286,3 +286,52 @@ def test_clicks_have_their_own_switch(tmp_path):
     assert read()["clicks"] is True
     save_limit(cfg, "track_opens", {"on": False, "url": SERVER, "clicks": True})
     assert "clicks" not in read()
+
+
+async def _thread(state):
+    """One person's sequence, three emails sent a day apart, each tracked."""
+    pid = await seed_prospect(state)
+    await seed_campaign(state, [pid])
+    sender = make_sender(state, PixelProvider(), require_approval=False)
+    await sender._run_native()
+    items = sorted([i for i in await state.get_outbox() if i["prospect_id"] == pid], key=lambda i: i["step"])
+    assert [i["step"] for i in items] == [1, 2]
+    third = await state.add_outbox_item(prospect_id=pid, campaign_id=items[0]["campaign_id"], step=3, send_at="2026-12-17T10:00:00",
+                                          to_email=items[0]["to_email"], subject="Re", body="Last one")
+    items.append(await state.get_outbox_item(third))
+    for n, item in enumerate(items):
+        await state.update_outbox_item(item["id"], status="sent", track_id=str(n + 1) * 24,
+                                       sent_at=f"2026-12-1{n + 5}T10:00:00")
+    return pid, [i["id"] for i in items]
+
+
+@pytest.mark.asyncio
+async def test_one_look_at_a_thread_counts_once_on_its_newest_email(state):
+    pid, (e1, e2, e3) = await _thread(state)
+    # Email 1 opened on its own before the follow-ups went: a real open.
+    await state.record_track_events("open", [("1" * 24, -1, "2026-12-15T12:00:00Z")])
+    # Opening the thread after Email 3: all three pictures load together.
+    look = [("1" * 24, -1, "2026-12-17T12:00:01Z"), ("2" * 24, -1, "2026-12-17T12:00:02Z"),
+            ("3" * 24, -1, "2026-12-17T12:00:03Z")]
+    await state.record_track_events("open", look)
+    counts = {i: (await state.get_outbox_item(i))["open_count"] for i in (e1, e2, e3)}
+    assert counts == {e1: 1, e2: 0, e3: 1}
+    assert (await state.get_outbox_item(e1))["last_opened_at"] == "2026-12-15T12:00:00Z"
+    assert (await state.get_outbox_item(e2))["first_opened_at"] is None
+    email1 = [e for e in (await state.person_record(pid))["emails"] if e["id"] == e1][0]
+    assert sorted(ev["auto"] for ev in email1["events"]) == [0, 2]
+    # Read again from the server: nothing changes.
+    await state.record_track_events("open", look)
+    assert (await state.get_outbox_item(e3))["open_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_an_older_email_arriving_late_still_counts_as_the_same_look(state):
+    pid, (e1, e2, e3) = await _thread(state)
+    await state.record_track_events("open", [("3" * 24, -1, "2026-12-17T12:00:00Z")])
+    await state.record_track_events("open", [("2" * 24, -1, "2026-12-17T12:00:05Z")])
+    assert (await state.get_outbox_item(e2))["open_count"] == 0
+    assert (await state.get_outbox_item(e3))["open_count"] == 1
+    # A minute later is a separate look at Email 2.
+    await state.record_track_events("open", [("2" * 24, -1, "2026-12-17T12:01:30Z")])
+    assert (await state.get_outbox_item(e2))["open_count"] == 1

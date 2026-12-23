@@ -140,6 +140,8 @@ def _apply(data: dict, key: str, value) -> None:
         if not isinstance(window, dict):
             raise LimitError("turn on Sending hours first: this zone is for their sending hours")
         window["unknown_timezone"] = tz
+    elif key == "heartbeat_minutes":
+        _section(data, "usage")["heartbeat_interval_minutes"] = _whole(value, 1, 240, "Minutes between checks")
     elif key == "model_usage_percent":
         _section(data, "usage")["max_daily_claude_percent"] = _whole(value, 0, 100, "How much of your plan Sellbird may use")
     elif key == "reply_to_inbound":
@@ -150,7 +152,7 @@ def _apply(data: dict, key: str, value) -> None:
 
 EDITABLE = ("max_daily_sends", "per_inbox_daily_cap", "max_bounce_rate", "send_to_risky",
             "send_window", "quiet_hours", "follow_ups", "text_quiet_hours", "reply_to_inbound",
-            "track_opens", "cloud_days_ahead", "unknown_timezone", "model_usage_percent")
+            "track_opens", "cloud_days_ahead", "unknown_timezone", "model_usage_percent", "heartbeat_minutes")
 
 
 def save_limit(config_file: Path, key: str, value) -> None:

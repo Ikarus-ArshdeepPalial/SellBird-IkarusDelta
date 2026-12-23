@@ -121,6 +121,9 @@ class Sender:
         self._failing_domains: set[str] = set()
         # Disabled in tests to skip inter-send sleeps.
         self.send_pacing = True
+        # Developer mode's Send now: drain only this approved email, at once,
+        # outside its sending hours and a follow-up's gap (send_now).
+        self.send_now_id = ""
         # Set by the heartbeat in quiet hours (send windows in recipients'
         # zones): only cold email goes, inside its window; replies wait for
         # the operator's own hours, as they always have.
@@ -1029,6 +1032,9 @@ class Sender:
                 due + extra,
                 key=lambda i: (i.get("send_at") or "", i.get("created_at") or ""),
             )
+        if self.send_now_id:
+            one = await self.state.get_outbox_item(self.send_now_id)
+            due = [one] if one and one.get("status") == "approved" else []
         if not due:
             return
 
@@ -1091,6 +1097,13 @@ class Sender:
                     item["id"], status=blocked[0], error=blocked[1])
                 continue
             order = await self._follow_up_order(item, prospect)
+            if order == "wait" and item["id"] == self.send_now_id:
+                # Send now skips a follow-up's gap, never the email before it.
+                prev = await self.state.get_previous_step(item)
+                order = None if prev is None or prev["status"] == "sent" else "wait"
+                if order is None:
+                    # The gap check moved it to when the gap ends: due now again.
+                    await self.state.update_outbox_item(item["id"], send_at=_utcnow().isoformat())
             if order == "wait":
                 continue
             if order:
@@ -1103,7 +1116,7 @@ class Sender:
             names = await self._recipient_names(prospect) if needs_check else ("", "")
             # Cold email waits for the recipient's send window, however
             # late it was approved; replies don't.
-            if (window is not None and item["kind"] == "sequence"
+            if (window is not None and item["kind"] == "sequence" and item["id"] != self.send_now_id
                     and await self._outside_window(
                         item, await self._zone_or_default(prospect, given=country, names=names),
                         window)):
@@ -1206,7 +1219,7 @@ class Sender:
                 # Precleared found where the recipient is, and nothing else
                 # had: their own window applies from now on.
                 if (window is not None and window.recipient_timezone and clearance.country
-                        and not prospect.timezone):
+                        and not prospect.timezone and item["id"] != self.send_now_id):
                     zone = await self._zone_or_default(prospect, clearance.country)
                     if zone and await self._outside_window(item, zone, window):
                         outside_window += 1

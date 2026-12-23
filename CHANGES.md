@@ -655,6 +655,31 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
 - Opened has its own clock too, and either clock flips the row. The tracking box on a person's page has one clock in its
   header that flips every time in the box (`tzHead`).
 
+## Fixed: one look at a thread counted as an open on every email in it
+
+- Opening a follow-up in Gmail can load the earlier emails of the thread too, so one look showed as an open
+  on Email 1, 2 and 3. Opens on emails of the same sequence that land within 20 seconds of each other
+  (`state.THREAD_ECHO_SECONDS`) now count once, on the newest email; the others are kept with `auto = 2`
+  and the tracking box lists them as "with a later email in this thread, counted there". An email opened
+  on its own, such as Email 1 before the follow-up went, keeps its open. A thread is regrouped whenever a
+  new open arrives for it, so counts already inflated settle on the next open.
+
+## Built: how often Sellbird checks, on Start and pause
+
+- Start and pause has a **How often Sellbird checks** card: `usage.heartbeat_interval_minutes`, a whole number from 1
+  to 240 (was 15 unless the config file was edited). Saved through `limits.save_limit` (`heartbeat_minutes`); the
+  heartbeat reads it afresh each cycle, so it counts from the next check without a restart.
+
+## Built: developer mode, with Send now
+
+- Set up → App settings → **Developer mode** (off by default; yours alone, not your agent's or a pane's). While on,
+  emails waiting for approval and approved ones get **Send now**: pressing it approves the email and sends it at
+  once through the normal sender (tracking, signature, footer). It skips only the email's sending hours, a
+  follow-up's gap and the pacing between sends; the never-email list, a duplicate first email, a reply, the daily
+  limit, the US postal-address rule and a paused sender all still apply, and a follow-up never goes before the email
+  it follows. `POST /api/dev-mode`, `POST /api/outbox/{id}/send-now`, `Sender.send_now_id`.
+  `tests/test_dev_send_now.py`.
+
 ## Fixed: one person getting two first emails
 
 - Two sequences for one person (each its own campaign) each sent their own Email 1: the uniqueness check is per

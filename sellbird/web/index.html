@@ -88,6 +88,7 @@
   <span class="tag" id="me-badge" hidden></span>
   <button type="button" class="btn btn-ghost btn-sm" id="share-out" hidden onclick="shareSignOut()">Sign out</button>
   <button type="button" class="jobchip" id="job-chip" hidden onclick="goTab('discover')" title="A job is running. Open Find businesses"></button>
+  <button type="button" class="jobchip dev-chip" id="dev-chip" hidden onclick="goTab('appsettings')" title="Developer mode is on: Send now shows on emails. Open App settings to turn it off">Developer mode</button>
   <button type="button" class="jobchip" id="update-chip" hidden onclick="updateOpen()"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Update Sellbird</button>
   <button type="button" class="agentchip not-connected" id="agent-chip" onclick="goTab('agent')" aria-label="Your agent. Open its settings"><span class="dot-live" aria-hidden="true"></span><span class="lbl">Your agent</span></button>
   <div class="brand-tools">
@@ -685,6 +686,7 @@
 <div id="controls" class="section">
   <div class="section-head"><div><h1 tabindex="-1">Start and pause</h1><p>Start Sellbird working, pause it, and watch what it is doing. Once started it keeps working, also after a restart, until you pause it.</p></div></div>
   <div class="control-panel">
+    <div class="control-side">
     <div class="card">
       <h2>Agent</h2>
       <div class="status-big" id="control-status">
@@ -696,6 +698,8 @@
         <button class="btn btn-primary" id="btn-start" onclick="startSellbird()">Start Sellbird</button>
         <button class="btn btn-danger" id="btn-stop" onclick="stopSellbird()" style="display:none">Pause Sellbird</button>
       </div>
+    </div>
+    <div class="card" id="heartbeat-card"></div>
     </div>
     <div class="card">
       <h2>Recent logs <button class="btn btn-ghost btn-sm" onclick="loadLogs()" style="margin-left:auto"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button></h2>
@@ -721,6 +725,7 @@
   <div class="section-head"><div><h1 tabindex="-1">App settings</h1><p>Keep Sellbird up to date, and clear what it has collected.</p></div></div>
   <div class="app-settings">
     <div class="card" id="update-card"></div>
+    <div class="card" id="dev-mode-card"></div>
     <div class="card danger-card" id="clear-data-card"></div>
   </div>
 </div>

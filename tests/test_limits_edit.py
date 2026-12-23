@@ -107,3 +107,12 @@ def test_model_usage_percent(cfg):
         with pytest.raises(limits.LimitError):
             limits.save_limit(cfg, "model_usage_percent", bad)
     assert load_config(str(cfg)).usage.max_daily_claude_percent == 55
+
+
+def test_heartbeat_minutes(cfg):
+    limits.save_limit(cfg, "heartbeat_minutes", "5")
+    assert load_config(str(cfg)).usage.heartbeat_interval_minutes == 5
+    for bad in ("0", "241", "2.5", "", "soon"):
+        with pytest.raises(limits.LimitError):
+            limits.save_limit(cfg, "heartbeat_minutes", bad)
+    assert load_config(str(cfg)).usage.heartbeat_interval_minutes == 5

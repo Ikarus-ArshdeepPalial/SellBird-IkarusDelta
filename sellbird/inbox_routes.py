@@ -241,6 +241,24 @@ def _inbox_problem(inbox) -> str:
     return f"{inbox.address} is paused" if inbox.paused_reason else ""
 
 
+async def annotate_sent(items: list[dict]) -> None:
+    """Put `from_address` on emails already sent (or any other): the inbox
+    each left from, or its thread's when it carries none."""
+    if not items:
+        return
+    store = _store()
+    found = await _outbox_inboxes(store)
+    if found is None:
+        return
+    inboxes, addresses = found
+    for item in items:
+        if item.get("kind") == "own":
+            continue
+        owner = await store.owning_mailbox(item)
+        inbox = inboxes.get(owner)
+        item["from_address"] = inbox.address if inbox is not None else addresses.get(owner, "")
+
+
 async def annotate_outbox(waiting: list[dict], stopped: list[dict]) -> list[dict]:
     """Put `from_inbox` on every waiting email and `resend` on the ones whose
     inbox was removed, and return the inboxes a first email can leave from."""

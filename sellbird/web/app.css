@@ -1062,6 +1062,8 @@ select.form-input {
 /* ── Controls, help, misc ────────────────────────────────────── */
 
 .control-panel { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); gap: var(--sp-4); align-items: start; }
+/* The left column: Agent, and how often it checks under it, beside the logs. */
+.control-side { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; }
 @container app (max-width: 900px) { .control-panel { grid-template-columns: minmax(0, 1fr); } }
 .status-big { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
 .status-big .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--text-3); }
@@ -2650,3 +2652,9 @@ th.cc-act, td.cc-act { white-space: nowrap; }
 .co-warn .co-ask { display: block; margin: 0 0 2px; color: var(--text); font-weight: 600; }
 .co-actions:has(.co-ask) { align-items: center; padding-top: var(--sp-3); padding-bottom: var(--sp-3); }
 .co-loc-form { display: flex; gap: var(--sp-2); align-items: center; flex-wrap: wrap; } .co-loc-form .form-input { flex: 1 1 240px; max-width: 360px; }
+
+/* Developer mode is on: an amber tag in the top bar */
+.jobchip.dev-chip { color: var(--wait); border-color: color-mix(in srgb, var(--wait) 45%, transparent); }
+
+/* Which inbox an email on a person's page left from */
+.thread-email .te-from { padding: 8px 14px 0; font-size: 13px; color: var(--fg3); }

@@ -3,6 +3,7 @@ let companyDrill = false;      // true while viewing a single company's contacts
 let _companies = [], _prospects = [], _campaigns = [];
 let _signals = null;           // last /api/signals payload, for the cohort builder
 let _desk = { items: [], i: 0 };
+let _devMode = false;   // developer mode: Send now on drafts and approved emails
 
 // ── Appearance ──
 //
@@ -900,8 +901,8 @@ function loadCurrentTab() {
     case 'usage': loadUsage(); break;
     case 'settings': loadSettings(); loadSendingModeCard(); break;
     case 'company': loadCompany(); break;
-    case 'controls': loadSellbirdStatus(); loadLogs(); break;
-    case 'appsettings': loadUpdate(); loadClearDataCard(); break;
+    case 'controls': loadSellbirdStatus(); loadLogs(); loadHeartbeat(); break;
+    case 'appsettings': loadUpdate(); loadDevModeCard(); loadClearDataCard(); break;
     case 'access': loadPeople(); break;
     case 'cloudsend': loadCloud(); break;
   }
@@ -2731,6 +2732,7 @@ async function loadOutbox() {
   const [data, mode] = await Promise.all([api('/api/outbox?sent=' + _sentShow), api('/api/sending-mode')]);
   if (seq !== _outboxSeq) return;
   _sendingMode = mode && !mode.error ? mode : null;
+  _devMode = !!(data && data.dev_mode);
   const banner = document.getElementById('outbox-banner');
   const desk = document.getElementById('outbox-desk');
   const list = document.getElementById('outbox-list');
@@ -2828,7 +2830,7 @@ async function loadOutbox() {
       ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Step', r => r.step], ['Subject', r => r.subject],
       ['From', r => fromCell(r), true, true],
       ['Sends', r => r.status === 'sending' ? badge(r.status) : tzTime(r, r.send_at), true, true],
-    ], cloudButton(data.approved) + go('See the calendar', "goTab('calendar')")) +
+    ].concat(data.dev_mode ? [['', r => r.status === 'approved' ? sendNowBtn(r.id) : '', false, true]] : []), cloudButton(data.approved) + go('See the calendar', "goTab('calendar')")) +
     table('Going out even if this PC is off', cloud, [
       ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Subject', r => r.subject],
       ['From', r => fromCell(r), true, true], ['Sends', r => tzTime(r, r.send_at), true, true],
@@ -2842,11 +2844,13 @@ async function loadOutbox() {
       'Once scheduled in Gmail, only Gmail can stop it: pausing Sellbird doesn\'t.</p>' : '') +
     table('Recently sent', data.sent, [
       ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Step', r => r.step || '—'], ['Subject', r => r.subject],
+      ['From', r => escHtml(r.from_address || ''), true, true],
       ['Sent', r => tzTime(r, r.sent_at) + (r.sent_by === 'you' ? ' · by you' : ''), true, true],
       ['Opened', r => openedCell(r), true, true],
     ], go('Open the numbers', "openStat('sent')"), sentBar) +
     table('Didn\'t send', data.failed, [
       ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Status', r => badge(r.status), false, true],
+      ['From', r => escHtml(r.from_address || ''), true, true],
       ['Reason', r => r.error, true], ['Updated', r => formatDate(r.updated_at), true],
       ['', r => canResend(r) ? '<button type="button" class="btn btn-secondary btn-sm" onclick="resendOpen(' +
         jsq(r.id) + ')">Send again</button>' : '', false, true],
@@ -3235,6 +3239,87 @@ function updateFollow(before) {
   }, 1500);
 }
 
+// ── How often Sellbird checks (Start and pause): usage.heartbeat_interval_minutes ──
+
+async function loadHeartbeat(editing) {
+  const el = document.getElementById('heartbeat-card');
+  if (!el) return;
+  const d = await api('/api/limits');
+  if (!d || d.error || typeof d.heartbeat_minutes !== 'number') { el.innerHTML = ''; return; }
+  const m = d.heartbeat_minutes;
+  const note = 'Each check reads replies and tracking, writes and sends what is due. A check with nothing to do uses none of your plan; ' +
+    'a shorter wait shows things sooner and reads your inbox more often. It never sends more than your daily limits.';
+  el.innerHTML = '<h2>How often Sellbird checks</h2>' + (editing
+    ? '<div class="row"><div class="grow"><label class="form-group"><span class="form-label">Minutes between checks, 1 to 240</span>' +
+        '<input class="form-input" id="hb-v" type="number" min="1" max="240" step="1" inputmode="numeric" value="' + m + '" style="max-width:120px"></label>' +
+        '<p class="s">' + note + '</p></div>' +
+        '<button class="btn btn-secondary btn-sm" onclick="loadHeartbeat()">Cancel</button>' +
+        '<button class="btn btn-primary btn-sm" id="hb-save" onclick="saveHeartbeat()">Save</button></div>'
+    : '<div class="row"><div class="grow"><p class="t">Every ' + m + ' minute' + (m === 1 ? '' : 's') + '</p><p class="s">' + note + '</p></div>' +
+        '<button class="btn btn-secondary btn-sm" onclick="loadHeartbeat(true)">Edit</button></div>');
+}
+
+async function saveHeartbeat() {
+  const text = String((document.getElementById('hb-v') || {}).value || '').trim();
+  if (!/^\d+$/.test(text) || +text < 1 || +text > 240) { showToast('Use a whole number of minutes from 1 to 240.', 'error'); return; }
+  const btn = document.getElementById('hb-save');
+  if (btn) btn.disabled = true;
+  const res = await api('/api/limits', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({key: 'heartbeat_minutes', value: text})});
+  if (btn) btn.disabled = false;
+  if (!res || !res.success) { showToast(failMsg(res, 'Couldn\'t save that.'), 'error'); return; }
+  showToast('Saved. It counts from the next check, after the current wait ends.', 'success');
+  loadHeartbeat();
+}
+
+// ── Developer mode (App settings) ──
+// A Send now button on emails waiting or approved, to check tracking and the
+// rest without waiting for their time. Off by default; yours alone.
+
+// The top-bar tag, so developer mode is never left on unnoticed.
+async function loadDevChip() {
+  const chip = document.getElementById('dev-chip');
+  if (!chip) return;
+  const d = await api('/api/dev-mode');
+  chip.hidden = !(d && !d.error && d.on);
+}
+
+async function loadDevModeCard() {
+  const el = document.getElementById('dev-mode-card');
+  if (!el) return;
+  const d = await api('/api/dev-mode');
+  const chip = document.getElementById('dev-chip');
+  if (chip) chip.hidden = !(d && !d.error && d.on);
+  if (!d || d.error) { el.innerHTML = ''; return; }
+  el.innerHTML = '<div class="row"><div class="grow"><p class="t">Developer mode' + (d.on ? ' <span class="tag wait">On</span>' : '') + '</p>' +
+    '<p class="s">Adds <b>Send now</b> to emails waiting for you and approved ones, so you can check tracking, the signature and the rest at once. ' +
+    'Send now skips their sending hours, a follow-up\'s gap and the pacing between sends; the never-email list, duplicate first emails, replies and ' +
+    'your daily limit still apply. It sends real email to whoever it is to.</p></div>' +
+    (d.on ? '<button class="btn btn-secondary btn-sm" onclick="setDevMode(false)">Turn off</button>'
+          : '<button class="btn btn-secondary btn-sm" onclick="setDevMode(true)">Turn on</button>') + '</div>';
+}
+
+async function setDevMode(on) {
+  const res = await api('/api/dev-mode', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({on})});
+  if (!res || !res.success) { showToast(failMsg(res, 'Couldn\'t change that.'), 'error'); return; }
+  showToast(on ? 'Developer mode is on: Send now shows on emails in Outbound.' : 'Developer mode is off.', 'success');
+  loadDevModeCard();
+}
+
+function sendNowBtn(id) {
+  return '<button type="button" class="btn btn-secondary btn-sm" onclick="sendNow(' + jsq(id) + ', this)" ' +
+    'title="Developer mode: send it now, outside its sending hours">Send now</button>';
+}
+
+async function sendNow(id, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = 'Sending...'; }
+  const res = await api('/api/outbox/' + encodeURIComponent(id) + '/send-now', {method: 'POST'});
+  if (res && res.success) showToast(res.message || 'Sent.', 'success');
+  else showToast(failMsg(res, 'It couldn\'t be sent.'), 'error');
+  if (btn) { btn.disabled = false; btn.textContent = 'Send now'; }
+  if (typeof loadOutbox === 'function') loadOutbox();
+}
+
 // ── Clear data (App settings) ──
 // Deletes everyone Sellbird found. The dialog says how many, then wants the
 // dashboard token typed again and the word "clear". The server checks both,
@@ -3494,6 +3579,7 @@ function renderDraft(it) {
       '<button class="btn btn-sm" onclick="deskEdit(' + jsq(it.id) + ')">Edit <kbd>E</kbd></button>' +
       '<button class="btn btn-ghost btn-sm" onclick="outboxAct(' + jsq(it.id) + ',\'reject\')">Skip <kbd>R</kbd></button>' +
       '<button class="btn btn-ghost btn-sm" onclick="testOpen(' + jsq(it.id) + ')">Send me a test</button>' +
+      (_devMode ? sendNowBtn(it.id) : '') +
       (it.kind === 'sequence' ? '<button class="btn btn-ghost btn-sm" onclick="byYou(' + jsq(it.id) + ',true)" ' +
         'title="Send or schedule it from Gmail. Sellbird leaves it alone and notices when it goes">I\'ll send this myself</button>' : '') +
       (it.kind === 'sequence' ? '<button class="btn btn-ghost btn-sm" onclick="redraft(' + jsq(it.id) + ')" ' +
@@ -7434,7 +7520,8 @@ function trackHtml(e) {
   const at = iso => tzTime(e, iso, true);
   // Each time, behind one click so the box stays about as tall as the email.
   const list = (key, label, evs) => '<details data-k="' + escHtml(e.id + key) + '"><summary>' + label + '</summary><ul>' + evs.map(ev =>
-    '<li>' + at(ev.at) + (ev.auto ? ' <span class="muted">mail scanner, not counted</span>' : '') + '</li>').join('') + '</ul></details>';
+    '<li>' + at(ev.at) + (ev.auto === 2 ? ' <span class="muted">with a later email in this thread, counted there</span>'
+      : ev.auto ? ' <span class="muted">mail scanner, not counted</span>' : '') + '</li>').join('') + '</ul></details>';
   const evs = e.events || [], opens = evs.filter(x => x.kind === 'open'), n = e.open_count || 0;
   // A box like the email's own, named after it.
   const box = inner => '<div class="thread-email trk-box"><div class="te-head">' + icon('usage') + '<b>' +
@@ -7487,6 +7574,7 @@ function personHtml(d) {
       return turn('<div class="thread-email"><div class="te-head">' + icon('campaigns') +
         '<b>' + (e.kind === 'own' ? 'Your email' : e.kind === 'reply' ? 'Reply' : 'Email ' + escHtml(String(e.step))) + '</b><span>' + escHtml(e.subject) + '</span>' +
         badge(e.status) + (e.sent_by === 'you' ? '<span class="tag">Sent by you</span>' : '') + '<span class="te-when">' + relTime(it.ts) + '</span></div>' +
+        (e.from_address ? '<div class="te-from">' + (e.status === 'sent' ? 'From ' : 'Sends from ') + escHtml(e.from_address) + '</div>' : '') +
         '<div class="te-body">' + mailBody(e.body) + '</div></div>', trackHtml(e));
     }
     const m = it.msg, sent = m.sender !== 'prospect';
@@ -8097,6 +8185,7 @@ setTimeout(() => document.body.classList.remove('first-load'), 700);
 loadMe();
 loadSellbirdStatus();
 loadAgentReport();
+loadDevChip();
 listenForGoTo();
 // The agent chip and the answer lines: what the agent did, kept fresh.
 // Less often from the shared address, where every request counts towards a free daily limit.
