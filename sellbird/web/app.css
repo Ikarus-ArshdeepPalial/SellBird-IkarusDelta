@@ -257,6 +257,9 @@ svg.icon { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: no
 @media (hover: hover) { .engine:hover, .tool-btn:hover { color: var(--fg); background: var(--hover); } }
 
 main.content { flex: 1; min-width: 0; }
+/* Outbound's pages hold the widest tables (To, Step, Subject, From, Sent, Opened):
+   all of them get the same extra room, so no card is wider than its neighbours. */
+.inner:has(> :is(#outbox, #conversations, #campaigns, #discover, #signals, #social).active) { max-width: 1680px; }
 .inner {
   max-width: var(--page-w); margin: 0 auto;
   padding: 12px max(40px, env(safe-area-inset-right, 0px)) 40px max(40px, env(safe-area-inset-left, 0px));
