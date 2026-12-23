@@ -2253,9 +2253,9 @@ BULK_PEOPLE_MAX = 500
 @app.post("/api/prospects/bulk")
 async def bulk_people(request: Request):
     """Several people at once, from the People list: {"ids": [...], "action":
-    "skip" | "never_email" | "unskip" | "verify"} or {"ids": [...], "action":
-    "stage", "stage": "proposal"}. "verify" is you saying an unverified address
-    works. The same as doing each one by hand ("remove" is the
+    "skip" | "never_email" | "unskip" | "verify" | "unverify"} or {"ids": [...],
+    "action": "stage", "stage": "proposal"}. "verify" is you saying an unverified
+    address works, "unverify" that a verified one may not. The same as doing each one by hand ("remove" is the
     old name of skip); a booked meeting is recorded one person at a time.
     Never skips a company, even when its last contact goes (the list only warns)."""
     from sellbird import deals
@@ -2297,21 +2297,24 @@ async def bulk_people(request: Request):
         if cancelled:
             msg += f" {cancelled} unsent email{'s' if cancelled != 1 else ''} cancelled."
         return {"success": True, "message": msg, "changed": done, "cancelled": cancelled}
-    if action == "verify":
+    if action in ("verify", "unverify"):
+        was, now, logged = (("guess", "verified", "contact_email_vouched") if action == "verify"
+                            else ("verified", "guess", "contact_email_unvouched"))
         for pid in ids:
             p = await state.get_prospect(pid)
-            # Only an address nobody could check: never one that bounced or that
-            # a check said doesn't exist, and catch-all has its own setting.
+            # Only between verified and unverified: never an address that bounced or
+            # that a check said doesn't exist, and catch-all has its own setting.
             if not p or not p.email or p.status in ("removed", "opted_out") \
-                    or p.email_status in ("verified", "risky", "invalid"):
+                    or (p.email_status or "guess") != was:
                 continue
-            await state.update_prospect_email(pid, p.email, "verified")
-            await state.log_action("contact_email_vouched", "you", {
-                "prospect_id": pid, "email": p.email, "was": p.email_status or "guess", "bulk": True})
+            await state.update_prospect_email(pid, p.email, now)
+            await state.log_action(logged, "you", {
+                "prospect_id": pid, "email": p.email, "was": was, "bulk": True})
             done += 1
-        msg = f"Marked {done} {'person' if done == 1 else 'people'} as verified."
+        words = {"verified": "Verified", "guess": "Unverified"}
+        msg = f"Marked {done} {'person' if done == 1 else 'people'} as {words[now].lower()}."
         if done < len(ids):
-            msg += f" Left out {len(ids) - done} whose address wasn't Unverified, or who can't be emailed."
+            msg += f" Only {words[was]} people are changed: {len(ids) - done} left as they were."
         return {"success": True, "message": msg, "changed": done}
     if action == "stage":
         stage = deals.clean_stage(body.get("stage"))
@@ -2325,7 +2328,7 @@ async def bulk_people(request: Request):
         if done:
             _deliver_events_soon(state)
         return {"success": True, "message": f"Moved {done} {'person' if done == 1 else 'people'}.", "changed": done}
-    return _refuse("action must be skip, never_email, unskip, verify or stage", 400)
+    return _refuse("action must be skip, never_email, unskip, verify, unverify or stage", 400)
 
 
 @app.post("/api/prospects/{prospect_id}/remove")
