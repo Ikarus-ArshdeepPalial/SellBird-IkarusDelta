@@ -655,6 +655,14 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
 - Opened has its own clock too, and either clock flips the row. The tracking box on a person's page has one clock in its
   header that flips every time in the box (`tzHead`).
 
+## Built: mark Unverified people as verified, and longer address checks
+
+- People, bulk bar: **Mark as verified** is you saying Unverified addresses work, so Sellbird can write to them. An
+  address that bounced or that a check said doesn't exist, and catch-all ones, are left out. Logged as
+  `contact_email_vouched`; members and the agent can't call it (`POST /api/prospects/bulk`, action `verify`).
+- Checks gave up after 20 seconds, so good addresses ended up Unverified. Reoon, ZeroBounce and Hunter now get up to
+  90 seconds, and Hunter is asked again (3 tries) when it says it's still checking. `email_finder.VERIFY_TIMEOUT`.
+
 ## Fixed: one look at a thread counted as an open on every email in it
 
 - Opening a follow-up in Gmail can load the earlier emails of the thread too, so one look showed as an open

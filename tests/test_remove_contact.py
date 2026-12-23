@@ -124,6 +124,21 @@ def test_people_can_be_removed_or_moved_together_and_the_company_is_left_alone(m
         assert c.post("/api/prospects/bulk", json={"ids": [jane], "action": "delete"}).status_code == 400
 
 
+def test_mark_as_verified_only_touches_unverified_people(monkeypatch, tmp_path):
+    import asyncio
+    with _client(monkeypatch, tmp_path) as c:
+        s, _co, (jane, sam) = _people(c.db_path)
+        for status, after in (("guess", "verified"), ("", "verified"), ("risky", "risky"), ("invalid", "invalid")):
+            asyncio.run(s.update_prospect_email(jane, "jane@acme.example", status))
+            r = c.post("/api/prospects/bulk", json={"ids": [jane], "action": "verify"}).json()
+            assert r["success"] and r["changed"] == (after == "verified")
+            assert asyncio.run(s.get_prospect(jane)).email_status == after
+
+        asyncio.run(s.update_prospect_email(sam, "sam@acme.example", "guess"))
+        c.post("/api/prospects/bulk", json={"ids": [sam], "action": "skip"})
+        assert c.post("/api/prospects/bulk", json={"ids": [sam], "action": "verify"}).json()["changed"] == 0
+
+
 def test_the_agent_cannot_change_people_in_bulk():
     from sellbird import agent_policy
     assert not agent_policy.agent_may("POST", "/api/prospects/bulk")

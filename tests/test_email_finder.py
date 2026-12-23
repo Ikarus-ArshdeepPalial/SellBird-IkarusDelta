@@ -254,3 +254,14 @@ async def test_derive_pattern_spends_and_respects_hunter_budget(state, monkeypat
     _, source, _ = await derive_pattern("second-co.com", state=state)
     assert source == "default"
     assert calls == ["first-co.com"]
+
+
+@pytest.mark.asyncio
+async def test_hunter_is_asked_again_while_it_is_still_checking(monkeypatch):
+    import httpx
+    answers = [httpx.Response(202, json={}), httpx.Response(200, json={"data": {"status": "valid"}})]
+    real = httpx.AsyncClient
+    monkeypatch.setattr(ef.httpx, "AsyncClient", lambda **kw: real(
+        transport=httpx.MockTransport(lambda request: answers.pop(0)), **kw))
+    assert (await ef.verify_hunter("pat@example.com", "key"))["status"] == "valid"
+    assert ef.VERIFY_TIMEOUT.read >= 60     # Reoon can take more than a minute
