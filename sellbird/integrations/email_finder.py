@@ -38,6 +38,11 @@ logger = logging.getLogger("sellbird.email_finder")
 _mx_cache: dict[str, Optional[str]] = {}
 
 API_TIMEOUT = httpx.Timeout(connect=10.0, read=20.0, write=10.0, pool=10.0)
+# Checking one address takes longer: Reoon says "more than a minute", ZeroBounce
+# up to 30 seconds. Giving up sooner leaves a good address a guess for good.
+VERIFY_TIMEOUT = httpx.Timeout(connect=10.0, read=90.0, write=10.0, pool=10.0)
+# Hunter answers 202 after 20 seconds when it's still checking; asking again is free.
+HUNTER_VERIFY_TRIES = 3
 
 # Named email-format patterns → builder. {f}=first, {l}=last, {fi}=first initial,
 # {li}=last initial. Ordered by real-world prevalence for the default fallback.
@@ -535,7 +540,7 @@ async def verify_reoon(email: str, api_key: str) -> Optional[dict]:
     only when Reoon also reports it deliverable.
     """
     try:
-        async with httpx.AsyncClient(timeout=API_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=VERIFY_TIMEOUT) as client:
             resp = await client.get(
                 "https://emailverifier.reoon.com/api/v1/verify",
                 params={"email": email, "key": api_key, "mode": "power"},
@@ -561,7 +566,7 @@ async def verify_reoon(email: str, api_key: str) -> Optional[dict]:
 async def verify_zerobounce(email: str, api_key: str) -> Optional[dict]:
     """ZeroBounce — its 2026 engine is the reliable one for M365/Workspace catch-alls."""
     try:
-        async with httpx.AsyncClient(timeout=API_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=VERIFY_TIMEOUT) as client:
             resp = await client.get(
                 "https://api.zerobounce.net/v2/validate",
                 params={"email": email, "api_key": api_key},
@@ -584,12 +589,15 @@ async def verify_zerobounce(email: str, api_key: str) -> Optional[dict]:
 
 async def verify_hunter(email: str, api_key: str) -> Optional[dict]:
     try:
-        async with httpx.AsyncClient(timeout=API_TIMEOUT) as client:
-            resp = await client.get(
-                "https://api.hunter.io/v2/email-verifier",
-                params={"email": email},
-                headers=_hunter_headers(api_key),
-            )
+        async with httpx.AsyncClient(timeout=VERIFY_TIMEOUT) as client:
+            for _ in range(HUNTER_VERIFY_TRIES):
+                resp = await client.get(
+                    "https://api.hunter.io/v2/email-verifier",
+                    params={"email": email},
+                    headers=_hunter_headers(api_key),
+                )
+                if resp.status_code != 202:
+                    break
     except httpx.HTTPError as e:
         logger.debug(f"Hunter verify failed for {email}: {_redact(e, api_key)}")
         return None
