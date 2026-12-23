@@ -655,6 +655,27 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
 - Opened has its own clock too, and either clock flips the row. The tracking box on a person's page has one clock in its
   header that flips every time in the box (`tzHead`).
 
+## Fixed: one person getting two first emails
+
+- Two sequences for one person (each its own campaign) each sent their own Email 1: the uniqueness check is per
+  campaign, and cloud hand-over checked "already contacted" before either had gone, so both went, from different
+  inboxes. Now `state.other_first_email` finds another first email to the same person or address:
+  - Sending, here or at cloud hand-over (`Sender._blocked`): a first email is cancelled (`DUPLICATE_FIRST`) once
+    another is sending, with the cloud sender, sent by you or sent. Its follow-ups are cancelled with it. A failed
+    or skipped one never blocks.
+  - Where two Email 1s already went, only the earliest sequence's follow-ups go on (`state.earlier_sequence`).
+  - Planning: no second sequence is planned for someone who already has a first email waiting, going or sent.
+  - The draft in Outbound says "They already have a first email", where it is and its subject, so it can be
+    skipped; approving both is safe, since only the first to go is sent.
+  `tests/test_duplicate_first_email.py`.
+
+## Built: how much of your plan Sellbird may use
+
+- Your agent page: a new section sets `usage.max_daily_claude_percent`, a whole number from 0 to 100 (was fixed at 80
+  unless the config file was edited). 100 lets Sellbird use the whole Claude or Codex plan; 0 stops it using any. Saved
+  through `limits.save_limit` (`model_usage_percent`), and the heartbeat reads it afresh each cycle, so no restart.
+  The config now accepts 0, and `Brain.is_within_budget` treats 0 as no room whatever the quota says.
+
 ## Built: locations from Apollo
 
 - When Apollo looks up people at a company, the same answer carries the company's city, state and country and each

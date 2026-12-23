@@ -97,3 +97,13 @@ def test_unknown_zone(cfg):
     assert c.channels.email.send_window.unknown_timezone == "America/New_York"
     limits.save_limit(cfg, "send_window", {"on": True, "start": "09:00", "end": "17:00", "weekdays_only": True})
     assert load_config(str(cfg)).channels.email.send_window.unknown_timezone == "America/New_York"   # kept
+
+
+def test_model_usage_percent(cfg):
+    for v in ("100", "0", "55"):
+        limits.save_limit(cfg, "model_usage_percent", v)
+        assert load_config(str(cfg)).usage.max_daily_claude_percent == int(v)
+    for bad in ("101", "-1", "50.5", "", "lots"):
+        with pytest.raises(limits.LimitError):
+            limits.save_limit(cfg, "model_usage_percent", bad)
+    assert load_config(str(cfg)).usage.max_daily_claude_percent == 55
