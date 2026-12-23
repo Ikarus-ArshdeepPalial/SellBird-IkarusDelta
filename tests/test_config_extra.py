@@ -130,9 +130,11 @@ def test_usage_rejects_out_of_range_percent():
     data["usage"] = {"max_daily_claude_percent": 150}
     with pytest.raises(ValidationError):
         SellbirdConfig(**data)
-    data["usage"] = {"max_daily_claude_percent": 0}
+    data["usage"] = {"max_daily_claude_percent": -1}
     with pytest.raises(ValidationError):
         SellbirdConfig(**data)
+    data["usage"] = {"max_daily_claude_percent": 0}    # none of the plan: allowed
+    assert SellbirdConfig(**data).usage.max_daily_claude_percent == 0
 
 
 def test_usage_rejects_zero_heartbeat():

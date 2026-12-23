@@ -751,3 +751,17 @@ def test_cli_status_hides_another_providers_pause(monkeypatch, tmp_path, capsys)
                       config=BrainConfig(provider="codex", model="gpt-5.5"),
                       setting=_STALE_CODEX_PAUSE)
     assert "Codex PAUSED" in out
+
+
+@pytest.mark.asyncio
+async def test_a_share_of_100_and_of_0(state):
+    brain = _codex_brain(state, [])
+
+    class Quota:
+        async def get_utilization(self):
+            return {"five_hour": {"utilization": 90.0, "resets_at": ""}}
+
+    brain.quota = Quota()
+    assert await brain.is_within_budget(10, max_percent=80) is False
+    assert await brain.is_within_budget(10, max_percent=100) is True
+    assert await brain.is_within_budget(10, max_percent=0) is False   # none of the plan, quota or not

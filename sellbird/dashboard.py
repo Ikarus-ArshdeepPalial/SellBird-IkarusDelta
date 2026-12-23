@@ -3438,6 +3438,8 @@ async def get_limits():
         "per_inbox_daily_cap": email.per_inbox_daily_cap,
         "cloud_days_ahead": email.cloud_days_ahead,
         "unknown_timezone": (window.unknown_timezone if window else ""),
+        "model_usage_percent": int(round(usage.max_daily_claude_percent)),
+        "model_provider": {"codex": "Codex"}.get(str(getattr(config.brain, "provider", "") or "").lower(), "Claude"),
         "max_bounce_rate": email.max_bounce_rate,
         "send_to_risky": bool(email.send_to_risky),
         "follow_ups": bool(email.follow_ups),
@@ -3698,6 +3700,16 @@ async def _with_context(items: list[dict]) -> list[dict]:
             "notes": p.get("personalization_notes", ""),
             "signals": signals.get(p.get("company_id"), {}),
         }
+    # A first email when the person already has another one waiting, going or
+    # sent: shown on the draft, so it can be skipped. Approving it anyway is
+    # safe: whichever goes second is cancelled before it sends.
+    from sellbird.state import FIRST_LIVE
+    state = _state()
+    for item in items:
+        if item.get("kind") == "sequence" and int(item.get("step") or 1) == 1 and item.get("prospect_id"):
+            other = await state.other_first_email(item["id"], item["prospect_id"], item.get("to_email", ""), FIRST_LIVE)
+            if other:
+                item["context"]["other_first"] = {k: other.get(k) or "" for k in ("status", "subject", "send_at", "sent_at")}
     return items
 
 

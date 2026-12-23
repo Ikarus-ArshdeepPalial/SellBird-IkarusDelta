@@ -181,6 +181,15 @@ def unusable_backlog_notice(summary: dict) -> str:
         "`sellbird export --all` exports the list as it is."
     )
 
+
+
+def _usage_percent(current: float) -> float:
+    """The share of the plan Sellbird may use, from the config file as it is
+    now; ``current`` when the file can't be read."""
+    try:
+        return float(load_config().usage.max_daily_claude_percent)
+    except Exception:
+        return current
 
 async def decide_next_action(
     brain: Brain,
@@ -419,13 +428,16 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
                 continue
 
             # 3. Check usage budget (real subscription quota when readable,
-            # else Sellbird's own call counter)
+            # else Sellbird's own call counter). The share is read afresh, so
+            # a change on the Your agent page counts from the next cycle.
+            config.usage.max_daily_claude_percent = _usage_percent(config.usage.max_daily_claude_percent)
+            max_calls = max(int(200 * (config.usage.max_daily_claude_percent / 100)), 1)
             if not await brain.is_within_budget(
                 max_calls, max_percent=config.usage.max_daily_claude_percent
             ):
                 logger.info(
                     f"{brain.provider_label} usage limit reached "
-                    f"({config.usage.max_daily_claude_percent}% of quota or "
+                    f"({config.usage.max_daily_claude_percent:.0f}% of quota or "
                     f"{max_calls} calls). Sleeping 1h, then re-checking."
                 )
                 if await _interruptible_sleep(3600, stop_event):

@@ -684,6 +684,9 @@ class Brain:
             # not be mistaken for room to spend.
             logger.info(f"{self.paused_reason}; waiting for it to reset.")
             return False
+        if max_percent is not None and max_percent <= 0:
+            logger.info(f"{self.provider_label}: Sellbird is set to use none of your plan (0%).")
+            return False
         if max_percent is not None:
             try:
                 windows = await self.quota.get_utilization()

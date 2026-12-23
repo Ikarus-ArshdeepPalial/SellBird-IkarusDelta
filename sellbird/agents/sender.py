@@ -37,7 +37,7 @@ from sellbird.email_style import style_problems
 from sellbird.mailboxes import MAIN, Inboxes, load_inboxes
 from sellbird.sending_mode import SIGNATURE_HOLD_PREFIX, sync_sending_mode
 from sellbird.state import (
-    AUTOPILOT_OFF_REASON, BY_YOU, CLOUD, COLLEAGUE_REPLIED, HAND_SENT_REASON, HELD_FOR_REVIEW,
+    AUTOPILOT_OFF_REASON, BY_YOU, CLOUD, COLLEAGUE_REPLIED, DUPLICATE_FIRST, FIRST_LIVE, HAND_SENT_REASON, HELD_FOR_REVIEW,
     MANUAL_SEND_KEY, MAYBE_SENT_PREFIX, MOVED_BACK_PREFIXES, RECHECK_PREFIX,
     UNKNOWN_HOLD_PREFIX, StateManager,
 )
@@ -730,6 +730,11 @@ class Sender:
             if await self.state.colleague_who_replied(prospect.id):
                 answered += 1     # their company already answered
                 continue
+            # They already have a first email from another sequence, waiting,
+            # going or sent: a second sequence would email them twice.
+            if await self.state.other_first_email("", prospect.id, email, FIRST_LIVE):
+                logger.info(f"Sender: {email} already has a first email; not planning another.")
+                continue
             seen_emails.add(email)
 
             # With a send window, each email is planned for the recipient's
@@ -885,6 +890,16 @@ class Sender:
             # A first email to someone already contacted is always a duplicate.
             if item["step"] == 1 and prospect.status == "contacted":
                 return "cancelled", "already contacted"
+            # Another first email to them (another sequence) already went or is
+            # going, here or with the cloud sender: this one would be a second.
+            # Its follow-ups are cancelled with it, as step 1 never went.
+            if int(item["step"] or 1) == 1 and await self.state.other_first_email(
+                    item["id"], prospect.id, item["to_email"]):
+                return "cancelled", DUPLICATE_FIRST
+            # Two Email 1s already went (before this check existed): only the
+            # earliest sequence's follow-ups go on.
+            if int(item["step"] or 1) > 1 and item.get("campaign_id") and await self.state.earlier_sequence(item):
+                return "cancelled", DUPLICATE_FIRST
             # Someone else at their company answered: the rest of the
             # company gets no more cold email.
             colleague = await self.state.colleague_who_replied(prospect.id)

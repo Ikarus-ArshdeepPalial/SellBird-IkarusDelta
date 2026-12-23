@@ -777,7 +777,8 @@ class UsageConfig(BaseModel):
     @field_validator("max_daily_claude_percent")
     @classmethod
     def _valid_percent(cls, v: float) -> float:
-        if not 0 < v <= 100:
+        # 0 means Sellbird uses none of the plan: every cycle waits.
+        if not 0 <= v <= 100:
             raise ValueError("max_daily_claude_percent must be between 0 and 100")
         return v
 

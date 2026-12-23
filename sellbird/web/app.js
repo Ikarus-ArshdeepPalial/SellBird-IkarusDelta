@@ -3447,6 +3447,22 @@ function draftWhy(it) {
   return {text, role};
 }
 
+// Another first email to the same person (a second sequence): say where it
+// is, so this one can be skipped. Approved anyway, whichever goes second is
+// cancelled before it sends, with its follow-ups.
+function otherFirstBanner(o) {
+  if (!o) return '';
+  const where = o.status === 'sent' ? 'was sent ' + formatDate(o.sent_at || o.send_at)
+    : o.status === 'by_you' ? 'is one you said you\'d send yourself'
+    : o.status === 'cloud' ? 'is with your cloud sender for ' + formatDate(o.send_at)
+    : o.status === 'sending' ? 'is going out now'
+    : o.status === 'approved' ? 'is already approved for ' + formatDate(o.send_at)
+    : 'is also waiting for your approval';
+  return '<div class="banner wait">' + icon('alert') + '<div><b>They already have a first email</b>' +
+    '<p>Another Email 1 to them ' + escHtml(where) + (o.subject ? ': "' + escHtml(o.subject) + '"' : '') + '. ' +
+    'Skip one of them. If both are approved, Sellbird sends only the first to go and cancels the other, with its follow-ups.</p></div></div>';
+}
+
 function renderDraft(it) {
   const c = it.context || {};
   const name = c.contact || it.to_email || '';
@@ -3495,6 +3511,7 @@ function renderDraft(it) {
       '<div class="agentnote">' + SPARK_SVG + '<div><b>Why ' + escHtml(first) + ':</b> ' +
         (why.text ? escHtml(why.text) : 'no reason was recorded for this one, so check their site before you approve.') +
         (why.role ? ' ' + escHtml(why.role) + '.' : '') + '</div></div>' +
+      otherFirstBanner(c.other_first) +
       (held ? '<div class="banner wait">' + icon('alert') + '<div><b>Sellbird held this instead of sending it</b>' +
         '<p>' + escHtml(held) + '. Read it first: text from a website or an email can try to steer what Sellbird writes.</p></div></div>' : '') +
       '<p class="draft-to">To ' + escHtml(it.to_email) + ' · sends ' + escHtml(formatDate(it.send_at)) + '</p>' +
@@ -7219,6 +7236,46 @@ async function loadAgent() {
   if (d.error) { el.innerHTML = emptyState(icon('alert'), 'Couldn\'t read this', escHtml(d.error)); return; }
   el.innerHTML = agentHtml(d);
   loadAgentConnect();
+  loadAgentUsage();
+}
+
+// The share of the user's Claude or Codex plan Sellbird may spend
+// (usage.max_daily_claude_percent): Sellbird pauses its cycles above it,
+// and the rest stays for the user's own work.
+async function loadAgentUsage(editing) {
+  const el = document.getElementById('agent-usage');
+  if (!el) return;
+  const d = await api('/api/limits');
+  if (!d || d.error) { el.innerHTML = '<div class="row"><div class="grow"><p class="s">' + escHtml((d && d.error) || 'Couldn\'t read this.') + '</p></div></div>'; return; }
+  const pct = d.model_usage_percent, plan = escHtml(d.model_provider || 'Claude');
+  if (typeof pct !== 'number') {   // a dashboard started before this setting existed
+    el.innerHTML = '<div class="row"><div class="grow"><p class="s">Restart Sellbird to change this here.</p></div></div>';
+    return;
+  }
+  const note = 'When your ' + plan + ' plan is ' + (pct ? 'over ' + pct + '% used' : 'used at all') + ', Sellbird pauses: nothing is found, written, read or sent on this computer until it resets. ' +
+    'The rest stays for your own work. 100 lets Sellbird use all of it; 0 stops it using any.';
+  el.innerHTML = editing
+    ? '<div class="row"><div class="grow"><label class="form-group"><span class="form-label">Percent of your plan, 0 to 100</span>' +
+        '<input class="form-input" id="agent-usage-v" type="number" min="0" max="100" step="1" inputmode="numeric" value="' + pct + '" style="max-width:120px"></label>' +
+        '<p class="s">' + note + '</p></div>' +
+        '<button class="btn btn-secondary btn-sm" onclick="loadAgentUsage()">Cancel</button>' +
+        '<button class="btn btn-primary btn-sm" id="agent-usage-save" onclick="saveAgentUsage()">Save</button></div>'
+    : '<div class="row"><div class="grow"><p class="t">Sellbird may use ' + pct + '% of your ' + plan + ' plan</p><p class="s">' + note + '</p></div>' +
+        '<button class="btn btn-secondary btn-sm" onclick="loadAgentUsage(true)">Edit</button></div>';
+}
+
+async function saveAgentUsage() {
+  const raw = (document.getElementById('agent-usage-v') || {}).value || '';
+  const text = String(raw).trim();
+  if (!/^\d+$/.test(text) || +text > 100) { showToast('Use a whole number from 0 to 100.', 'error'); return; }
+  const btn = document.getElementById('agent-usage-save');
+  if (btn) btn.disabled = true;
+  const res = await api('/api/limits', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({key: 'model_usage_percent', value: text})});
+  if (btn) btn.disabled = false;
+  if (!res || !res.success) { showToast(failMsg(res, 'Couldn\'t save that.'), 'error'); return; }
+  showToast('Saved. Sellbird uses it from its next cycle.', 'success');
+  loadAgentUsage();
 }
 
 function agentHtml(d) {
@@ -7240,7 +7297,8 @@ function agentHtml(d) {
       (on ? '<button class="btn btn-danger btn-sm" onclick="setAgentAccess(\'off\')">Cut it off</button>'
           : '<button class="btn btn-primary btn-sm" onclick="setAgentAccess(\'on\')">Let it back in</button>') +
       '</div></div></section>' +
-    '<section class="sec"><h2>Its browser pane</h2><div class="w">' +
+    // One card: its browser pane, and how much of your plan Sellbird may use.
+    '<section class="sec agent-short"><h2>Its browser pane and your plan</h2><div class="w">' +
       ((d.panes || []).length
         ? (d.panes || []).map(x => r('Signed in in your agent\'s browser pane', 'Since ' + relTime(new Date(x.since * 1000).toISOString()) +
             '. Signs itself out in ' + Math.max(1, Math.round(x.minutes_left / 60)) + ' hours.', 'Open', 'wait')).join('') +
@@ -7248,6 +7306,7 @@ function agentHtml(d) {
           '<button class="btn btn-secondary btn-sm" onclick="signOutPanes()">Sign panes out</button></div>'
         : r('No pane is signed in', 'Your agent can open this dashboard in its own browser pane with a link that works once, for two minutes. ' +
             'It never gets your key. Cutting it off signs every pane out.')) +
+      '<div id="agent-usage"><div class="row"><div class="grow"><p class="s">Reading...</p></div></div></div>' +
       '</div></section>' +
     '<section class="sec"><h2>Connect an agent</h2><div class="w" id="agent-connect">' +
       '<div class="row"><div class="grow"><p class="s">Looking for agents on this computer...</p></div></div></div></section>' +

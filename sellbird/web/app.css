@@ -2262,6 +2262,7 @@ th.num .sortbtn { flex-direction: row-reverse; }
 /* Your agent: cards of one height in an even grid; a long list scrolls inside. */
 .agent-secs { align-items: stretch; }
 .agent-secs > .sec:not(.agent-top) { height: 400px; }
+.agent-secs > .sec.agent-short { height: auto; }   /* one or two lines: as tall as they are */
 .agent-secs > .sec.agent-log { height: 520px; }
 .agent-secs > .sec:not(.agent-top) > .w { flex: 1; min-height: 0; overflow-y: auto; }
 .su-main > .ask { margin-top: 0; }

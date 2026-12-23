@@ -65,6 +65,13 @@ SENDS_HELD_KEY = "sends_held"
 # Outbox error on a sequence email cancelled because someone else at the
 # company replied: one answer from a company stops the cold email to all of it.
 COLLEAGUE_REPLIED = "a colleague replied"
+# Outbox error on a first email cancelled because another first email to the
+# same person or address already went (or is going): they'd get two.
+DUPLICATE_FIRST = "another first email to them already went"
+# First emails that are on their way or out: one of these makes any other a
+# duplicate. Waiting ones count too when planning or warning, not when sending.
+FIRST_GOING = ("sending", "cloud", "by_you", "sent")
+FIRST_LIVE = ("pending_review", "approved") + FIRST_GOING
 # Why queued emails were cancelled when a meeting was booked.
 MEETING_BOOKED = "meeting booked"
 # Setting set (to their name) when someone's reply stops their company.
@@ -3153,6 +3160,48 @@ class StateManager:
         except (json.JSONDecodeError, TypeError, ValueError):
             pass
         return None
+
+    async def other_first_email(self, item_id: str, prospect_id: str, to_email: str,
+                                statuses=FIRST_GOING) -> dict | None:
+        """Another first email of a sequence to this person or address, in one
+        of ``statuses`` (the furthest along first), or None. Two sequences for
+        one person would otherwise each send their own Email 1."""
+        statuses = tuple(statuses)
+        if not statuses:
+            return None
+        marks = ",".join("?" * len(statuses))
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT id, status, subject, send_at, sent_at, mailbox_id FROM outbox "
+                "WHERE kind = 'sequence' AND step = 1 AND id != ? "
+                "AND (prospect_id = ? OR lower(to_email) = ?) "
+                f"AND status IN ({marks}) "
+                "ORDER BY CASE status WHEN 'sent' THEN 0 WHEN 'by_you' THEN 1 WHEN 'cloud' THEN 2 "
+                "WHEN 'sending' THEN 3 WHEN 'approved' THEN 4 ELSE 5 END, COALESCE(sent_at, send_at) LIMIT 1",
+                (item_id or "", prospect_id or "", (to_email or "").strip().lower(), *statuses),
+            ) as cur:
+                row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def earlier_sequence(self, item: dict) -> bool:
+        """For a follow-up: whether the person already had another sequence
+        whose Email 1 went before this sequence's Email 1 (two went out before
+        Sellbird stopped that). Only the earliest sequence carries on."""
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT mine.id FROM outbox mine JOIN outbox other "
+                "ON other.kind = 'sequence' AND other.step = 1 AND other.id != mine.id "
+                "AND COALESCE(other.campaign_id, '') != COALESCE(mine.campaign_id, '') "
+                "AND (other.prospect_id = mine.prospect_id OR lower(other.to_email) = lower(mine.to_email)) "
+                "AND other.status IN ('sent', 'by_you') "
+                "AND (COALESCE(other.sent_at, other.send_at) < COALESCE(mine.sent_at, mine.send_at) "
+                "     OR (COALESCE(other.sent_at, other.send_at) = COALESCE(mine.sent_at, mine.send_at) AND other.id < mine.id)) "
+                "WHERE mine.kind = 'sequence' AND mine.step = 1 AND mine.campaign_id = ? AND mine.prospect_id = ? "
+                "LIMIT 1",
+                (item.get("campaign_id") or "", item.get("prospect_id") or ""),
+            ) as cur:
+                return await cur.fetchone() is not None
 
     async def get_previous_step(self, item: dict) -> dict | None:
         """The email a sequence follow-up follows (same campaign and person,
