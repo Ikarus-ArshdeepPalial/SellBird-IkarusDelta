@@ -3439,6 +3439,7 @@ async def get_limits():
         "cloud_days_ahead": email.cloud_days_ahead,
         "unknown_timezone": (window.unknown_timezone if window else ""),
         "model_usage_percent": int(round(usage.max_daily_claude_percent)),
+        "heartbeat_minutes": int(usage.heartbeat_interval_minutes),
         "model_provider": {"codex": "Codex"}.get(str(getattr(config.brain, "provider", "") or "").lower(), "Claude"),
         "max_bounce_rate": email.max_bounce_rate,
         "send_to_risky": bool(email.send_to_risky),
@@ -3496,6 +3497,11 @@ async def get_person(prospect_id: str):
     record = await state.person_record(prospect_id)
     if record is None:
         return _refuse("No such person.", 404)
+    try:
+        from sellbird.inbox_routes import annotate_sent
+        await annotate_sent(record.get("emails") or [])
+    except Exception as e:   # the person still opens when the inboxes can't be read
+        logger.warning(f"Person: couldn't read the inboxes ({type(e).__name__})")
     return record
 
 
@@ -3713,6 +3719,19 @@ async def _with_context(items: list[dict]) -> list[dict]:
     return items
 
 
+async def _sent_with_from(show: str) -> list[dict]:
+    """Recently sent, each with the inbox it left from."""
+    rows = await query_db(
+        f"SELECT * FROM outbox WHERE status = 'sent' AND {SENT_SHOWS.get(show, '1')} "
+        f"ORDER BY sent_at DESC LIMIT {25 if SENT_SHOWS.get(show, '1') == '1' else 100}")
+    try:
+        from sellbird.inbox_routes import annotate_sent
+        await annotate_sent(rows)
+    except Exception as e:
+        logger.warning(f"Outbox: couldn't read the inboxes for sent mail ({type(e).__name__})")
+    return rows
+
+
 # Recently sent, by what tracking says. A click means they saw it, even with
 # pictures blocked.
 SENT_SHOWS = {
@@ -3747,6 +3766,8 @@ async def get_outbox_api(sent: str = "all"):
         try:
             from sellbird.inbox_routes import annotate_outbox
             inboxes = await annotate_outbox(pending + approved + by_you + cloud, failed)
+            from sellbird.inbox_routes import annotate_sent
+            await annotate_sent(failed)
         except Exception as e:
             # The Outbox still opens when the inboxes can't be read.
             logger.warning(
@@ -3763,15 +3784,14 @@ async def get_outbox_api(sent: str = "all"):
             "pending_total": int((await query_db(
                 "SELECT COUNT(*) AS n FROM outbox WHERE status = 'pending_review'"))[0]["n"]),
             "approved": approved,
+            "dev_mode": await _dev_mode(state),
             "approved_total": int((await query_db(
                 "SELECT COUNT(*) AS n FROM outbox WHERE status IN ('approved', 'sending')"))[0]["n"]),
             "by_you": by_you,
             "cloud": cloud,
             "cloud_on": _cloud_server() is not None,
             "cloud_problem": await state.get_setting("cloud_problem") if cloud else "",
-            "sent": (await query_db(
-                f"SELECT * FROM outbox WHERE status = 'sent' AND {SENT_SHOWS.get(sent, '1')} "
-                f"ORDER BY sent_at DESC LIMIT {25 if SENT_SHOWS.get(sent, '1') == '1' else 100}")),
+            "sent": await _sent_with_from(sent),
             "sent_counts": (await query_db(
                 "SELECT " + ", ".join(f"COUNT(CASE WHEN {where} THEN 1 END) AS \"{name}\""
                                       for name, where in SENT_SHOWS.items())
@@ -3884,6 +3904,82 @@ async def outbox_approve_all(request: Request):
         return {"success": True, "approved": n, "cold_ids": [i for i in waiting if i in done], "held": await state.count_held_for_review()}
     except Exception as e:
         return JSONResponse({"success": False, "message": str(e)}, status_code=500)
+
+
+# Developer mode (App settings): a Send now button on emails waiting or
+# approved, for checking tracking and the rest without waiting for the time.
+DEV_MODE_KEY = "dev_mode"
+
+
+async def _dev_mode(state) -> bool:
+    return (await state.get_setting(DEV_MODE_KEY) or "") == "on"
+
+
+@app.get("/api/dev-mode")
+async def get_dev_mode():
+    state = _state()
+    await state.init_db()
+    return {"on": await _dev_mode(state)}
+
+
+@app.post("/api/dev-mode")
+async def set_dev_mode(request: Request):
+    """Turn developer mode on or off. Yours alone, like resuming sending."""
+    refused = _yours_alone(request)
+    if refused:
+        return refused
+    body = await _json_body(request)
+    on = bool((body or {}).get("on"))
+    state = _state()
+    await state.init_db()
+    await state.set_setting(DEV_MODE_KEY, "on" if on else "")
+    await state.log_action("dev_mode", "dashboard", {"on": on})
+    return {"success": True, "on": on}
+
+
+@app.post("/api/outbox/{item_id}/send-now")
+async def outbox_send_now(item_id: str, request: Request):
+    """Developer mode: send this email now. Pressing it approves it. Every
+    check still applies (never-email list, a duplicate first email, a reply,
+    the daily limit, a paused sender); only its sending hours, a follow-up's
+    gap and the pacing between sends are skipped. Never before the email it
+    follows."""
+    refused = _yours_alone(request)
+    if refused:
+        return refused
+    state = _state()
+    await state.init_db()
+    if not await _dev_mode(state):
+        return _refuse("Send now is part of developer mode: turn it on under Set up, App settings.", 403)
+    if await state.get_setting("sending_paused"):
+        return _refuse("Sending is paused. Turn it back on first.")
+    item = await state.get_outbox_item(item_id)
+    if not item or item.get("status") not in ("pending_review", "approved"):
+        return _refuse("Only an email waiting or approved can be sent now.")
+    if item.get("status") == "pending_review" and not await state.approve_outbox(item_id):
+        return _refuse("It changed while you pressed it. Reload and try again.")
+    await state.update_outbox_item(item_id, send_at=datetime.now(timezone.utc).replace(tzinfo=None).isoformat())
+    sender = _cloud_sender(state)
+    sender.send_now_id, sender.send_pacing = item_id, False
+    try:
+        await sender._drain_due()
+    except Exception as e:
+        logger.warning(f"Send now failed: {type(e).__name__}: {e}")
+        return _refuse("It couldn't be sent. Check your inbox under Set up, Inboxes.", 502)
+    after = await state.get_outbox_item(item_id) or {}
+    await state.log_action("dev_send_now", "dashboard", {"outbox_id": item_id, "to_email": item.get("to_email", ""),
+                                                          "status": after.get("status", "")})
+    if after.get("status") == "sent":
+        return {"success": True, "status": "sent", "message": "Sent to " + str(item.get("to_email", "")) + "."}
+    why = after.get("error") or ""
+    if not why and int(item.get("step") or 1) > 1:
+        prev = await state.get_previous_step(item)
+        if prev is not None and prev.get("status") != "sent":
+            why = "the email before it hasn't gone yet"
+    if not why:
+        why = "it's waiting on a limit or an inbox (daily limit, warmup cap, an inbox that can't send right now)"
+    return {"success": False, "status": after.get("status", ""),
+            "message": f"Not sent: {why}. It stays {after.get('status', 'approved')}."}
 
 
 @app.post("/api/outbox/{item_id}/approve")

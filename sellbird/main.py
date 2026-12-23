@@ -191,6 +191,15 @@ def _usage_percent(current: float) -> float:
     except Exception:
         return current
 
+
+def _heartbeat_minutes(current: int) -> int:
+    """Minutes between cycles, from the config file as it is now (Start and
+    pause can change it while Sellbird runs); ``current`` when unreadable."""
+    try:
+        return max(1, int(load_config().usage.heartbeat_interval_minutes))
+    except Exception:
+        return current
+
 async def decide_next_action(
     brain: Brain,
     state: StateManager,
@@ -371,6 +380,9 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
     consecutive_errors = 0
 
     while not stop_event.is_set():
+        # The wait between cycles, as the config file says now.
+        config.usage.heartbeat_interval_minutes = _heartbeat_minutes(config.usage.heartbeat_interval_minutes)
+        interval = config.usage.heartbeat_interval_minutes * 60
         try:
             # 0. Approval or autopilot, as the config file says now: the
             # dashboard can switch it while Sellbird runs.

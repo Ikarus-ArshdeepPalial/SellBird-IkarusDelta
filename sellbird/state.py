@@ -1970,7 +1970,7 @@ class StateManager:
             person = found[0]
             emails = await rows(
                 "SELECT id, campaign_id, step, kind, subject, body, status, send_at, sent_at, created_at,"
-                " track_id, open_count, first_opened_at, last_opened_at, track_links, click_count, last_clicked_at,"
+                " prospect_id, conversation_id, mailbox_id, track_id, open_count, first_opened_at, last_opened_at, track_links, click_count, last_clicked_at,"
                 " bounced_at, sent_by FROM outbox WHERE prospect_id = ? ORDER BY COALESCE(sent_at, send_at, created_at)",
                 (prospect_id,))
             events = await rows(
@@ -3218,6 +3218,12 @@ class StateManager:
 
     # A link followed this soon after sending is a mail server checking it.
     AUTO_CLICK_SECONDS = 60
+    # Opening a thread in Gmail can load every email in it at once. Opens
+    # this close together across one thread count once, on its newest email.
+    THREAD_ECHO_SECONDS = 20
+    # track_events.auto: 1 = a mail scanner's click, 2 = an open that came
+    # with a newer email of the same thread (counted there instead).
+    ECHO = 2
 
     async def record_track_events(self, kind: str, events: list[tuple[str, int, str]]) -> int:
         """Add opens or clicks your tracking server reported, as (track_id,
@@ -3241,7 +3247,13 @@ class StateManager:
                 if cur.rowcount == 1:
                     new += 1
                     touched.add(track_id)
+            if kind == "open" and touched:
+                touched |= await self._mark_thread_echoes(db, touched)
             count, first, last = columns
+            if kind == "open":
+                await self._recount_opens(db, touched)
+                await db.commit()
+                return new
             for track_id in touched:
                 # MAX: opens counted before each one was kept still count.
                 await db.execute(
@@ -3252,6 +3264,63 @@ class StateManager:
                     "WHERE outbox.track_id = ? AND t.n > 0", (track_id, kind, track_id))
             await db.commit()
         return new
+
+    async def _mark_thread_echoes(self, db, track_ids: set) -> set:
+        """For each sequence thread these emails belong to, mark an open on an
+        older email as an echo when a newer email of the thread was opened
+        within THREAD_ECHO_SECONDS of it. Returns every track id it looked at."""
+        marks = ",".join("?" * len(track_ids))
+        async with db.execute(
+            f"SELECT DISTINCT campaign_id, prospect_id FROM outbox WHERE track_id IN ({marks}) "
+            "AND kind = 'sequence' AND COALESCE(campaign_id, '') != ''", tuple(track_ids)) as cur:
+            threads = await cur.fetchall()
+        seen = set()
+        for campaign_id, prospect_id in threads:
+            async with db.execute(
+                "SELECT track_id, sent_at FROM outbox WHERE campaign_id = ? AND prospect_id = ? "
+                "AND kind = 'sequence' AND COALESCE(track_id, '') != '' AND sent_at IS NOT NULL ORDER BY sent_at",
+                (campaign_id, prospect_id)) as cur:
+                emails = await cur.fetchall()
+            if len(emails) < 2:
+                continue
+            order = {tid: i for i, (tid, _) in enumerate(emails)}
+            seen.update(order)
+            m2 = ",".join("?" * len(order))
+            async with db.execute(
+                f"SELECT rowid, track_id, at, auto FROM track_events WHERE kind = 'open' AND track_id IN ({m2})",
+                tuple(order)) as cur:
+                opens = await cur.fetchall()
+            for rowid, tid, at, auto in opens:
+                echo = any(order[other] > order[tid] and abs(_seconds_between(at, other_at)) <= self.THREAD_ECHO_SECONDS
+                           for _, other, other_at, _a in opens if other != tid)
+                want = self.ECHO if echo else 0
+                if (auto or 0) != want:
+                    await db.execute("UPDATE track_events SET auto = ? WHERE rowid = ?", (want, rowid))
+        return seen
+
+    async def _recount_opens(self, db, track_ids: set) -> None:
+        """Opens, first and last open from the opens that count. An email whose
+        count came from before every open was kept (more counted than kept)
+        keeps its count."""
+        for track_id in track_ids:
+            async with db.execute(
+                "SELECT COUNT(*), SUM(auto = 0), MIN(CASE WHEN auto = 0 THEN at END), MAX(CASE WHEN auto = 0 THEN at END) "
+                "FROM track_events WHERE track_id = ? AND kind = 'open'", (track_id,)) as cur:
+                total, kept, lo, hi = await cur.fetchone()
+            async with db.execute("SELECT COALESCE(open_count, 0) FROM outbox WHERE track_id = ?", (track_id,)) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                continue
+            kept, stored = kept or 0, row[0]
+            n = max(stored, kept) if stored > (total or 0) else kept
+            if n == 0:   # every open came with a newer email of the thread
+                await db.execute("UPDATE outbox SET open_count = 0, first_opened_at = NULL, last_opened_at = NULL "
+                                 "WHERE track_id = ?", (track_id,))
+                continue
+            await db.execute(
+                "UPDATE outbox SET open_count = ?, first_opened_at = COALESCE(?, first_opened_at), "
+                "last_opened_at = COALESCE(?, last_opened_at) WHERE track_id = ?",
+                (n, lo, hi, track_id))
 
     async def find_outbox_by_message_id(self, message_id: str) -> dict | None:
         if not message_id:
