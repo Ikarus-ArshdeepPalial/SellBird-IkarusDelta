@@ -3975,7 +3975,7 @@ function companyLink(id, label) {
 // ── Picking companies: filters, a checkbox per row, and what to do with them ──
 
 let _coSel = new Set();          // ids of the selected companies, kept across pages and refreshes
-let _coFilter = {status: '', fitMin: '', fitMax: '', industry: '', people: '', q: '', list: ''};
+let _coFilter = {status: '', fitMin: '', fitMax: '', industry: '', people: '', q: '', list: '', sort: ''};
 let _coLast = -1;                // last row clicked, for shift-click ranges
 let _coSkipArmed = false;
 let _coWait = true;
@@ -4198,7 +4198,10 @@ function coFiltered() {
     if (_coListView) return _coListView.order.get(a.id) - _coListView.order.get(b.id);
     const sa = coInShort(a), sb = coInShort(b);
     if (sa || sb) return sa && sb ? _coShort.order.get(a.id) - _coShort.order.get(b.id) : sa ? -1 : 1;
-    return (a.pick_status === 'skipped') - (b.pick_status === 'skipped');
+    const skip = (a.pick_status === 'skipped') - (b.pick_status === 'skipped');
+    // By default, recently found first: by when Sellbird first found it, whatever its fit.
+    if (skip || _coFilter.sort === 'fit') return skip;
+    return String(b.created_at || '').localeCompare(String(a.created_at || ''));
   });
 }
 
@@ -4257,6 +4260,9 @@ function renderCompanyTools() {
           '<label class="form-group"><span class="form-label">People</span>' +
             '<select class="form-input" id="co-people" onchange="_coFilter.people=this.value;coRefilter()">' +
             '<option value="">With or without people</option><option value="yes">Has people</option><option value="no">No people yet</option></select></label>' +
+          '<label class="form-group"><span class="form-label">Sort by</span>' +
+            '<select class="form-input" id="co-sort" onchange="_coFilter.sort=this.value;coRefilter()">' +
+            '<option value="">Recently found first</option><option value="fit">Best fit first</option></select></label>' +
         '</div>' +
         '<div class="co-filter-foot">' +
           '<span></span>' +
@@ -4267,6 +4273,7 @@ function renderCompanyTools() {
     document.getElementById('co-fit-min').value = _coFilter.fitMin;
     document.getElementById('co-fit-max').value = _coFilter.fitMax;
     document.getElementById('co-people').value = _coFilter.people;
+    document.getElementById('co-sort').value = _coFilter.sort;
     if (_coFiltersOpen) coToggleFilters(true);
   }
   document.getElementById('co-status').innerHTML = opts(count('register_status'), _coFilter.status, 'Any status');
@@ -4292,7 +4299,7 @@ function coToggleFilters(open) {
 // How many filters (search aside) are on, shown on the filter button.
 function coFilterBadge() {
   const f = _coFilter;
-  const n = [f.status, f.industry, f.people, f.fitMin !== '' || f.fitMax !== ''].filter(Boolean).length;
+  const n = [f.status, f.industry, f.people, f.sort, f.fitMin !== '' || f.fitMax !== ''].filter(Boolean).length;
   const badge = document.getElementById('co-filter-n');
   if (badge) { badge.hidden = !n; badge.textContent = n; }
   const clear = document.getElementById('co-clear');
@@ -4306,7 +4313,7 @@ function coRefilter() {
 }
 
 function coClearFilters() {
-  _coFilter = {status: '', fitMin: '', fitMax: '', industry: '', people: '', q: '', list: _coFilter.list};
+  _coFilter = {status: '', fitMin: '', fitMax: '', industry: '', people: '', q: '', list: _coFilter.list, sort: ''};
   const box = document.getElementById('companies-tools');
   if (box) box.innerHTML = '';
   renderCompanyTools();
