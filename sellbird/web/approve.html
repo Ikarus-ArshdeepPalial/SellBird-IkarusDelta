@@ -31,6 +31,9 @@
   .ap .desk-edit-body.ed { margin-top: 0; max-width: none; min-height: 180px; border-radius: 0 0 var(--r-ctl) var(--r-ctl); white-space: pre-wrap;
     overflow-wrap: anywhere; line-height: 1.65; padding: 12px 14px; }
   .ap .ed-warn { margin: -4px 0 12px; }
+  .ap-more { margin-top: 28px; }
+  .ap-more > summary { cursor: pointer; font-size: 16px; font-weight: 600; padding: 10px 0; color: var(--text-2); }
+  .ap-more[open] > summary { margin-bottom: 8px; }
 </style>
 </head>
 <body>
@@ -45,6 +48,7 @@
   </div>
   <div id="ap-emails"></div>
   <div id="ap-searches"></div>
+  <div id="ap-more"></div>
 </main>
 <script src="/static/editor.js"></script>
 <script src="/static/approve.js"></script>

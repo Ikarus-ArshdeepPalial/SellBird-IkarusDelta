@@ -44,6 +44,7 @@ AGENT_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", r"/api/prospects"),
     ("GET", r"/api/conversations"),
     ("GET", r"/api/outbox"),
+    ("GET", r"/api/writing-progress"),
     ("GET", r"/api/signals"),
     ("GET", r"/api/discover/providers"),
     ("GET", r"/api/inboxes"),
@@ -85,6 +86,13 @@ AGENT_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", r"/api/cloud/take-back"),
     ("POST", r"/api/contacts"),                      # add a person the user names; emails nobody
     ("POST", r"/api/companies/pick"),                # pick or skip companies; emails still wait for you
+    ("GET", r"/api/companies/shortlist"),
+    ("POST", r"/api/companies/shortlist"),           # shows companies first for the user; picks nothing
+    ("POST", r"/api/companies/shortlist/keep"),      # the quick result becomes a saved list
+    ("GET", r"/api/lists"),
+    ("GET", r"/api/lists/[^/]+"),
+    ("POST", r"/api/lists"),                         # saved lists: they order Companies, pick nothing
+    ("POST", r"/api/lists/[^/]+/(?:rename|delete|remove)"),
     ("GET", r"/api/companies/pick-setting"),
     ("POST", r"/api/inboxes/[^/]+/pause"), # one inbox; resuming is yours too
     ("GET", r"/api/calendar"),
@@ -148,6 +156,7 @@ ROUTE_WORDS: tuple[tuple[str, str], ...] = (
     (r"/api/prospects/[^/]+", "Read one person"),
     (r"/api/conversations", "Read replies"),
     (r"/api/outbox", "Read the Outbox"),
+    (r"/api/writing-progress", "Read how far writing has got"),
     (r"/api/cloud", "Check sending while this computer is off"),
     (r"/api/cloud/hand-over", "Hand approved emails to your cloud sender"),
     (r"/api/cloud/take-back", "Take emails back from your cloud sender"),
@@ -174,6 +183,11 @@ ROUTE_WORDS: tuple[tuple[str, str], ...] = (
     (r"/api/outbox/redraft", "Write waiting emails again with your current settings"),
     (r"/api/contacts", "Add a person you named (their emails wait for your approval)"),
     (r"/api/companies/pick", "Pick or skip companies (skipping cancels their unsent emails)"),
+    (r"/api/companies/shortlist", "Shortlist companies at the top of Companies for you to look at"),
+    (r"/api/companies/shortlist/keep", "Keep a shortlist as a saved list"),
+    (r"/api/lists", "Read or save company lists"),
+    (r"/api/lists/[^/]+", "Read a company list"),
+    (r"/api/lists/[^/]+/(?:rename|delete|remove)", "Rename, delete or trim a company list"),
     (r"/api/companies/pick-setting", "Read whether new companies wait for you"),
     (r"/api/inboxes/[^/]+/pause", "Pause one inbox"),
     (r"/api/calendar", "Read the calendar"),

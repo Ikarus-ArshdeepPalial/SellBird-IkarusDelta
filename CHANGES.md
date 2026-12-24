@@ -665,6 +665,96 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
 - Checks gave up after 20 seconds, so good addresses ended up Unverified. Reoon, ZeroBounce and Hunter now get up to
   90 seconds, and Hunter is asked again (3 tries) when it says it's still checking. `email_finder.VERIFY_TIMEOUT`.
 
+## Fixed: the approval link showed everything, not what it was made for
+
+- An approval link made for one thing (the search an agent just asked for, the drafts it just wrote) listed
+  every email and search waiting, with Approve all for all of them. A link now remembers what it's for
+  (`focus` in `approvals.create_link`), and the page shows that first ("The search you asked about", "The
+  emails you asked about", **Approve these N**), with everything else folded under **Also waiting: N more**,
+  which has its own Approve all.
+- Searches waiting from `discover_run` and `approve_search`'s fallback focus on that search; `approve_emails`
+  with ids focuses on those emails; `approval_link` takes `request_ids` and `email_ids`, and `POST
+  /api/approval-links` takes the same. A link for everything (no ids) shows as before.
+
+## Built: smart lists
+
+- Your agent's result on People → Companies is now a card of its own, above **Everything else**, with **Make
+  smart list**. That opens a dialog saying what it does, the rule, what it costs and a name (the agent's
+  suggestion, which you can change). A smart list sits in the **List** menu ("updates itself"); each cycle, new
+  companies whose website was read are checked against its rule, one batched AI call per smart list (30 at most),
+  and those that fit join it at the top with why. Each company is checked once per smart list; those on file when it
+  was made count as checked. Its bar has **Stop updating** / **Keep it up to date**, Rename and Delete.
+- Only you make, stop, change or delete one: `POST /api/companies/shortlist/category` and `/api/lists/{id}/auto`
+  refuse an agent and a pane it opened (`_yours_alone`), and an agent can't rename, delete, trim or save into a
+  smart list. `companies_shortlist` takes the agent's suggested `name` and `rule`.
+- v34: `lists.rule`, `lists.auto` and `list_checked`; `sellbird/categories.py` (`sort_new`), run in the cycle
+  after standing orders. Company text goes in as data; only numbers from the list it was given are used.
+
+## Built: saved company lists
+
+- Two kinds of agent result on Companies. A **quick result** (`companies_shortlist`, "show me the tech
+  companies") stays as before: one at a time, first under the "From your agent" bar; after 3 days it asks,
+  over the list, whether to keep it, make it a smart list or clear it (it never goes by itself), and **Keep this list** saves it, under a name you can change. A **saved list** (`list_save`,
+  "save these as Sauna companies") is kept until deleted, and saving to the same name again only adds the new
+  ones.
+- A **List** menu beside the search on Companies (shown once there's a list) shows only that list's companies,
+  the most recently added first, not by fit, each with the agent's reason, under a bar with **Select these N**,
+  **Rename** and **Delete** (the companies stay). The usual filters and Work on these / Skip bar work on it.
+- v33 adds `lists` and `list_items` (`kind` is "companies" for now; people or drafts can follow without a
+  schema change). `/api/lists`, `/api/lists/{id}`, `/rename`, `/delete`, `/remove`, and
+  `/api/companies/shortlist/keep`; agent tools `lists`, `list_get`, `list_save`, `list_delete`. Nothing here
+  picks, skips or writes. Clear data empties lists (`list_items`) but keeps them.
+
+## Built: your agent's shortlist on Companies
+
+- Ask your agent for the companies that match something ("sauna companies") and it calls the new
+  `companies_shortlist` tool with what you asked and the ids it chose, each with a few words on why. They show
+  first on People → Companies under a "From your agent" bar, in the agent's order whatever their fit score,
+  each with its reason, followed by everything else. **Select these N** selects them all for the usual Work on
+  these / Skip bar; **Clear** takes the shortlist away. A new shortlist replaces the last.
+- It picks, skips and writes nothing: that stays the user's. `GET/POST /api/companies/shortlist` (setting
+  `company_shortlist`, up to 500 companies; `{"clear": true}` to clear); allowed to agents, read-only to people
+  with access.
+
+## Fixed: companies you picked waited out the pause on finding people
+
+- When a day of found people all had addresses Sellbird couldn't check, it paused looking for people for about
+  a day to save credits, and that held up companies you had just picked too. Now a company you picked
+  (`pick_status = 'picked'`, not looked at yet) is still looked at during the pause, as `prospect_picked`:
+  `Scout.run(known_only=True)` reads its own site and asks Apollo or Hunter if set, but runs no new web
+  searches, hiring boards or LinkedIn. Picked companies go first in `companies_needing_prospects`.
+- The writing card says what's happening on the right: a spinner with **Finding people…** or **Writing first
+  emails…** while a cycle does it (`writing_progress.note_cycle`, the `cycle_now` setting, ignored after 45
+  minutes), **Finding people paused for about a day** (with why on hover) when only that pause holds things
+  up, else when the next batch comes.
+
+## Built: how far writing has got
+
+- Sellbird writes first emails a few a cycle, and nothing said how many were still to come. A one-line card on
+  Outbound → Waiting for you and on Today keeps a running count of contacts: **Drafts written 12/20 contacts · 8
+  left · 3 companies being searched for people · 7 can't be emailed**, and when the next batch comes (or that
+  Sellbird is paused, or in quiet hours). Picking companies, adding a contact or marking an address verified adds
+  to what's left; each draft moves one to written. Opened, a table lists who can't be emailed and why (guessed or
+  broken address, no one found, a colleague replied, fit below the minimum, and so on); a company or contact
+  there opens on a click.
+- `sellbird/writing_progress.py`: a contact joins the count (`writing_count` setting) the first time it needs a
+  draft, at a company you're working on. Once nothing is left or being searched the count is finished and shows
+  for an hour (more arriving reopens it), then the next contact starts a fresh one, so contacts written before
+  are never counted again. Updated each cycle (`main._note_writing_progress`) and on each read of
+  `/api/writing-progress`.
+- `daily_brief` and `run_status` carry it too (`writing`, and a sentence in `summary`), so an agent can answer
+  "did it write them all?".
+
+## Fixed: quiet hours changed while running, and a writing loop with nothing to write
+
+- Quiet hours were read only when Sellbird started, so a change on Limits and rules waited for a restart.
+  `main._fresh_quiet_hours` now reads them from the config file at the start of every cycle and after each
+  5-minute check while it waits out quiet hours, so a change, or a PC waking from sleep, uses the hours as they
+  are now. An unreadable file keeps the ones it had.
+- `state.count_writable_prospects` counted people at companies waiting for the user to pick them, or skipped,
+  which the Writer leaves out. A few such people made "write" win every cycle with nothing written, and
+  Scout never ran; they're now left out of the count too, so the cycle moves on to finding people.
+
 ## Fixed: one look at a thread counted as an open on every email in it
 
 - Opening a follow-up in Gmail can load the earlier emails of the thread too, so one look showed as an open

@@ -192,6 +192,37 @@ def _usage_percent(current: float) -> float:
         return current
 
 
+async def _note_writing_progress(state, config) -> None:
+    """Bring the count of first emails up to date (sellbird/writing_progress.py),
+    so a contact found and written within one cycle still counts in it. Never
+    stops a cycle."""
+    try:
+        from sellbird.writing_progress import progress
+        email = getattr(getattr(config, "channels", None), "email", None)
+        await progress(state, max(0, int(getattr(email, "min_write_score", 0) or 0)))
+    except Exception as e:
+        logger.debug(f"Writing progress not updated: {type(e).__name__}: {e}")
+
+
+async def _note_cycle(state, action: str) -> None:
+    """What this cycle is doing, for the writing card's spinner. Never stops a cycle."""
+    try:
+        from sellbird.writing_progress import note_cycle
+        await note_cycle(state, action)
+    except Exception as e:
+        logger.debug(f"Cycle not noted: {type(e).__name__}: {e}")
+
+
+def _fresh_quiet_hours(config) -> None:
+    """Quiet hours as the config file says now, so a change on Limits and
+    rules counts without a restart, also while Sellbird waits them out.
+    Keeps what it had when the file can't be read."""
+    try:
+        config.usage.quiet_hours = load_config().usage.quiet_hours
+    except Exception:
+        pass
+
+
 def _heartbeat_minutes(current: int) -> int:
     """Minutes between cycles, from the config file as it is now (Start and
     pause can change it while Sellbird runs); ``current`` when unreadable."""
@@ -246,6 +277,10 @@ async def decide_next_action(
         action, reason = "send_campaign", f"{draft_campaigns} draft campaign(s) ready to deploy"
     elif writable > 0:
         action, reason = "write_campaign", f"{writable} new prospect(s) with no drafts ready"
+    elif unusable_backlog_notice(summary) and summary.get("picked_unsearched"):
+        # You picked these: look for people there, on their own sites (and
+        # Apollo/Hunter if set), but run no new web searches while paused.
+        action, reason = "prospect_picked", f"{summary['picked_unsearched']} picked companies to look at for people"
     elif unusable_backlog_notice(summary):
         action, reason = "idle", "a day's worth of prospects with no usable email"
         logger.warning(unusable_backlog_notice(summary))
@@ -383,6 +418,7 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
         # The wait between cycles, as the config file says now.
         config.usage.heartbeat_interval_minutes = _heartbeat_minutes(config.usage.heartbeat_interval_minutes)
         interval = config.usage.heartbeat_interval_minutes * 60
+        _fresh_quiet_hours(config)
         try:
             # 0. Approval or autopilot, as the config file says now: the
             # dashboard can switch it while Sellbird runs.
@@ -409,6 +445,9 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
                     if await _interruptible_sleep(QUIET_HOURS_POLL_SECONDS, stop_event):
                         shutting_down = True
                         break
+                    # Changed while it waits, or the PC woke from sleep: the
+                    # quiet hours as they are now decide whether it wakes.
+                    _fresh_quiet_hours(config)
                 if shutting_down:
                     break
                 continue
@@ -464,8 +503,10 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
                 action = "quiet_hours_send"
             else:
                 logger.info("Checking pipeline state...")
+                await _note_writing_progress(state, config)
                 summary = await state.get_state_summary()
                 action = await decide_next_action(brain, state, config, summary=summary)
+                await _note_cycle(state, action)
 
             # 5. Execute — run independent agents in parallel where possible
             # Handler is always safe to run alongside other agents
@@ -474,6 +515,8 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             has_open_convos = (summary.get("open_conversations", 0)
                                + summary.get("auto_reply_handoffs", 0)) > 0
 
+            if action == "prospect_picked":
+                tasks.append(("prospect", scout.run(known_only=True)))
             if action == "prospect":
                 tasks.append(("prospect", scout.run()))
                 # Analyst is cheap (no Claude calls) — keep analytics fresh
@@ -580,6 +623,12 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
                         logger.info(f"Standing orders: {auto}")
                 except Exception as e:
                     logger.warning(f"Standing orders: this cycle's check failed: {type(e).__name__}: {e}")
+                # Dynamic categories (sellbird.categories): new companies that fit join them.
+                try:
+                    from sellbird import categories
+                    await asyncio.wait_for(categories.sort_new(state, brain), timeout=600)
+                except Exception as e:
+                    logger.warning(f"Categories: this cycle's check failed: {type(e).__name__}: {e}")
 
             # 6b. Events for other tools (sellbird.events): send whatever this
             # cycle, or the dashboard since the last one, has queued.
@@ -596,6 +645,8 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             await run_tick_steps(config, state)
 
             consecutive_errors = 0
+            await _note_cycle(state, "")
+            await _note_writing_progress(state, config)
 
             # 8. Sleep until next heartbeat
             logger.info(

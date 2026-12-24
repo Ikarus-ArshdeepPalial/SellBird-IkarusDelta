@@ -778,6 +778,25 @@ MIGRATIONS: list[str] = [
     ALTER TABLE outbox ADD COLUMN cloud_at TEXT DEFAULT '';
     CREATE INDEX IF NOT EXISTS idx_outbox_cloud ON outbox(cloud_ref) WHERE cloud_ref != '';
     """,
+    # v33: saved lists. A list holds companies (later people or drafts: kind)
+    # your agent chose for what you asked (query), each with why; pos keeps
+    # the order they came in within one save, newest saves first.
+    """
+    CREATE TABLE IF NOT EXISTS lists (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL,
+      query TEXT DEFAULT '', created_by TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_lists_kind_name ON lists(kind, lower(name));
+    CREATE TABLE IF NOT EXISTS list_items (list_id TEXT NOT NULL, item_id TEXT NOT NULL, why TEXT DEFAULT '',
+      added_at TEXT NOT NULL, pos INTEGER DEFAULT 0, PRIMARY KEY (list_id, item_id));
+    """,
+    # v34: smart lists. A list with auto = 1 keeps itself up to date:
+    # each new company is checked against its rule (sellbird/categories.py),
+    # once, and list_checked remembers which were checked so none is asked twice.
+    """
+    ALTER TABLE lists ADD COLUMN rule TEXT DEFAULT '';
+    ALTER TABLE lists ADD COLUMN auto INTEGER DEFAULT 0;
+    CREATE TABLE IF NOT EXISTS list_checked (list_id TEXT NOT NULL, item_id TEXT NOT NULL,
+      checked_at TEXT NOT NULL, PRIMARY KEY (list_id, item_id));
+    """,
 ]
 
 
@@ -1033,6 +1052,154 @@ class StateManager:
 
     async def set_companies_wait_for_pick(self, on: bool) -> None:
         await self.set_setting(PICK_WAIT_SETTING, "1" if on else "0")
+
+    # ── Saved lists (companies now; people or drafts later: kind) ──
+
+    LIST_KINDS = ("companies",)
+
+    async def lists(self, kind: str = "companies") -> list[dict]:
+        """Saved lists of one kind, the most recently changed first, each with
+        how many it holds and when the last one was added."""
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT l.id, l.name, l.query, l.created_by, l.created_at, l.updated_at, "
+                "COALESCE(l.rule, '') AS rule, COALESCE(l.auto, 0) AS auto, "
+                "COUNT(i.item_id) AS count, MAX(i.added_at) AS last_added "
+                "FROM lists l LEFT JOIN list_items i ON i.list_id = l.id WHERE l.kind = ? "
+                "GROUP BY l.id ORDER BY l.updated_at DESC", (kind,)) as cur:
+                return [dict(r) for r in await cur.fetchall()]
+
+    async def list_members(self, list_id: str) -> dict | None:
+        """One list and what it holds, the most recently added first."""
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("SELECT * FROM lists WHERE id = ?", (list_id,)) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                return None
+            async with db.execute(
+                "SELECT item_id AS id, why, added_at FROM list_items WHERE list_id = ? "
+                "ORDER BY added_at DESC, pos", (list_id,)) as cur:
+                items = [dict(r) for r in await cur.fetchall()]
+        return {**dict(row), "items": items}
+
+    async def save_list(self, kind: str, name: str, query: str, items: list[dict], by: str = "") -> dict:
+        """Add ``items`` ({"id", "why"}) to the list called ``name``, making it
+        when there's none. One already there keeps when it was added (a new
+        reason replaces an empty one). Returns {"id", "added", "count", "created"}."""
+        if kind not in self.LIST_KINDS:
+            raise ValueError(f"lists hold {', '.join(self.LIST_KINDS)}")
+        name = " ".join(str(name or "").split())[:60]
+        if not name:
+            raise ValueError("give the list a name")
+        now = _utcnow().isoformat()
+        async with self._connect() as db:
+            async with db.execute("SELECT id FROM lists WHERE kind = ? AND lower(name) = lower(?)", (kind, name)) as cur:
+                row = await cur.fetchone()
+            created = row is None
+            list_id = _new_id() if created else row[0]
+            if created:
+                await db.execute("INSERT INTO lists (id, kind, name, query, created_by, created_at, updated_at) "
+                                 "VALUES (?, ?, ?, ?, ?, ?, ?)", (list_id, kind, name, str(query or "")[:200], by, now, now))
+            added = 0
+            for pos, x in enumerate(items):
+                cur = await db.execute("INSERT OR IGNORE INTO list_items (list_id, item_id, why, added_at, pos) "
+                                       "VALUES (?, ?, ?, ?, ?)", (list_id, x["id"], x.get("why", ""), now, pos))
+                if cur.rowcount == 1:
+                    added += 1
+                elif x.get("why"):
+                    await db.execute("UPDATE list_items SET why = ? WHERE list_id = ? AND item_id = ? AND why = ''",
+                                     (x["why"], list_id, x["id"]))
+            await db.execute("UPDATE lists SET updated_at = ? WHERE id = ?", (now, list_id))
+            await db.commit()
+            async with db.execute("SELECT COUNT(*) FROM list_items WHERE list_id = ?", (list_id,)) as cur:
+                count = (await cur.fetchone())[0]
+        return {"id": list_id, "name": name, "added": added, "count": count, "created": created}
+
+    async def rename_list(self, list_id: str, name: str) -> bool:
+        name = " ".join(str(name or "").split())[:60]
+        if not name:
+            raise ValueError("give the list a name")
+        async with self._connect() as db:
+            try:
+                cur = await db.execute("UPDATE lists SET name = ?, updated_at = ? WHERE id = ?",
+                                       (name, _utcnow().isoformat(), list_id))
+            except aiosqlite.IntegrityError:
+                raise ValueError("there's already a list with that name")
+            await db.commit()
+            return cur.rowcount == 1
+
+    async def make_category(self, name: str, query: str, rule: str, items: list[dict], by: str = "") -> dict:
+        """A smart list: the list called ``name`` with ``items``, kept up to
+        date from now on by checking each new company against ``rule``. Every
+        company on file now counts as checked: the agent already chose from them."""
+        rule = " ".join(str(rule or query or "").split())[:300]
+        if not rule:
+            raise ValueError("say what belongs in it")
+        out = await self.save_list("companies", name, query, items, by)
+        now = _utcnow().isoformat()
+        async with self._connect() as db:
+            await db.execute("UPDATE lists SET auto = 1, rule = ?, updated_at = ? WHERE id = ?", (rule, now, out["id"]))
+            await db.execute("INSERT OR IGNORE INTO list_checked (list_id, item_id, checked_at) "
+                             "SELECT ?, id, ? FROM companies", (out["id"], now))
+            await db.commit()
+        return {**out, "rule": rule}
+
+    async def set_list_auto(self, list_id: str, on: bool) -> bool:
+        """Stop (or start again) keeping a smart list up to date. Starting again
+        only checks companies that arrive from then on."""
+        now = _utcnow().isoformat()
+        async with self._connect() as db:
+            cur = await db.execute("UPDATE lists SET auto = ?, updated_at = ? WHERE id = ? AND COALESCE(rule, '') != ''",
+                                   (1 if on else 0, now, list_id))
+            if on and cur.rowcount:
+                await db.execute("INSERT OR IGNORE INTO list_checked (list_id, item_id, checked_at) "
+                                 "SELECT ?, id, ? FROM companies", (list_id, now))
+            await db.commit()
+            return cur.rowcount == 1
+
+    async def category_candidates(self, list_id: str, limit: int = 30) -> list[dict]:
+        """Companies not yet checked against this category, whose website has
+        been read (so there's something to judge), oldest first. Skipped ones
+        are left out."""
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT c.id, c.name, c.domain, COALESCE(c.description, '') AS description, "
+                "COALESCE(c.location, '') AS location FROM companies c "
+                "WHERE c.profile_checked_at IS NOT NULL AND COALESCE(c.pick_status, '') != 'skipped' "
+                "AND NOT EXISTS (SELECT 1 FROM list_checked k WHERE k.list_id = ? AND k.item_id = c.id) "
+                "ORDER BY c.created_at LIMIT ?", (list_id, int(limit))) as cur:
+                return [dict(r) for r in await cur.fetchall()]
+
+    async def mark_list_checked(self, list_id: str, item_ids: list[str]) -> None:
+        if not item_ids:
+            return
+        now = _utcnow().isoformat()
+        async with self._connect() as db:
+            await db.executemany("INSERT OR IGNORE INTO list_checked (list_id, item_id, checked_at) VALUES (?, ?, ?)",
+                                 [(list_id, i, now) for i in item_ids])
+            await db.commit()
+
+    async def delete_list(self, list_id: str) -> bool:
+        """The list goes; the companies in it stay as they are."""
+        async with self._connect() as db:
+            await db.execute("DELETE FROM list_items WHERE list_id = ?", (list_id,))
+            await db.execute("DELETE FROM list_checked WHERE list_id = ?", (list_id,))
+            cur = await db.execute("DELETE FROM lists WHERE id = ?", (list_id,))
+            await db.commit()
+            return cur.rowcount == 1
+
+    async def remove_from_list(self, list_id: str, item_ids: list[str]) -> int:
+        ids = [str(i) for i in item_ids if i][:5000]
+        if not ids:
+            return 0
+        async with self._connect() as db:
+            cur = await db.execute(f"DELETE FROM list_items WHERE list_id = ? AND item_id IN ({','.join('?' * len(ids))})",
+                                   (list_id, *ids))
+            await db.commit()
+            return cur.rowcount
 
     async def held_company_ids(self) -> set[str]:
         """Companies waiting for the user, or skipped: nothing is written to them."""
@@ -1521,7 +1688,7 @@ class StateManager:
         "companies", "prospects", "campaigns", "campaign_mailboxes", "conversations",
         "track_events", "outbox", "observations", "email_patterns", "runs", "run_progress",
         "stage_events", "meetings", "leads", "texts", "mentions", "feedback",
-        "events", "event_deliveries", "social_posts",
+        "events", "event_deliveries", "social_posts", "list_items", "list_checked",
     )
     _OUTBOX_KEEP = "status = 'sent' AND sent_at >= datetime('now', '-1 day')"
     _CLEAR_KEEP = {
@@ -3826,7 +3993,8 @@ class StateManager:
                           OR c.prospects_checked_at < datetime('now', ?))
                    GROUP BY c.id
                    HAVING COUNT(p.id) = 0
-                   ORDER BY c.prospects_checked_at IS NOT NULL, c.source = 'added_by_you' DESC, c.prospects_checked_at
+                   ORDER BY c.prospects_checked_at IS NOT NULL, c.pick_status = 'picked' DESC,
+                            c.source = 'added_by_you' DESC, c.prospects_checked_at
                    LIMIT ?""",
                 (f"-{int(stale_days)} days", int(limit)),
             ) as cursor:
@@ -4153,15 +4321,30 @@ class StateManager:
         return False
 
     async def count_writable_prospects(self) -> int:
-        """New prospects the Writer can draft for (a deliverable email)."""
+        """New prospects the Writer can draft for (a deliverable email), at a
+        company it may write to: one waiting for the user to pick it, or
+        skipped, is left out as the Writer leaves it out. Counting those made
+        "write" win every cycle with nothing to write, and Scout never ran."""
         marks = ",".join("?" for _ in WRITABLE_EMAIL_STATUSES)
         async with self._connect() as db:
             async with db.execute(
                 f"""SELECT COUNT(*) FROM prospects p
                     WHERE status = 'new' AND email != ''
-                      AND email_status IN ({marks}) AND NOT {_company_answered('p')}""",
+                      AND email_status IN ({marks}) AND NOT {_company_answered('p')}
+                      AND COALESCE(p.company_id, '') NOT IN
+                          (SELECT id FROM companies WHERE pick_status IN ('waiting', 'skipped'))""",
                 WRITABLE_EMAIL_STATUSES,
             ) as cursor:
+                return (await cursor.fetchone())[0]
+
+    async def count_picked_unsearched(self) -> int:
+        """Companies you picked that haven't been looked at for people yet."""
+        async with self._connect() as db:
+            async with db.execute(
+                """SELECT COUNT(*) FROM companies c
+                   WHERE c.pick_status = 'picked' AND COALESCE(c.domain, '') != ''
+                     AND c.prospects_checked_at IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM prospects p WHERE p.company_id = c.id)""") as cursor:
                 return (await cursor.fetchone())[0]
 
     async def count_recent_unusable_prospects(self, hours: int = 24) -> int:
@@ -4654,6 +4837,8 @@ class StateManager:
             # Unusable ones found in the last day: the heartbeat pauses
             # prospecting for the day when these alone fill the backlog.
             "recent_unusable_prospects": await self.count_recent_unusable_prospects(),
+            # Companies you picked, not looked at yet: that pause doesn't hold them up.
+            "picked_unsearched": await self.count_picked_unsearched(),
             "draft_campaigns": draft_campaigns,
             "active_campaigns": active_campaigns,
             # The kill switch: native sending stages nothing while it's set.

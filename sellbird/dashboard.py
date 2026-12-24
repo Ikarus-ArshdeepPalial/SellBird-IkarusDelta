@@ -1329,6 +1329,278 @@ async def pick_companies_route(request: Request):
     return {"success": True, "message": msg, **result}
 
 
+SHORTLIST_KEY = "company_shortlist"
+SHORTLIST_MAX = 500
+# A quick result is for now: after this long the user is asked to keep it,
+# make it a smart list or clear it. It never goes away by itself.
+SHORTLIST_DAYS = 3
+
+
+async def _shortlist(state) -> dict:
+    """The agent's shortlist, with ids no longer on file left out."""
+    import json as _json
+    try:
+        d = _json.loads(await state.get_setting(SHORTLIST_KEY) or "{}")
+    except ValueError:
+        d = {}
+    items = d.get("items") if isinstance(d, dict) else None
+    if not isinstance(items, list) or not items:
+        return {"items": []}
+    try:
+        d["due"] = datetime.now(timezone.utc) - datetime.fromisoformat(d.get("at", "")) > timedelta(days=SHORTLIST_DAYS)
+    except (TypeError, ValueError):
+        pass
+    ids = [str(i.get("id") or "") for i in items if isinstance(i, dict)]
+    known = set()
+    if ids:
+        marks = ",".join("?" * len(ids))
+        async with state._connect() as db:
+            async with db.execute(f"SELECT id FROM companies WHERE id IN ({marks})", ids) as cur:
+                known = {r[0] for r in await cur.fetchall()}
+    d["items"] = [i for i in items if isinstance(i, dict) and i.get("id") in known]
+    return d
+
+
+@app.get("/api/companies/shortlist")
+async def get_company_shortlist():
+    """Companies your agent shortlisted for you to look at first, with its
+    query and a short reason for each. Picks nothing."""
+    state = _state()
+    await state.init_db()
+    return await _shortlist(state)
+
+
+@app.post("/api/companies/shortlist")
+async def set_company_shortlist(request: Request):
+    """{"query": "sauna companies", "companies": [{"id": ..., "why": ...}]}:
+    show these first on Companies, in this order, for the user to pick or
+    skip. Replaces the last shortlist. {"clear": true} takes it away. Nothing
+    is picked, skipped or written: that stays the user's."""
+    import json as _json
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    if body.get("clear"):
+        await state.delete_setting(SHORTLIST_KEY)
+        await state.log_action("company_shortlist_cleared", _who(request), {})
+        return {"success": True, "message": "Shortlist cleared."}
+    raw = body.get("companies")
+    if not isinstance(raw, list) or not raw:
+        return JSONResponse({"success": False, "message": "Give at least one company: {\"id\", \"why\"}."}, status_code=400)
+    items, seen = [], set()
+    for x in raw[:SHORTLIST_MAX]:
+        cid = str((x.get("id") if isinstance(x, dict) else x) or "").strip()
+        why = str(x.get("why") or "").strip()[:160] if isinstance(x, dict) else ""
+        if cid and cid not in seen:
+            seen.add(cid)
+            items.append({"id": cid, "why": why})
+    query = str(body.get("query") or "").strip()[:120]
+    # What the agent suggests, should you make it a smart list: a short
+    # name and a one-line rule for what belongs. Only you can make one.
+    name = " ".join(str(body.get("name") or "").split())[:60]
+    rule = " ".join(str(body.get("rule") or "").split())[:300]
+    await state.set_setting(SHORTLIST_KEY, _json.dumps({
+        "query": query, "name": name, "rule": rule, "by": _who(request),
+        "at": datetime.now(timezone.utc).isoformat(), "items": items}))
+    saved = await _shortlist(state)
+    n, missing = len(saved["items"]), len(items) - len(saved["items"])
+    await state.log_action("company_shortlist_set", _who(request), {"query": query, "count": n})
+    msg = (f"{n} compan{'y' if n == 1 else 'ies'} shortlisted at the top of Companies"
+           + (f"; {missing} id{'s' if missing != 1 else ''} not found" if missing else "")
+           + ". The user picks or skips them there.")
+    return {"success": True, "message": msg, "count": n, "not_found": missing}
+
+
+def _list_items(raw) -> list[dict]:
+    """[{"id", "why"}] from what a caller sent, deduplicated, at most SHORTLIST_MAX."""
+    items, seen = [], set()
+    for x in (raw if isinstance(raw, list) else [])[:SHORTLIST_MAX]:
+        cid = str((x.get("id") if isinstance(x, dict) else x) or "").strip()
+        why = str(x.get("why") or "").strip()[:160] if isinstance(x, dict) else ""
+        if cid and cid not in seen:
+            seen.add(cid)
+            items.append({"id": cid, "why": why})
+    return items
+
+
+async def _known_companies(state, ids: list[str]) -> set[str]:
+    if not ids:
+        return set()
+    async with state._connect() as db:
+        async with db.execute(f"SELECT id FROM companies WHERE id IN ({','.join('?' * len(ids))})", ids) as cur:
+            return {r[0] for r in await cur.fetchall()}
+
+
+@app.get("/api/lists")
+async def get_lists(kind: str = "companies"):
+    """Saved lists of one kind (companies), most recently changed first."""
+    state = _state()
+    await state.init_db()
+    return {"lists": await state.lists(kind)}
+
+
+@app.get("/api/lists/{list_id}")
+async def get_list(list_id: str):
+    """One saved list: what it holds, the most recently added first, each with why."""
+    state = _state()
+    await state.init_db()
+    out = await state.list_members(list_id)
+    if out is None:
+        return JSONResponse({"error": "That list is gone."}, status_code=404)
+    return out
+
+
+@app.post("/api/lists")
+async def save_list_route(request: Request):
+    """{"kind": "companies", "name": "Sauna companies", "query": ..., "items":
+    [{"id", "why"}]}: add these to the list with that name, making it when
+    there's none. Picks, skips and writes nothing."""
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    kind = str(body.get("kind") or "companies")
+    items = _list_items(body.get("items") if body.get("items") is not None else body.get("companies"))
+    known = await _known_companies(state, [i["id"] for i in items]) if kind == "companies" else set()
+    kept = [i for i in items if i["id"] in known]
+    if getattr(request.state, "principal", "") == "agent":
+        wanted = " ".join(str(body.get("name") or "").split()).lower()
+        if any(l["name"].lower() == wanted and int(l.get("auto") or 0) for l in await state.lists(kind)):
+            return JSONResponse({"success": False, "message": "That's a smart list: only the user changes it. "
+                                 "Save to a list with another name."}, status_code=403)
+    if not kept:
+        return JSONResponse({"success": False, "message": "None of those companies is on file."}, status_code=400)
+    try:
+        out = await state.save_list(kind, str(body.get("name") or ""), str(body.get("query") or ""), kept, _who(request))
+    except ValueError as e:
+        return JSONResponse({"success": False, "message": f"{str(e)[:1].upper()}{str(e)[1:]}."}, status_code=400)
+    await state.log_action("list_saved", _who(request), {"list": out["id"], "name": out["name"], "added": out["added"]})
+    missing = len(items) - len(kept)
+    msg = (f"{'Made' if out['created'] else 'Added to'} the list \"{out['name']}\": {out['added']} new, "
+           f"{out['count']} in all" + (f"; {missing} not found" if missing else "") + ".")
+    return {"success": True, "message": msg, **out, "not_found": missing}
+
+
+@app.post("/api/lists/{list_id}/rename")
+async def rename_list_route(list_id: str, request: Request):
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    if (refused := await _agent_off_categories(request, state, list_id)):
+        return refused
+    try:
+        ok = await state.rename_list(list_id, str(body.get("name") or ""))
+    except ValueError as e:
+        return JSONResponse({"success": False, "message": f"{str(e)[:1].upper()}{str(e)[1:]}."}, status_code=400)
+    if not ok:
+        return JSONResponse({"success": False, "message": "That list is gone."}, status_code=404)
+    await state.log_action("list_renamed", _who(request), {"list": list_id})
+    return {"success": True, "message": "Renamed."}
+
+
+@app.post("/api/lists/{list_id}/delete")
+async def delete_list_route(list_id: str, request: Request):
+    """The list goes; the companies in it stay as they are."""
+    state = _state()
+    await state.init_db()
+    if (refused := await _agent_off_categories(request, state, list_id)):
+        return refused
+    if not await state.delete_list(list_id):
+        return JSONResponse({"success": False, "message": "That list is gone."}, status_code=404)
+    await state.log_action("list_deleted", _who(request), {"list": list_id})
+    return {"success": True, "message": "List deleted. The companies in it are unchanged."}
+
+
+@app.post("/api/lists/{list_id}/remove")
+async def remove_from_list_route(list_id: str, request: Request):
+    """{"ids": [...]}: take these out of the list; they stay on file."""
+    body = await _json_body(request)
+    ids = body.get("ids")
+    if not isinstance(ids, list) or not ids:
+        return JSONResponse({"success": False, "message": "Choose at least one."}, status_code=400)
+    state = _state()
+    await state.init_db()
+    if (refused := await _agent_off_categories(request, state, list_id)):
+        return refused
+    n = await state.remove_from_list(list_id, [str(i) for i in ids])
+    await state.log_action("list_items_removed", _who(request), {"list": list_id, "count": n})
+    return {"success": True, "message": f"{n} taken out of the list.", "removed": n}
+
+
+@app.post("/api/companies/shortlist/keep")
+async def keep_company_shortlist(request: Request):
+    """{"name": ...}: the quick result becomes a saved list (or joins the one
+    with that name), and the quick result goes."""
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    short = await _shortlist(state)
+    if not short.get("items"):
+        return JSONResponse({"success": False, "message": "There's no quick result to keep."}, status_code=400)
+    name = str(body.get("name") or short.get("query") or "").strip()
+    try:
+        out = await state.save_list("companies", name, short.get("query", ""), short["items"], _who(request))
+    except ValueError as e:
+        return JSONResponse({"success": False, "message": f"{str(e)[:1].upper()}{str(e)[1:]}."}, status_code=400)
+    await state.delete_setting(SHORTLIST_KEY)
+    await state.log_action("list_saved", _who(request), {"list": out["id"], "name": out["name"], "added": out["added"]})
+    return {"success": True, "message": f"Kept as the list \"{out['name']}\" ({out['count']}).", **out}
+
+
+@app.post("/api/companies/shortlist/category")
+async def make_category_route(request: Request):
+    """{"name": ...}: the quick result becomes a smart list, kept up to
+    date by checking each new company against the agent's rule. Yours alone:
+    an agent can suggest the name and rule, never make one."""
+    refused = _yours_alone(request)
+    if refused:
+        return refused
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    short = await _shortlist(state)
+    if not short.get("items"):
+        return JSONResponse({"success": False, "message": "There's no result from your agent to make a smart list from."},
+                            status_code=400)
+    name = str(body.get("name") or short.get("name") or short.get("query") or "").strip()
+    try:
+        rule = str(body.get("rule") or short.get("rule") or "").strip()
+        out = await state.make_category(name, short.get("query", ""), rule, short["items"], _who(request))
+    except ValueError as e:
+        return JSONResponse({"success": False, "message": f"{str(e)[:1].upper()}{str(e)[1:]}."}, status_code=400)
+    await state.delete_setting(SHORTLIST_KEY)
+    await state.log_action("category_made", _who(request), {"list": out["id"], "name": out["name"], "count": out["count"]})
+    return {"success": True, **out,
+            "message": f"Made \"{out['name']}\". New companies that match will be added."}
+
+
+@app.post("/api/lists/{list_id}/auto")
+async def set_list_auto_route(list_id: str, request: Request):
+    """{"on": false}: stop keeping a smart list up to date (true starts again,
+    for companies that arrive from then on). Yours alone."""
+    refused = _yours_alone(request)
+    if refused:
+        return refused
+    body = await _json_body(request)
+    state = _state()
+    await state.init_db()
+    on = bool(body.get("on"))
+    if not await state.set_list_auto(list_id, on):
+        return JSONResponse({"success": False, "message": "That list is gone."}, status_code=404)
+    await state.log_action("category_auto_" + ("on" if on else "off"), _who(request), {"list": list_id})
+    return {"success": True, "message": "Keeping it up to date again." if on else "It won't add new companies now."}
+
+
+async def _agent_off_categories(request: Request, state, list_id: str):
+    """An agent may change plain lists, not smart lists: those are yours."""
+    if getattr(request.state, "principal", "") != "agent":
+        return None
+    d = await state.list_members(list_id)
+    if d and int(d.get("auto") or 0):
+        return JSONResponse({"success": False, "message": "That's a smart list: only the user changes it, "
+                             "on People → Companies."}, status_code=403)
+    return None
+
+
 @app.get("/api/companies/pick-setting")
 async def get_pick_setting():
     state = _state()
@@ -1345,6 +1617,7 @@ async def set_pick_setting(request: Request):
     state = _state()
     await state.init_db()
     await state.set_companies_wait_for_pick(body["wait"])
+    await state.log_action("companies_wait_for_pick", _who(request), {"wait": body["wait"]})
     return {"success": True, "wait": body["wait"]}
 
 
@@ -3764,6 +4037,62 @@ SENT_SHOWS = {
 }
 
 
+@app.get("/api/writing-progress")
+async def get_writing_progress():
+    """The running count of first emails: contacts written and left, companies
+    still being searched, who can't be emailed and why, and when the next
+    batch comes (sellbird/writing_progress.py)."""
+    from sellbird.writing_progress import progress
+    try:
+        state = _state()
+        await state.init_db()
+        try:
+            from sellbird.config import load_config
+            config = load_config()
+            email = getattr(getattr(config, "channels", None), "email", None)
+            min_score = max(0, int(getattr(email, "min_write_score", 0) or 0))
+        except Exception:
+            config, min_score = None, 0
+        out = await progress(state, min_score)
+        if not out.get("show") or out.get("finished"):
+            return out
+        out["working"] = ""
+        if _check_sellbird_pid() is None:
+            out["next"], out["next_tone"] = "Paused: start Sellbird to keep writing", "warn"
+        else:
+            out["next"], out["next_tone"] = "", ""
+            try:
+                from sellbird.main import in_quiet_hours
+                if config is not None and in_quiet_hours(config):
+                    qh = config.usage.quiet_hours
+                    out["next"] = f"Quiet hours until {qh.end}"
+            except Exception:
+                pass
+            if not out["next"]:
+                from sellbird.writing_progress import working_now
+                out["working"] = await working_now(state)
+            if not out["next"] and not out["working"] and out.get("searching") and not out.get("left"):
+                # Sellbird stops looking for people for a day when the last day's finds
+                # all had addresses it couldn't check (main.unusable_backlog_notice).
+                try:
+                    from sellbird.main import unusable_backlog_notice
+                    summary = await state.get_state_summary()
+                    # Companies you picked are still looked at during the pause.
+                    why = "" if summary.get("picked_unsearched") else unusable_backlog_notice(summary)
+                except Exception:
+                    why = ""
+                if why:
+                    out["next"], out["next_tone"] = "Finding people paused for about a day", "warn"
+                    out["next_why"] = why
+            if not out["next"] and not out["working"]:
+                minutes = int(getattr(getattr(config, "usage", None), "heartbeat_interval_minutes", 15) or 15)
+                out["next"] = f"Next batch within {minutes} minute{'s' if minutes != 1 else ''}"
+        return out
+    except Exception as e:
+        logger.warning(f"Writing progress unavailable: {type(e).__name__}: {e}")
+        return {"show": False}
+
+
 @app.get("/api/outbox")
 async def get_outbox_api(sent: str = "all"):
     """Outbox queue + kill-switch state for the Outbox tab. ``sent`` picks
@@ -5894,7 +6223,7 @@ async def agent_run_discovery(request: Request):
         entry = await so.add_request(state, decision, by)
         # Hand the person a link to approve it in one tap, not a place to go.
         from sellbird import approvals
-        link = await approvals.create_link(state, "agent")
+        link = await approvals.create_link(state, "agent", focus_requests=[entry["id"]])
         url = f"http://{request.headers.get('host') or '127.0.0.1:5555'}/approve#ref={link['ref']}" if link else ""
         return {"success": True, "started": False, "requested": entry["id"],
                 "reason": decision.reason, "approval_url": url,
@@ -5983,6 +6312,9 @@ async def approve_page():
     return (WEB_DIR / "approve.html").read_text(encoding="utf-8")
 
 
+MAX_FOCUS = 200
+
+
 @app.post("/api/approval-links")
 async def make_approval_link(request: Request):
     """A link to everything waiting for the person. The agent may make one:
@@ -5991,7 +6323,10 @@ async def make_approval_link(request: Request):
     state = _state()
     await state.init_db()
     by = "agent" if getattr(request.state, "principal", "") == "agent" else "dashboard"
-    link = await approvals.create_link(state, by)
+    body = await _json_body(request)
+    ids = lambda k: [str(i) for i in body.get(k) or [] if i][:MAX_FOCUS] if isinstance(body.get(k), list) else []
+    # What the link is for goes first on the page; everything else folds away.
+    link = await approvals.create_link(state, by, focus_requests=ids("request_ids"), focus_outbox=ids("outbox_ids"))
     if link is None:
         return {"success": True, "empty": True, "message": "Nothing is waiting for approval."}
     host = request.headers.get("host") or "127.0.0.1:5555"

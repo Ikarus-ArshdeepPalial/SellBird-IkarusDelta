@@ -160,6 +160,11 @@ def test_the_allowlist_is_reads_estimates_pause_and_offer_proposals_only():
                      # Picking or skipping companies, when the user says which; every
                      # email still waits for approval (tests/test_pick_companies.py).
                      "/api/companies/pick",
+                     # A shortlist only orders Companies for the user to look at; it
+                     # picks, skips and writes nothing (tests/test_pick_companies.py).
+                     "/api/companies/shortlist", "/api/companies/shortlist/keep",
+                     # Saved lists: like the shortlist, they only order Companies.
+                     "/api/lists", "/api/lists/[^/]+/(?:rename|delete|remove)",
                      # Mentions: a proposed term stays off, a check only searches free
                      # sources, a reply is a draft to copy. Nothing is posted or sent.
                      "/api/mentions/watches", "/api/mentions/check",

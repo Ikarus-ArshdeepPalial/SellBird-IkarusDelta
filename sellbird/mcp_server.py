@@ -364,9 +364,9 @@ async def _search_waiting(request_id: str, ctx: Context):
         if entry is None:
             return Skip({"ok": False, "message": "No search is waiting for approval."})
         if await _setting_off(c):
-            return Skip(await _fallback(c, OFF_HERE))
+            return Skip(await _fallback(c, OFF_HERE, requests=[entry.get("id")]))
         if not can_ask_here(ctx):
-            return Skip(await _fallback(c))
+            return Skip(await _fallback(c, requests=[entry.get("id")]))
         return entry
     except Exception:
         logger.exception("Sellbird couldn't read the waiting search")
@@ -434,11 +434,12 @@ async def _emails_waiting(ids: list[str] | None, ctx: Context):
         # Emails are never approved in a chat question: one Yes for several emails
         # is too easy to give without reading them. The user reads, edits and
         # approves each one on the Approvals screen.
+        focus = [p.get("id") for p in ready] if ids else []
         if shows_cards(ctx):
-            out = await _fallback(c, EMAILS_CARD.format(n=len(ready)))
+            out = await _fallback(c, EMAILS_CARD.format(n=len(ready)), emails=focus)
             out["next_tool"] = "show_needs_you"
             return Skip(out)
-        return Skip(await _fallback(c, EMAILS_HERE.format(n=len(ready))))
+        return Skip(await _fallback(c, EMAILS_HERE.format(n=len(ready)), emails=focus))
     except Exception:
         logger.exception("Sellbird couldn't read the waiting emails")
         return Skip({"ok": False, "message": NOT_RUNNING})
@@ -515,6 +516,23 @@ def emails_question(items: list[dict], held: int, more: int) -> str:
             + "\n\n".join(lines) + ("\n\n" + " ".join(tail) if tail else ""))
 
 
+async def _add_writing(c, out: dict) -> None:
+    """How far writing has got, so "did it write them all?" has an answer."""
+    from sellbird.writing_progress import summary_line
+    try:
+        d = await c.get("/api/writing-progress")
+    except Exception:
+        return
+    line = summary_line(d)
+    if not line:
+        return
+    out["writing"] = d
+    if isinstance(out.get("summary"), str):
+        out["summary"] = (out["summary"].rstrip() + " " + line).strip()
+    else:
+        out["summary"] = line
+
+
 async def _add_working(c, out: dict) -> None:
     """Say whether Sellbird is working, in the answer the user reads."""
     try:
@@ -541,8 +559,9 @@ async def _add_working(c, out: dict) -> None:
         out["working"] = line
 
 
-async def _fallback(c, why: str = NOT_HERE) -> dict:
-    link = await c.post("/api/approval-links", {})
+async def _fallback(c, why: str = NOT_HERE, requests: list | None = None, emails: list | None = None) -> dict:
+    """The approval page, with what this was about first."""
+    link = await c.post("/api/approval-links", {"request_ids": list(requests or []), "outbox_ids": list(emails or [])})
     link = link if isinstance(link, dict) else {}
     return {"ok": False, "asked": False, "approval_url": link.get("url", ""),
             "remembered_browsers": link.get("remembered_browsers"), "message": why}
@@ -686,6 +705,59 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
         back for approval). "wait": back to waiting for the user."""
         return await guarded(lambda c: c.post("/api/companies/pick",
                                               {"ids": list(company_ids), "action": action}))
+
+    @server.tool()
+    async def companies_shortlist(query: str, companies: list[dict], name: str = "", rule: str = "") -> dict:
+        """A quick result: show the user the companies that match what they asked for
+        ("show me the tech companies", "which ones build gyms?"), in a card of their own at
+        the top of the dashboard's Companies page, in your order, whatever their fit score.
+        Read companies_list (and company_profile when you need more), choose the ones that
+        match, and pass each as {"id": ..., "why": "a few words on why it matches"}.
+        ``query`` is what they asked for, in a few words. Always pass ``name``, a short name
+        for this group ("Custom furniture makers"), and ``rule``, one line saying what
+        belongs ("makes or sells custom or made-to-order furniture"): the user may press
+        Make smart list there, which keeps it up to date with new companies that fit
+        the rule. Only the user makes a smart list, with that button: you can't, so
+        don't offer to or ask for permission; you may mention the button. One quick result
+        at a time: a new one replaces it, and after 3 days the user is asked to keep it,
+        make it a smart list or clear it; it never goes by itself. When they ask to save it as a plain list, use list_save. It picks,
+        skips and writes nothing: the user presses Work on these or Skip. Tell them how many
+        and that they're at the top of People → Companies. Use companies_pick instead only
+        when they tell you to work on or skip companies without looking first."""
+        return await guarded(lambda c: c.post("/api/companies/shortlist", {
+            "query": query, "companies": list(companies or []), "name": name, "rule": rule}))
+
+    @server.tool()
+    async def lists(kind: str = "companies") -> dict:
+        """The user's saved lists of companies: name, what they asked for (query), how many
+        it holds and when the last was added. ``auto`` 1 is a smart list, kept up to
+        date by Sellbird with new companies that fit its ``rule``. list_get reads one."""
+        return await read(f"/api/lists?kind={quote(kind, safe='')}")
+
+    @server.tool()
+    async def list_get(list_id: str) -> dict:
+        """One saved list: the companies in it, most recently added first, each with why."""
+        return await read(f"/api/lists/{quote(list_id, safe='')}")
+
+    @server.tool()
+    async def list_save(name: str, query: str, companies: list[dict]) -> dict:
+        """Save companies to a named list the user keeps ("save these as Sauna companies",
+        "keep track of these"): adds them to the list
+        with that name, making it when there's none, so asking again later only adds the
+        new ones. Each is {"id": ..., "why": "a few words"}. The list shows in the List
+        filter on People → Companies, the most recently added first. For a one-off look,
+        use companies_shortlist instead. A plain list doesn't update itself; a smart list
+        does, and only the user makes one (Make smart list on your quick
+        result). You can't add to, rename or delete a smart list. It picks, skips and
+        writes nothing."""
+        return await guarded(lambda c: c.post("/api/lists", {
+            "kind": "companies", "name": name, "query": query, "items": list(companies or [])}))
+
+    @server.tool()
+    async def list_delete(list_id: str) -> dict:
+        """Delete a saved list, when the user asks. The companies in it stay as they are. A
+        smart list (auto) is the user's to delete, on People → Companies."""
+        return await guarded(lambda c: c.post(f"/api/lists/{quote(list_id, safe='')}/delete", {}))
 
     @server.tool()
     async def company_contacts(company_id: str) -> dict:
@@ -853,6 +925,7 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
                 out["approval_link"] = await c.post("/api/approval-links", {})
             if isinstance(out, dict):
                 await _add_working(c, out)
+                await _add_writing(c, out)
             return out
         return await guarded(brief)
 
@@ -865,7 +938,10 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
         Resume on the dashboard's Today page. If nothing is running, say what finished last.
         Call it once, when the user asks. Never call it again and again to watch a run. If they
         want to wait for the result, call it once with wait_seconds (up to 120): it returns
-        when the run finishes or the time is up."""
+        when the run finishes or the time is up. While first emails are being written, `writing`
+        has the running count (contacts written and left, companies still being searched for
+        people, who can't be emailed and why), and `summary` says it: that's how to answer "did
+        it write them all?"."""
         wait = max(0, min(int(wait_seconds or 0), RUN_WAIT_MAX))
 
         async def run(c):
@@ -880,18 +956,24 @@ def build_server(client_factory: Callable[[], CoreClient] = default_client, *,
                                "call run_status again unless they ask.")
             if isinstance(out, dict):
                 await _add_working(c, out)
+                await _add_writing(c, out)
             return out
         return await guarded(run)
 
     @server.tool()
-    async def approval_link() -> dict:
+    async def approval_link(request_ids: list[str] | None = None, email_ids: list[str] | None = None) -> dict:
         """A link to everything waiting for the user's approval (emails, and searches
         outside their auto-search limits), for them to open and approve without the dashboard.
+        Pass what this is about, so it shows first and the rest folds away under "Also
+        waiting": request_ids for a search you started (discover_run's waiting_search),
+        email_ids for drafts you just wrote or rewrote. Leave both empty only when the user
+        asks for everything that waits.
         Give them the `url` as a link. It works only in the browser they marked for
         approvals; it approves nothing for you, so never open it yourself. If
         remembered_browsers is 0, tell them to mark their browser once (their own dashboard
         link, Set up, Limits and rules, Approve from a link). It lapses after a day."""
-        return await guarded(lambda c: c.post("/api/approval-links", {}))
+        return await guarded(lambda c: c.post("/api/approval-links", {
+            "request_ids": list(request_ids or []), "outbox_ids": list(email_ids or [])}))
 
     @server.tool()
     async def pipeline() -> dict:

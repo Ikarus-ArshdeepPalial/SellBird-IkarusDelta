@@ -257,9 +257,83 @@ svg.icon { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: no
 @media (hover: hover) { .engine:hover, .tool-btn:hover { color: var(--fg); background: var(--hover); } }
 
 main.content { flex: 1; min-width: 0; }
-/* Outbound's pages hold the widest tables (To, Step, Subject, From, Sent, Opened):
-   all of them get the same extra room, so no card is wider than its neighbours. */
-.inner:has(> :is(#outbox, #conversations, #campaigns, #discover, #signals, #social).active) { max-width: 1680px; }
+/* Companies: your agent's shortlist, first, under its own bar. */
+.co-short-head > td { padding: 10px 16px !important; background: color-mix(in srgb, var(--accent, #6d8cff) 10%, transparent); }
+.co-short-bar { display: flex; align-items: center; gap: 10px; white-space: normal; }
+/* Your agent's quick result: a card of its own above the rest. */
+.co-short-card { margin-bottom: var(--sp-5, 20px); background: var(--surface); border-radius: var(--r-lg); overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--accent, #6d8cff) 45%, var(--line)); }
+.co-short-scroll { overflow: auto; overscroll-behavior-x: contain; }
+/* Past its time: a question over the list until it's answered. */
+.co-short-card { position: relative; }
+.co-short-due .co-short-scroll { max-height: 320px; overflow: hidden; filter: blur(2px); opacity: .45; }
+.co-short-due .co-short-acts { visibility: hidden; }
+.co-due { position: absolute; inset: 0; z-index: 5; display: grid; place-items: center; padding: 16px;
+  background: color-mix(in srgb, var(--bg, #0e1116) 45%, transparent); }
+.co-due-box { max-width: 420px; padding: 20px 22px; border-radius: 14px; border: 1px solid var(--line);
+  background: var(--surface); box-shadow: 0 16px 40px rgba(0,0,0,.4); text-align: center; }
+.co-due-box b { font-size: 16px; }
+.co-due-box p { margin: 6px 0 14px; color: var(--text-2); }
+.co-due-acts { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+.co-short-scroll > table { min-width: 560px; }
+.co-short-card > .co-short-bar { padding: 12px 16px; border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--accent, #6d8cff) 10%, transparent); }
+.co-rest-head { font-size: var(--fs-ui, 14px); font-weight: 600; margin: 0 0 var(--sp-2, 8px); display: flex; gap: 8px; align-items: baseline; }
+.co-short-bar > .icon { flex: none; color: var(--accent, #6d8cff); }
+.co-short-acts { margin-left: auto; display: flex; gap: 6px; flex: none; }
+tr.co-short > td:first-child { box-shadow: inset 3px 0 0 color-mix(in srgb, var(--accent, #6d8cff) 70%, transparent); }
+.co-why { color: var(--fg2) !important; font-style: italic; white-space: normal; }
+/* The List menu on Companies */
+.co-list-wrap { position: relative; flex: none; }
+.co-list-btn { display: inline-flex; align-items: center; gap: 8px; height: 38px; max-width: 280px; padding: 0 12px;
+  border: 1px solid var(--line); border-radius: var(--r-ctl, 10px); background: var(--surface); color: var(--text); cursor: pointer; }
+.co-list-btn:hover, .co-list-btn[aria-expanded="true"] { border-color: var(--line2, var(--line)); background: var(--surface-2); }
+.co-list-btn.on { border-color: color-mix(in srgb, var(--accent, #6d8cff) 55%, var(--line)); }
+.co-list-btn .icon { width: 15px; height: 15px; flex: none; color: var(--text-2); }
+.co-list-btn .co-list-chev { rotate: 90deg; transition: rotate 150ms ease-out; }
+.co-list-btn[aria-expanded="true"] .co-list-chev { rotate: -90deg; }
+.co-list-wrap .icon.co-ic-auto { color: var(--accent, #6d8cff); }
+.co-list-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; flex: 1; }
+.co-list-menu { position: absolute; z-index: 30; top: calc(100% + 6px); left: 0; min-width: 300px; max-width: 380px;
+  max-height: 360px; overflow: auto; padding: 6px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--surface); box-shadow: 0 12px 32px rgba(0,0,0,.35); }
+.co-list-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: 8px;
+  background: none; color: var(--text); cursor: pointer; font: inherit; }
+.co-list-item:hover { background: var(--surface-2); }
+.co-list-item.on { background: color-mix(in srgb, var(--accent, #6d8cff) 14%, transparent); }
+.co-list-item .icon { width: 15px; height: 15px; flex: none; color: var(--text-3); }
+.co-list-n { flex: none; font-size: 12px; color: var(--text-2); padding: 1px 8px; border-radius: 999px; background: var(--surface-2); }
+.co-list-group { margin: 8px 10px 4px; font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--text-3); }
+.co-list-group span { display: block; font-weight: 400; letter-spacing: 0; text-transform: none; font-size: 12px; margin-top: 1px; }
+.co-auto { margin-left: 8px; }
+.co-short-bar .cell-sub { display: block; margin-top: 2px; }
+.co-list-name { width: 220px; height: 30px; }
+.co-short-acts { align-items: center; }
+/* Writing progress (Waiting for you, Today): one line in a card; opened,
+   a table of who can't be emailed and why. */
+.card.wp { margin-bottom: var(--sp-4); padding: 0; overflow: hidden; }
+.wp-next { margin-left: auto; color: var(--fg3); font-size: 13px; }
+.wp-next.t-warn { color: var(--wait); }
+.wp-busy { display: inline-flex; align-items: center; gap: 8px; color: var(--fg2); }
+.wp-line, .wp-cant > summary { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 14px 18px; color: var(--fg); }
+.wp-cant > summary::before { display: none; }
+.wp-cant > summary::after { content: ''; flex: none; width: 7px; height: 7px; translate: 0 -2px;
+  border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; rotate: 45deg;
+  transition: rotate 150ms ease-out; }
+.wp-cant[open] > summary::after { rotate: -135deg; translate: 0 2px; }
+.wp-cant[open] > summary { border-bottom: 1px solid var(--line); }
+.wp-cant > p { margin: 0; padding: 8px 18px; }
+.wp-table { margin: 0; max-height: 420px; overflow: auto; border: 0; border-radius: 0; }
+.wp-table table { width: 100%; }
+.wp-table td { vertical-align: top; }
+.wp-table th + th, .wp-table td + td { border-left: 1px solid var(--line); }
+.wp-stack { gap: 10px; }
+.wp-p { display: flex; flex-direction: column; }
+.wp-table .wp-hit { cursor: pointer; }
+.wp-table td.wp-hit:hover { background: var(--soft, rgba(255,255,255,.04)); }
+.wp-table .wp-card { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
+.wp-table .wp-card:hover { background: var(--soft, rgba(255,255,255,.04)); border-color: var(--line2, var(--line)); }
 .inner {
   max-width: var(--page-w); margin: 0 auto;
   padding: 12px max(40px, env(safe-area-inset-right, 0px)) 40px max(40px, env(safe-area-inset-left, 0px));
@@ -1629,7 +1703,8 @@ body { font-size: 14px; line-height: 20px; background: var(--paper); }
 @container app (max-width: 380px) { .agentchip .lbl { display: none; } .agentchip { padding: 0 10px; } }
 
 /* ── The page ── */
-.inner { max-width: 1280px; padding: 24px max(28px, env(safe-area-inset-right, 0px)) 24px max(28px, env(safe-area-inset-left, 0px)); }
+/* Every page fills the window, on big screens too, so cards cover the sides. */
+.inner { max-width: none; padding: 24px max(28px, env(safe-area-inset-right, 0px)) 24px max(28px, env(safe-area-inset-left, 0px)); }
 @container app (max-width: 760px) {
   .inner { padding: 20px max(16px, env(safe-area-inset-right, 0px)) 20px max(16px, env(safe-area-inset-left, 0px)); }
 }
