@@ -205,6 +205,7 @@ async def progress(state, min_score: float = 0) -> dict:
     return {
         "show": bool(ids or look["searching"] or stuck), "finished": finished, "since": count.get("since", ""),
         "written": written, "left": left, "total": written + left, "searching": look["searching"],
-        "stuck_contacts": sum(1 for x in stuck if x["id"]), "drafts_waiting": drafts_waiting,
+        "stuck_contacts": sum(1 for x in stuck if x["id"]),
+        "stuck_companies": sum(1 for x in stuck if not x["id"]), "drafts_waiting": drafts_waiting,
         "cant": stuck[:MAX_LISTED], "cant_more": max(0, len(stuck) - MAX_LISTED),
     }

@@ -2781,7 +2781,9 @@ async function loadWritingProgress(elId) {
     // "Being searched" only while a cycle is doing it; otherwise they're still to do.
     (d.searching ? ' · ' + plural(d.searching, 'company', 'companies') +
       (d.working === 'Finding people' ? ' being searched for people' : ' left to search for people') : '') +
-    (d.stuck_contacts ? ' · ' + d.stuck_contacts + ' can\'t be emailed' : '') + '</span>' +
+    // Both kinds in the table, each counted in its own words.
+    (d.stuck_contacts ? ' · ' + plural(d.stuck_contacts, 'contact', 'contacts') + ' can\'t be emailed' : '') +
+    (d.stuck_companies ? ' · ' + plural(d.stuck_companies, 'company', 'companies') + ' with no one to email' : '') + '</span>' +
     (d.finished
       ? (d.drafts_waiting ? '<span class="wp-next">' + plural(d.drafts_waiting, 'draft', 'drafts') + ' waiting for you</span>' : '')
       : d.working ? '<span class="wp-next wp-busy"><span class="spinner" aria-hidden="true"></span>' + escHtml(d.working) + '…</span>'
