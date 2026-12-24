@@ -886,7 +886,7 @@ function loadCurrentTab() {
     case 'approvals': loadApprovals(); break;
     case 'agent': loadAgent(); break;
     case 'person': loadPerson(); break;
-    case 'today': loadTodayPage(); loadWritingProgress('today-progress'); break;
+    case 'today': loadTodayPage(); break;
     case 'stat': loadStat(); break;
     case 'log': loadLog(); break;
     case 'signals': loadSignals(); break;
@@ -2798,6 +2798,40 @@ async function loadWritingProgress(elId) {
   el._wpHtml = html;
   const again = el.querySelector('.wp-table');
   if (again && top) again.scrollTop = top;
+}
+
+// The island: while a cycle is working, a small pill in the middle of the top
+// bar on every page says what it's doing and how far writing has got. Clicking
+// it opens Outbound, where the full card is.
+let _islandBusy = false;
+async function loadIsland() {
+  const el = document.getElementById('island');
+  if (!el || _islandBusy) return;
+  if (_locked) { el.hidden = true; return; }
+  _islandBusy = true;
+  let d;
+  try { d = await api('/api/writing-progress'); } finally { _islandBusy = false; }
+  // Shown whenever the writing card has something to say, or a cycle is at work.
+  if (!d || d.error || !(d.show || d.working)) { el.hidden = true; el._html = ''; return; }
+  const count = d.show && d.total ? d.written + '/' + d.total : '';
+  const pct = count ? Math.round(100 * d.written / d.total) : 0;
+  let lead, main, side = '', tone = '';
+  if (d.working) {                       // a cycle at work: spinner, and how far writing has got
+    lead = '<span class="spinner" aria-hidden="true"></span>';
+    main = d.working; side = d.finished ? '' : count;
+  } else {                               // between cycles: the count, and what comes next
+    tone = d.finished ? 'ok' : (d.next_tone === 'warn' ? 'warn' : 'ok');
+    lead = '<span class="isl-dot" aria-hidden="true"></span>';
+    main = 'Drafts written ' + count;
+    side = d.finished ? (d.drafts_waiting ? plural(d.drafts_waiting, 'draft', 'drafts') + ' waiting for you' : '') : (d.next || '');
+  }
+  el.className = 'island' + (tone ? ' isl-' + tone : '');
+  const html = lead + '<span class="isl-main">' + escHtml(main) + '</span>' +
+    (side ? '<span class="isl-side">' + escHtml(side) + '</span>' : '') +
+    (count && !d.finished ? '<span class="isl-bar" aria-hidden="true"><span style="width:' + pct + '%"></span></span>' : '');
+  el.title = main + (side ? ' · ' + side : '') + '. Open Outbound';
+  el.hidden = false;
+  if (el._html !== html) { el.innerHTML = html; el._html = html; }
 }
 
 // Only the newest read is drawn: quick clicks never leave an older list showing.
@@ -8585,6 +8619,8 @@ setInterval(() => { if (!document.hidden && !_locked) loadUpdate(); }, 15 * 60 *
 
 // Agent status: quick poll (not while locked: it would only be refused)
 setInterval(() => { if (!_locked && !(isShared() && document.hidden)) loadSellbirdStatus(); }, 8000 * CALM);
+loadIsland();
+setInterval(() => { if (!document.hidden) loadIsland(); }, 8000 * CALM);
 // A long job (finding businesses, reading websites) in the top bar, from any page.
 loadJobChip();
 loadUpdate();
@@ -8606,7 +8642,7 @@ setInterval(async () => {
 setInterval(() => {
   if (document.hidden || _locked) return;
   switch (currentTab) {
-    case 'today': loadToday(); loadTrend(); loadSetupStatus(); loadTodayActivity(); loadWritingProgress('today-progress'); break;
+    case 'today': loadToday(); loadTrend(); loadSetupStatus(); loadTodayActivity(); break;
     // Only the progress card: it sits apart from the drafts, so it moves without losing your place.
     case 'outbox': loadWritingProgress('outbox-progress'); break;
     case 'calendar': loadCalendar(); break;

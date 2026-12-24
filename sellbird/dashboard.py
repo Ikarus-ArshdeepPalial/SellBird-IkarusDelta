@@ -4055,6 +4055,10 @@ async def get_writing_progress():
             config, min_score = None, 0
         out = await progress(state, min_score)
         if not out.get("show") or out.get("finished"):
+            # Nothing left to write, but a cycle may still be at work (finding
+            # people, say): the top bar's island says so.
+            from sellbird.writing_progress import working_now
+            out["working"] = await working_now(state) if _check_sellbird_pid() is not None else ""
             return out
         out["working"] = ""
         if _check_sellbird_pid() is None:
