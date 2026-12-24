@@ -670,7 +670,8 @@ For an address Sellbird didn't find: from a friend, another tool, an event.
 - Opening a follow-up in Gmail can load the earlier emails of the thread too, so one look showed as an open
   on Email 1, 2 and 3. Opens on emails of the same sequence that land within 20 seconds of each other
   (`state.THREAD_ECHO_SECONDS`) now count once, on the newest email; the others are kept with `auto = 2`
-  and the tracking box lists them as "with a later email in this thread, counted there". An email opened
+  and the tracking box leaves them out,
+  as it does mail scanners' clicks: it lists only the opens and clicks that count. An email opened
   on its own, such as Email 1 before the follow-up went, keeps its open. A thread is regrouped whenever a
   new open arrives for it, so counts already inflated settle on the next open.
 

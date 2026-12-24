@@ -2585,6 +2585,15 @@ th.cc-act, td.cc-act { white-space: nowrap; }
 .trk-link { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; }
 .trk-link > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
 .trk-link > :last-child { flex: none; }
+/* A clicked link is its own toggle: the app's own arrow (details summary::before)
+   sits first in the row, then the link, then its clicks; its click times open under it. */
+.trk-link-d > summary.trk-link { align-items: center; gap: 0; padding: 3px 0; }
+.trk-link-d > summary.trk-link::before { flex: none; }
+.trk-link-d > summary.trk-link > :first-child { flex: 1; }
+.trk-link-d > summary.trk-link > :last-child { margin-left: 12px; }
+.trk-link-d > ul { padding: 0 0 4px 14px; color: var(--fg2); }
+/* A link never clicked has no arrow: line its name up with the ones that do. */
+.trk-list:has(> .trk-link-d) > .trk-link { padding-left: 14px; }
 @container app (max-width: 860px) {
   .talk-head, .talk-row { grid-template-columns: minmax(0, 1fr); }
   .talk-head h2 + h2, .talk-side:empty { display: none; }
