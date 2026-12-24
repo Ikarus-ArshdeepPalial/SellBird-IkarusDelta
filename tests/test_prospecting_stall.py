@@ -322,3 +322,66 @@ async def test_a_campaign_waits_when_replies_could_not_be_read(state, monkeypatc
     main_mod = _instantly_with_a_draft_and_an_open_conversation(monkeypatch, state, calls, stop, False)
     await asyncio.wait_for(main_mod.heartbeat(stop), timeout=30)
     assert calls == ["replies"]
+
+
+@pytest.mark.asyncio
+async def test_people_at_a_company_waiting_or_skipped_do_not_win_the_cycle(state):
+    from sellbird.models.company import Company
+    for n, pick in ((1, "waiting"), (2, "skipped")):
+        cid = await state.add_company(Company(name=f"Co{n}", domain=f"co{n}.example.com"))
+        await state.set_company_pick([cid], {"waiting": "wait", "skipped": "skip"}[pick])
+        await state.add_prospect(Prospect(first_name=f"P{n}", last_name="Doe", title="Owner", company=f"Co{n}",
+                                          company_id=cid, email=f"p{n}@co{n}.example.com", email_status="verified"))
+    summary = await state.get_state_summary()
+    assert summary["writable_prospects"] == 0
+    assert await decide_next_action(None, state, CONFIG, summary=summary) == "prospect"
+
+
+def test_quiet_hours_are_read_afresh(monkeypatch):
+    from sellbird import main
+    old = SimpleNamespace(usage=SimpleNamespace(quiet_hours="22:00-07:00"))
+    monkeypatch.setattr(main, "load_config", lambda: SimpleNamespace(usage=SimpleNamespace(quiet_hours="04:00-05:00")))
+    main._fresh_quiet_hours(old)
+    assert old.usage.quiet_hours == "04:00-05:00"
+
+    def broken():
+        raise ValueError("bad file")
+    monkeypatch.setattr(main, "load_config", broken)
+    main._fresh_quiet_hours(old)   # an unreadable file keeps what it had
+    assert old.usage.quiet_hours == "04:00-05:00"
+
+
+@pytest.mark.asyncio
+async def test_companies_you_picked_are_looked_at_during_the_pause_without_new_searches(state):
+    # The pause saves credits on searching by itself; a company you picked
+    # is your call, so its own site (and Apollo or Hunter) is still read.
+    from sellbird.main import PROSPECT_BACKLOG
+    from sellbird.models.company import Company
+    for n in range(PROSPECT_BACKLOG):
+        await add(state, n, f"p{n}@co{n}.test", "guess")
+    cid = await state.add_company(Company(name="Picked", domain="picked.example.com"))
+    await state.set_company_pick([cid], "pick")
+    summary = await state.get_state_summary()
+    assert summary["picked_unsearched"] == 1
+    assert await decide_next_action(None, state, CONFIG, summary=summary) == "prospect_picked"
+    await state.mark_prospects_checked(cid)
+    assert await decide_next_action(None, state, CONFIG, summary=await state.get_state_summary()) == "idle"
+
+
+@pytest.mark.asyncio
+async def test_known_only_runs_no_web_search():
+    from unittest.mock import AsyncMock, MagicMock
+    from sellbird.agents.scout import Scout
+    scout = Scout.__new__(Scout)
+    scout.brain, scout.state = MagicMock(), MagicMock()
+    scout.state.log_action = AsyncMock()
+    scout.config = SimpleNamespace(channels=SimpleNamespace(linkedin=SimpleNamespace(enabled=False)))
+    scout.env = SimpleNamespace(linkedin_email="")
+    ran = []
+    for name in ("apollo", "hunter", "known_companies", "hiring_boards", "company_discovery"):
+        async def go(name=name):
+            ran.append(name)
+            return 0
+        setattr(scout, f"_prospect_via_{name}", go)
+    await scout.run(known_only=True)
+    assert ran == ["apollo", "hunter", "known_companies"]

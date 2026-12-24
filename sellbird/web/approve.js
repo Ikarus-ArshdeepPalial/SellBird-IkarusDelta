@@ -61,26 +61,53 @@ function waiting(item) { return item.status === 'pending_review'; }
 
 function render() {
   say('');
-  const emails = view.emails || [], searches = view.searches || [];
-  const open = emails.filter(waiting);
-  const allable = open.filter(e => !e.held);
+  const allEmails = view.emails || [], allSearches = view.searches || [];
+  // A link made for something (the search just asked for, the drafts just
+  // written) shows that first; everything else waits folded under "Also waiting".
+  const focused = !!view.focused;
+  const emails = focused ? allEmails.filter(e => e.focus) : allEmails;
+  const searches = focused ? allSearches.filter(r => r.focus) : allSearches;
+  const allable = emails.filter(e => waiting(e) && !e.held);
   const bar = $('ap-bar');
   bar.hidden = !allable.length;
   const all = $('ap-all');
-  all.textContent = 'Approve all ' + allable.length;
-  all.onclick = approveAll;
+  all.textContent = (focused ? 'Approve these ' : 'Approve all ') + allable.length;
+  all.onclick = () => approveAll(allable);
   $('ap-expires').textContent = 'Link works until ' + new Date(view.expires_at).toLocaleString();
 
   const list = $('ap-emails');
   list.replaceChildren();
-  if (!emails.length && !searches.length) say('Nothing is waiting. You\'re all caught up.');
-  if (emails.length) list.append(el('h2', '', 'Emails (' + open.length + ' waiting)'));
-  emails.forEach(e => list.append(emailCard(e)));
-
   const s = $('ap-searches');
   s.replaceChildren();
-  if (searches.length) s.append(el('h2', '', 'Searches for new businesses'));
+  if (!allEmails.length && !allSearches.length) say('Nothing is waiting. You\'re all caught up.');
+  // What it was made for leads: a search before its emails, when it was made for a search.
+  const top = focused && searches.length && !emails.length ? s : null;
+  if (top) list.before(s); else s.before(list);
+  if (searches.length) s.append(el('h2', '', focused ? 'The search you asked about' : 'Searches for new businesses'));
   searches.forEach(r => s.append(searchCard(r)));
+  if (emails.length) list.append(el('h2', '', (focused ? 'The emails you asked about' : 'Emails') +
+    ' (' + emails.filter(waiting).length + ' waiting)'));
+  emails.forEach(e => list.append(emailCard(e)));
+
+  const more = $('ap-more');
+  more.replaceChildren();
+  if (!focused) return;
+  const restE = allEmails.filter(e => !e.focus), restS = allSearches.filter(r => !r.focus);
+  const n = restE.filter(waiting).length + restS.filter(r => r.status === 'pending').length;
+  if (!n) return;
+  const box = el('details', 'ap-more');
+  box.open = !!view._moreOpen;
+  box.ontoggle = () => { view._moreOpen = box.open; };
+  box.append(el('summary', '', 'Also waiting: ' + n + ' more'));
+  restS.forEach(r => box.append(searchCard(r)));
+  const restAll = restE.filter(e => waiting(e) && !e.held);
+  if (restAll.length) {
+    const b = el('div', 'ap-bar');
+    b.append(button('Approve all ' + restAll.length, 'btn-secondary', () => approveAll(restAll)));
+    box.append(b);
+  }
+  restE.forEach(e => box.append(emailCard(e)));
+  more.append(box);
 }
 
 function emailCard(e) {
@@ -203,9 +230,9 @@ async function act(e, body) {
   await reloadKeepMessage();
 }
 
-async function approveAll() {
+async function approveAll(which) {
   const prints = {};
-  (view.emails || []).filter(e => waiting(e) && !e.held).forEach(e => { prints[e.id] = e.fingerprint; });
+  (which || (view.emails || []).filter(e => waiting(e) && !e.held)).forEach(e => { prints[e.id] = e.fingerprint; });
   const {status, data} = await call(encodeURIComponent(REF) + '/all', {fingerprints: prints});
   if (status === 401 || status === 403) { say(NOT_REMEMBERED); return; }
   if (!data.success) { say(data.message || 'That didn\'t work.'); return; }

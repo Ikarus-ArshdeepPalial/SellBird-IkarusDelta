@@ -163,7 +163,8 @@ def test_the_dashboard_picks_skips_and_says_so(client):  # noqa: F811
     assert client.get("/api/companies/pick-setting").json()["wait"] is False
     db = sqlite3.connect(client.db_path)
     try:
-        assert db.execute("SELECT COUNT(*) FROM actions WHERE action_type LIKE 'companies_%'").fetchone()[0] == 2
+        # Picked, skipped, and the switch (it's logged, so Activity says who turned it off).
+        assert db.execute("SELECT COUNT(*) FROM actions WHERE action_type LIKE 'companies_%'").fetchone()[0] == 3
     finally:
         db.close()
 
@@ -178,3 +179,76 @@ def test_the_agent_tool_exists():
     from sellbird.mcp_server import build_server
     names = {t.name for t in run(build_server().list_tools())}
     assert "companies_pick" in names
+
+
+# ── Your agent's shortlist ──
+
+def test_the_agent_shortlists_companies_and_nothing_is_picked(client, agent):  # noqa: F811
+    a, b = _companies(client)
+    r = agent.post("/api/companies/shortlist", json={
+        "query": "sauna makers",
+        "companies": [{"id": b, "why": "Builds barrel saunas"}, {"id": a, "why": ""}, {"id": "gone"}]})
+    assert r.status_code == 200 and r.json()["count"] == 2 and r.json()["not_found"] == 1
+    short = client.get("/api/companies/shortlist").json()
+    assert short["query"] == "sauna makers" and short["by"] == "agent"
+    assert [i["id"] for i in short["items"]] == [b, a] and short["items"][0]["why"] == "Builds barrel saunas"
+    rows = {c["id"]: c for c in client.get("/api/companies").json()}
+    assert rows[a]["pick_status"] == rows[b]["pick_status"] == "waiting"   # still the user's call
+    assert agent.post("/api/companies/shortlist", json={"query": "x", "companies": []}).status_code == 400
+    assert client.post("/api/companies/shortlist", json={"clear": True}).json()["success"]
+    assert client.get("/api/companies/shortlist").json()["items"] == []
+
+
+def test_the_shortlist_tool_exists():
+    from sellbird.mcp_server import build_server
+    names = {t.name for t in run(build_server().list_tools())}
+    assert "companies_shortlist" in names
+
+
+# ── Saved lists ──
+
+def test_a_list_adds_only_new_ones_and_shows_the_newest_first(client, agent):  # noqa: F811
+    a, b = _companies(client)
+    r = agent.post("/api/lists", json={"kind": "companies", "name": "Sauna makers", "query": "saunas",
+                                       "items": [{"id": a, "why": "Barrel saunas"}, {"id": "gone"}]})
+    assert r.status_code == 200 and r.json()["created"] and r.json()["added"] == 1 and r.json()["not_found"] == 1
+    lid = r.json()["id"]
+    import time
+    time.sleep(0.01)
+    r = agent.post("/api/lists", json={"name": "sauna MAKERS", "query": "saunas",
+                                       "items": [{"id": b, "why": "Cold plunges"}, {"id": a}]})
+    assert r.json()["id"] == lid and r.json()["added"] == 1 and r.json()["count"] == 2
+    got = client.get(f"/api/lists/{lid}").json()
+    assert [i["id"] for i in got["items"]] == [b, a] and got["items"][1]["why"] == "Barrel saunas"
+    assert client.get("/api/lists?kind=companies").json()["lists"][0]["count"] == 2
+    rows = {c["id"]: c for c in client.get("/api/companies").json()}
+    assert rows[a]["pick_status"] == "waiting"                      # a list picks nothing
+    assert client.post(f"/api/lists/{lid}/rename", json={"name": "Saunas"}).json()["success"]
+    assert client.post(f"/api/lists/{lid}/remove", json={"ids": [a]}).json()["removed"] == 1
+    assert agent.post(f"/api/lists/{lid}/delete", json={}).json()["success"]
+    assert client.get(f"/api/lists/{lid}").status_code == 404
+    assert client.post("/api/lists", json={"name": "", "items": [{"id": a}]}).status_code == 400
+
+
+def test_a_quick_result_can_be_kept_as_a_list(client):  # noqa: F811
+    a, b = _companies(client)
+    client.post("/api/companies/shortlist", json={"query": "tech companies", "companies": [{"id": a, "why": "SaaS"}]})
+    r = client.post("/api/companies/shortlist/keep", json={"name": ""})
+    assert r.json()["success"] and r.json()["name"] == "tech companies" and r.json()["count"] == 1
+    assert client.get("/api/companies/shortlist").json()["items"] == []
+    assert client.post("/api/companies/shortlist/keep", json={}).status_code == 400
+
+
+def test_clearing_data_empties_lists_but_keeps_them(tmp_path):
+    st = StateManager(str(tmp_path / "l.db"))
+    run(st.init_db())
+    cid = run(st.add_company(Company(name="lantern", domain="lantern.example")))
+    lid = run(st.save_list("companies", "Mine", "", [{"id": cid, "why": ""}]))["id"]
+    assert "list_items" in st.CLEARABLE_TABLES
+    assert run(st.list_members(lid))["items"][0]["id"] == cid
+
+
+def test_the_list_tools_exist():
+    from sellbird.mcp_server import build_server
+    names = {t.name for t in run(build_server().list_tools())}
+    assert {"lists", "list_get", "list_save", "list_delete"} <= names

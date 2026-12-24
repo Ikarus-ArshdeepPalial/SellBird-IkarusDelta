@@ -178,9 +178,14 @@ async def _links(state) -> list[dict]:
     return [l for l in items if isinstance(l, dict) and l.get("ref") and str(l.get("expires_at", "")) > now]
 
 
-async def create_link(state, by: str) -> dict | None:
+async def create_link(state, by: str, focus_requests: list[str] | None = None,
+                      focus_outbox: list[str] | None = None) -> dict | None:
     """A link to everything waiting for the person now: emails awaiting review
-    and searches waiting for approval. None when nothing is waiting."""
+    and searches waiting for approval. None when nothing is waiting.
+
+    ``focus_requests`` / ``focus_outbox``: what the link was made for (the
+    search an agent just asked for, the emails it just wrote). The page puts
+    those first and folds the rest away under "Also waiting"."""
     from sellbird import standing_orders as so
     pending = await state.get_outbox(status="pending_review", limit=MAX_ITEMS)
     requests = [r["id"] for r in await so.list_requests(state) if r.get("status") == "pending"]
@@ -190,6 +195,8 @@ async def create_link(state, by: str) -> dict | None:
         "ref": secrets.token_urlsafe(16),
         "outbox_ids": [p["id"] for p in pending],
         "request_ids": requests,
+        "focus": {"requests": [r for r in (focus_requests or []) if r in requests],
+                  "outbox": [o for o in (focus_outbox or []) if o in {p["id"] for p in pending}]},
         "by": by,
         "created_at": _now().isoformat(timespec="seconds"),
         "expires_at": (_now() + timedelta(hours=LINK_HOURS)).isoformat(timespec="seconds"),
@@ -241,4 +248,11 @@ async def link_view(state, link: dict) -> dict:
     searches = [{k: by_id[rid].get(k) for k in ("id", "status", "provider_label", "queries",
                                                  "estimate", "reason", "by")}
                 for rid in link["request_ids"] if rid in by_id]
-    return {"expires_at": link["expires_at"], "emails": emails, "searches": searches}
+    focus = link.get("focus") or {}
+    fr, fo = set(focus.get("requests") or []), set(focus.get("outbox") or [])
+    for s in searches:
+        s["focus"] = s["id"] in fr
+    for e in emails:
+        e["focus"] = e["id"] in fo
+    return {"expires_at": link["expires_at"], "emails": emails, "searches": searches,
+            "focused": bool(fr or fo)}

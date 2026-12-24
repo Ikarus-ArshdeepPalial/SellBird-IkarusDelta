@@ -886,7 +886,7 @@ function loadCurrentTab() {
     case 'approvals': loadApprovals(); break;
     case 'agent': loadAgent(); break;
     case 'person': loadPerson(); break;
-    case 'today': loadTodayPage(); break;
+    case 'today': loadTodayPage(); loadWritingProgress('today-progress'); break;
     case 'stat': loadStat(); break;
     case 'log': loadLog(); break;
     case 'signals': loadSignals(); break;
@@ -894,7 +894,7 @@ function loadCurrentTab() {
     case 'companies': if (!companyDrill) loadCompanies(); break;
     case 'prospects': loadProspects(); break;
     case 'campaigns': loadCampaigns(); break;
-    case 'outbox': loadOutbox(); break;
+    case 'outbox': loadOutbox(); loadWritingProgress('outbox-progress'); break;
     case 'conversations': loadConversations(); break;
     case 'activity': loadActivity(); break;
     case 'inboxes': loadInboxes(); break;
@@ -2725,6 +2725,79 @@ function sentFilter(k, btn) {
   loadOutbox();
 }
 
+// ── How far writing has got (sellbird/writing_progress.py) ──
+// One card on Waiting for you and Today: companies done and left, people
+// written for, left and can't be, and why. The counts always add up.
+const _wpOpen = {};
+async function loadWritingProgress(elId) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  const d = await api('/api/writing-progress');
+  if (!d || d.error || !d.show) { el.innerHTML = ''; el._wpHtml = ''; return; }
+  const cant = d.cant || [];
+  // One group per company: its own reason when Sellbird found no one there
+  // (or you skipped it), else the people it can't write to, each with why.
+  const groups = new Map();
+  for (const x of cant) {
+    const key = (x.company || x.company_id || '').toLowerCase();
+    if (!groups.has(key)) groups.set(key, {name: x.company || 'A company', why: '', people: [], id: '', domain: ''});
+    const g = groups.get(key);
+    g.id = g.id || x.company_id || '';
+    g.domain = g.domain || x.domain || '';
+    if (x.id) g.people.push(x); else g.why = x.why;
+  }
+  const box = summary => '<details class="wp-cant"' + (_wpOpen[elId] ? ' open' : '') +
+    ' ontoggle="_wpOpen[\'' + elId + '\']=this.open"><summary>' + summary + '</summary>' + table + '</details>';
+  const table = !groups.size ? '' :
+    '<div class="table-scroll flat wp-table"><table class="nowrap"><thead><tr><th>Company</th><th>Contact</th><th>Why</th></tr></thead><tbody>' +
+    [...groups.values()].map(g => {
+      // One row per company, like Companies: its people stacked in the row, each reason beside its person.
+      // One contact: the whole cell opens it. Several: each is its own card,
+      // with its reason in a card level with it.
+      const one = g.people.length === 1, many = g.people.length > 1;
+      const sub = x => x.name && x.email ? '<span class="cell-sub">' + escHtml(x.email) + '</span>' : '';
+      const pad = x => x.name && x.email ? '<span class="cell-sub">&nbsp;</span>' : '';
+      const card = (x, inner) => many ? '<div class="wp-p wp-card wp-hit" onclick="openPerson(' + jsq(x.id) + ')">' + inner + '</div>'
+                                      : '<div class="wp-p">' + inner + '</div>';
+      const who = g.people.length
+        ? g.people.map(x => card(x, '<span class="cell-main"><span class="rowmain">' + escHtml(x.name || x.email || 'Unnamed') + '</span></span>' + sub(x))).join('')
+        : '<span class="muted">No one</span>';
+      const why = g.people.length
+        ? g.people.map(x => card(x, '<span class="cell-main">' + escHtml(x.why) + '</span>' + pad(x))).join('')
+        : '<span class="muted">' + escHtml(g.why) + '</span>';
+      const cell = inner => one ? '<td class="wp-hit" onclick="openPerson(' + jsq(g.people[0].id) + ')">' + inner + '</td>' : '<td>' + inner + '</td>';
+      // The whole cell opens it, not only the words.
+      return '<tr><td' + (g.id ? ' class="wp-hit" onclick="openCompany(' + jsq(g.id) + ')"' : '') +
+        '><div class="cell-stack"><span class="cell-main">' + companyLink(g.id, escHtml(g.name)) + '</span>' +
+        (g.domain ? '<span class="cell-sub">' + escHtml(g.domain) + '</span>' : '') + '</div></td>' +
+        cell('<div class="cell-stack wp-stack">' + who + '</div>') + cell('<div class="cell-stack wp-stack">' + why + '</div>') + '</tr>';
+    }).join('') + '</tbody></table></div>' +
+    (d.cant_more ? '<p class="muted">and ' + d.cant_more + ' more</p>' : '');
+  // One line, a running count of contacts (sellbird/writing_progress.py):
+  // "Drafts written 12/20 contacts · 8 left · 3 companies being searched · 7 can't be emailed".
+  // Opened, the table says who can't be emailed and why.
+  const line = '<span><b>Drafts written ' + d.written + '/' + d.total + ' contacts</b>' +
+    (d.left ? ' · ' + plural(d.left, 'contact', 'contacts') + ' to write' : '') +
+    // "Being searched" only while a cycle is doing it; otherwise they're still to do.
+    (d.searching ? ' · ' + plural(d.searching, 'company', 'companies') +
+      (d.working === 'Finding people' ? ' being searched for people' : ' left to search for people') : '') +
+    (d.stuck_contacts ? ' · ' + d.stuck_contacts + ' can\'t be emailed' : '') + '</span>' +
+    (d.finished
+      ? (d.drafts_waiting ? '<span class="wp-next">' + plural(d.drafts_waiting, 'draft', 'drafts') + ' waiting for you</span>' : '')
+      : d.working ? '<span class="wp-next wp-busy"><span class="spinner" aria-hidden="true"></span>' + escHtml(d.working) + '…</span>'
+      : (d.next ? '<span class="wp-next' + (d.next_tone ? ' t-' + d.next_tone : '') + '"' +
+          (d.next_why ? ' title="' + escHtml(d.next_why) + '"' : '') + '>' + escHtml(d.next) + '</span>' : ''));
+  // A refresh with nothing new leaves the card alone; with something new it
+  // keeps where you had scrolled the list to.
+  const html = '<div class="card wp">' + (table ? box(line) : '<div class="wp-line">' + line + '</div>') + '</div>';
+  if (el._wpHtml === html && el.firstChild) return;
+  const scroller = el.querySelector('.wp-table'), top = scroller ? scroller.scrollTop : 0;
+  el.innerHTML = html;
+  el._wpHtml = html;
+  const again = el.querySelector('.wp-table');
+  if (again && top) again.scrollTop = top;
+}
+
 // Only the newest read is drawn: quick clicks never leave an older list showing.
 let _outboxSeq = 0;
 async function loadOutbox() {
@@ -2832,7 +2905,7 @@ async function loadOutbox() {
       ['Sends', r => r.status === 'sending' ? badge(r.status) : tzTime(r, r.send_at), true, true],
     ].concat(data.dev_mode ? [['', r => r.status === 'approved' ? sendNowBtn(r.id) : '', false, true]] : []), cloudButton(data.approved) + go('See the calendar', "goTab('calendar')")) +
     table('Going out even if this PC is off', cloud, [
-      ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Subject', r => r.subject],
+      ['To', r => personLink(r.prospect_id, escHtml(r.to_email || '')), false, true], ['Step', r => r.step || '—'], ['Subject', r => r.subject],
       ['From', r => fromCell(r), true, true], ['Sends', r => tzTime(r, r.send_at), true, true],
       ['', r => '<button type="button" class="btn btn-ghost btn-sm" onclick="cloudTakeBack(' + jsq(r.id) + ')">Take back</button>', false, true],
     ], '<button type="button" class="btn btn-ghost btn-sm" onclick="cloudTakeBack()">Take all back</button>') + cloudNote(cloud, data.cloud_problem) +
@@ -3815,9 +3888,14 @@ let _companiesPage = 0;
 async function loadCompanies() {
   companyDrill = false;
   const el = document.getElementById('companies-list');
-  const [data, pick] = await Promise.all([api('/api/companies'), api('/api/companies/pick-setting')]);
+  const [data, pick, short, lists] = await Promise.all([api('/api/companies'), api('/api/companies/pick-setting'),
+    api('/api/companies/shortlist'), api('/api/lists?kind=companies')]);
   if (!data) { el.innerHTML = offlineState(); return; }
   _companies = data;
+  coSetShortlist(short);
+  _coLists = (lists && Array.isArray(lists.lists)) ? lists.lists : [];
+  if (_coFilter.list && !_coLists.some(l => l.id === _coFilter.list)) { _coFilter.list = ''; _coListView = null; }
+  if (_coFilter.list) await coLoadList(_coFilter.list);
   if (pick) _coWait = !!pick.wait;
   const known = new Set(data.map(c => c.id));
   for (const id of [..._coSel]) if (!known.has(id)) _coSel.delete(id);
@@ -3839,20 +3917,237 @@ async function loadCompanies() {
   }
   renderCompanyTools();
   renderCompaniesPage(_companiesPage);
+  // Opened from elsewhere (the writing progress card): go straight to that company.
+  if (_coOpenAfter) {
+    const i = data.findIndex(c => c.id === _coOpenAfter);
+    _coOpenAfter = '';
+    if (i >= 0) showCompanyContacts(i);
+  }
+}
+
+let _coOpenAfter = '';
+function openCompany(id) {
+  if (!id) return;
+  _coOpenAfter = id;
+  showTab('companies');            // loads Companies, then opens this one
+}
+function companyLink(id, label) {
+  if (!id) return label;
+  return '<a class="rowmain" href="#companies" onclick="event.stopPropagation();openCompany(' + jsq(id) + ');return false">' + label + '</a>';
 }
 
 // ── Picking companies: filters, a checkbox per row, and what to do with them ──
 
 let _coSel = new Set();          // ids of the selected companies, kept across pages and refreshes
-let _coFilter = {status: '', fitMin: '', fitMax: '', industry: '', people: '', q: ''};
+let _coFilter = {status: '', fitMin: '', fitMax: '', industry: '', people: '', q: '', list: ''};
 let _coLast = -1;                // last row clicked, for shift-click ranges
 let _coSkipArmed = false;
 let _coWait = true;
+
+// ── Your agent's shortlist: companies it picked out for a query, shown first ──
+let _coShort = {query: '', order: new Map(), why: new Map()};
+function coSetShortlist(d) {
+  const items = (d && !d.error && Array.isArray(d.items)) ? d.items : [];
+  _coShort = {query: (d && d.query) || '', by: (d && d.by) || '', name: (d && d.name) || '', rule: (d && d.rule) || '',
+              due: !!(d && d.due),
+              order: new Map(items.map((x, n) => [x.id, n])),
+              why: new Map(items.map(x => [x.id, x.why || '']))};
+}
+function coInShort(c) { return !_coListView && _coShort.order.has(c.id); }
+
+// ── Saved lists: one chosen in the List menu shows only its companies, newest added first ──
+let _coLists = [];
+let _coListView = null;
+let _coListArmed = '';            // 'delete' or 'rename' while that is being confirmed
+async function coLoadList(id) {
+  const d = id ? await api('/api/lists/' + encodeURIComponent(id)) : null;
+  if (!d || d.error) { _coListView = null; _coFilter.list = ''; return; }
+  _coListView = {id: d.id, name: d.name, query: d.query || '', by: d.created_by || '', updated: d.updated_at,
+                 auto: !!Number(d.auto || 0), rule: d.rule || '',
+                 order: new Map(d.items.map((x, n) => [x.id, n])), why: new Map(d.items.map(x => [x.id, x.why || '']))};
+}
+// The List menu: a button, and a panel with smart lists and saved lists apart.
+let _coListMenuOpen = false;
+function coListMenuHtml() {
+  const cur = _coLists.find(l => l.id === _coFilter.list);
+  const row = l => '<button type="button" role="menuitemradio" aria-checked="' + (l.id === _coFilter.list) + '" class="co-list-item' +
+    (l.id === _coFilter.list ? ' on' : '') + '" onclick="coPickList(' + jsq(l.id) + ')">' +
+    (Number(l.auto) ? icon('sparkle', 'co-ic-auto') : icon('flag')) + '<span class="co-list-label">' + escHtml(l.name) + '</span>' +
+    '<span class="co-list-n">' + (l.count || 0) + '</span></button>';
+  const dyn = _coLists.filter(l => Number(l.auto)), saved = _coLists.filter(l => !Number(l.auto));
+  return '<button type="button" class="co-list-btn' + (cur ? ' on' : '') + '" aria-haspopup="menu" aria-expanded="' + _coListMenuOpen + '" ' +
+      'onclick="coListMenu(!_coListMenuOpen)">' + (cur ? (Number(cur.auto) ? icon('sparkle', 'co-ic-auto') : icon('flag')) : '') +
+      '<span class="co-list-label">' + (cur ? escHtml(cur.name) : 'All companies') + '</span>' + icon('chevron', 'co-list-chev') + '</button>' +
+    '<div class="co-list-menu" role="menu"' + (_coListMenuOpen ? '' : ' hidden') + '>' +
+      '<button type="button" role="menuitemradio" aria-checked="' + !cur + '" class="co-list-item' + (cur ? '' : ' on') + '" ' +
+        'onclick="coPickList(\'\')"><span class="co-list-label">All companies</span></button>' +
+      (dyn.length ? '<div class="co-list-group">Smart lists <span>add new companies by themselves</span></div>' + dyn.map(row).join('') : '') +
+      (saved.length ? '<div class="co-list-group">Saved lists <span>stay as you saved them</span></div>' + saved.map(row).join('') : '') +
+    '</div>';
+}
+// Opens and closes in place (no redraw), so the click that opened it isn't
+// then taken for a click outside it.
+function coListMenu(open) {
+  _coListMenuOpen = open;
+  const lp = document.getElementById('co-list');
+  if (!lp) return;
+  const btn = lp.querySelector('.co-list-btn'), menu = lp.querySelector('.co-list-menu');
+  if (btn) btn.setAttribute('aria-expanded', String(open));
+  if (menu) menu.hidden = !open;
+}
+document.addEventListener('click', e => {
+  if (_coListMenuOpen && !e.composedPath().some(n => n.id === 'co-list')) coListMenu(false);
+});
+document.addEventListener('keydown', e => {
+  if (_coListMenuOpen && e.key === 'Escape') coListMenu(false);
+});
+async function coPickList(id) {
+  _coListMenuOpen = false;
+  _coFilter.list = id;
+  _coListArmed = '';
+  await coLoadList(id);
+  renderCompanyTools();
+  renderCompaniesPage(0);
+}
+function coInList(c) { return !!_coListView && _coListView.order.has(c.id); }
+function coWhy(c) {
+  if (_coListView) return _coListView.why.get(c.id) || '';
+  return coInShort(c) ? (_coShort.why.get(c.id) || '') : '';
+}
+function coListHead(shownN, cols) {
+  const v = _coListView;
+  let acts;
+  if (_coListArmed === 'delete') {
+    acts = '<span class="muted">Delete this list? The companies stay.</span>' +
+      '<button type="button" class="btn btn-danger btn-sm" onclick="coListDelete()">Yes, delete</button>' +
+      '<button type="button" class="btn btn-ghost btn-sm" onclick="_coListArmed=\'\';renderCompaniesPage(_companiesPage)">Cancel</button>';
+  } else if (_coListArmed === 'rename') {
+    acts = '<input class="form-input co-list-name" id="co-list-name" maxlength="60" value="' + escHtml(v.name) + '" aria-label="List name" ' +
+      'onkeydown="if(event.key===\'Enter\')coListRename()">' +
+      '<button type="button" class="btn btn-primary btn-sm" onclick="coListRename()">Save</button>' +
+      '<button type="button" class="btn btn-ghost btn-sm" onclick="_coListArmed=\'\';renderCompaniesPage(_companiesPage)">Cancel</button>';
+  } else {
+    acts = (v.rule ? '<button type="button" class="btn btn-secondary btn-sm" onclick="coListAuto(' + !v.auto + ')">' +
+        (v.auto ? 'Stop updating' : 'Keep it up to date') + '</button>' : '') +
+      '<button type="button" class="btn btn-secondary btn-sm" onclick="_coListArmed=\'rename\';renderCompaniesPage(_companiesPage)">Rename</button>' +
+      '<button type="button" class="btn btn-danger btn-sm" onclick="_coListArmed=\'delete\';renderCompaniesPage(_companiesPage)">Delete</button>';
+  }
+  return '<tr class="co-short-head"><td colspan="' + cols + '"><div class="co-short-bar">' + icon(v.auto ? 'sparkle' : 'flag') +
+    '<span><b>' + escHtml(v.name) + '</b> · ' + plural(shownN, 'company', 'companies') + ', newest added first' +
+    (v.auto ? '<span class="tag good co-auto">Updates itself</span>' : v.rule ? '<span class="tag">Not updating</span>' : '') +
+    (v.rule ? '<span class="cell-sub">Adds companies that match: ' + escHtml(v.rule) + '</span>'
+            : v.query ? ' <span class="muted">· you asked: “' + escHtml(v.query) + '”</span>' : '') + '</span>' +
+    '<span class="co-short-acts">' + acts + '</span></div></td></tr>';
+}
+async function coListDelete() {
+  const id = _coListView && _coListView.id;
+  if (!id) return;
+  const data = await api('/api/lists/' + encodeURIComponent(id) + '/delete', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+  _coListArmed = '';
+  if (!data || !data.success) { showToast((data && data.message) || 'Couldn\'t delete it.', 'error'); return; }
+  showToast(data.message, 'success');
+  _coFilter.list = ''; _coListView = null;
+  loadCompanies();
+}
+async function coListRename() {
+  const input = document.getElementById('co-list-name');
+  const id = _coListView && _coListView.id;
+  if (!input || !id) return;
+  const data = await api('/api/lists/' + encodeURIComponent(id) + '/rename', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name: input.value})});
+  if (!data || !data.success) { showToast((data && data.message) || 'Couldn\'t rename it.', 'error'); return; }
+  _coListArmed = '';
+  loadCompanies();
+}
+async function coListAuto(on) {
+  const id = _coListView && _coListView.id;
+  if (!id) return;
+  const data = await api('/api/lists/' + encodeURIComponent(id) + '/auto', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({on})});
+  if (!data || !data.success) { showToast(failMsg(data, 'Couldn\'t change that.'), 'error'); return; }
+  showToast(data.message, 'success');
+  loadCompanies();
+}
+
+// ── Make smart list: only you, from your agent's result ──
+function coCategoryOpen() {
+  const n = _coShort.order.size;
+  inboxDialog(inboxDialogHead('Make a smart list', plural(n, 'company', 'companies')) +
+    '<div class="modal-body"><form class="dlg-form" onsubmit="coCategoryMake();return false" novalidate>' +
+      '<p class="dlg-text">Sellbird adds new companies to this list by itself when they match.</p>' +
+      '<label class="form-group"><span class="form-label">Name</span>' +
+        '<input class="form-input" id="cat-name" maxlength="60" value="' + escHtml(_coShort.name || _coShort.query) + '"></label>' +
+      '<label class="form-group"><span class="form-label">Which companies belong ' +
+          '<span class="muted">(each new company is checked against this)</span></span>' +
+        '<input class="form-input" id="cat-rule" maxlength="300" value="' + escHtml(_coShort.rule || _coShort.query) + '"></label>' +
+      '<p class="dlg-text muted">It never picks or emails anyone. Each check uses a little of your AI limit. ' +
+        'You can stop or delete it any time.</p>' +
+      '<div class="form-actions dlg-actions"><button type="submit" class="btn btn-primary btn-sm" id="cat-go">Make smart list</button>' +
+        '<button type="button" class="btn btn-ghost btn-sm" onclick="closeInboxDialog()">Cancel</button></div>' +
+    '</form></div>');
+  const input = document.getElementById('cat-name');
+  if (input) { input.focus(); input.select(); }
+}
+async function coCategoryMake() {
+  const input = document.getElementById('cat-name'), rule = document.getElementById('cat-rule'), btn = document.getElementById('cat-go');
+  if (btn) btn.disabled = true;
+  const data = await api('/api/companies/shortlist/category', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name: input ? input.value : '', rule: rule ? rule.value : ''})});
+  if (btn) btn.disabled = false;
+  if (!data || !data.success) { showToast(failMsg(data, 'Couldn\'t make it.'), 'error'); return; }
+  closeInboxDialog();
+  showToast(data.message, 'success');
+  _coFilter.list = data.id;
+  loadCompanies();
+}
+
+// The quick result becomes a saved list.
+let _coKeepArmed = false;
+async function coKeepShortlist() {
+  const input = document.getElementById('co-keep-name');
+  const data = await api('/api/companies/shortlist/keep', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name: input ? input.value : ''})});
+  if (!data || !data.success) { showToast((data && data.message) || 'Couldn\'t keep it.', 'error'); return; }
+  _coKeepArmed = false;
+  showToast(data.message, 'success');
+  _coFilter.list = data.id;
+  loadCompanies();
+}
+function coToggleShort(on) {
+  for (const c of coFiltered()) if (coInShort(c)) on ? _coSel.add(c.id) : _coSel.delete(c.id);
+  renderCompaniesPage(_companiesPage);
+}
+async function coClearShortlist() {
+  const data = await api('/api/companies/shortlist', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({clear: true})});
+  if (!data || !data.success) { showToast('Couldn\'t clear it. Is the dashboard still running?', 'error'); return; }
+  coSetShortlist(null);
+  renderCompaniesPage(0);
+}
+function coShortHead(shownN) {
+  return '<div class="co-short-bar">' + icon('sparkle') +
+    '<span><b>From your agent' + (_coShort.query ? ': “' + escHtml(_coShort.query) + '”' : '') + '</b> · ' +
+    plural(shownN, 'company', 'companies') + ', in its order</span>' +
+    '<span class="co-short-acts">' +
+    (_coKeepArmed
+      ? '<input class="form-input co-list-name" id="co-keep-name" maxlength="60" placeholder="List name" value="' + escHtml(_coShort.query) + '" ' +
+          'aria-label="Name for the list" onkeydown="if(event.key===\'Enter\')coKeepShortlist()">' +
+        '<button type="button" class="btn btn-primary btn-sm" onclick="coKeepShortlist()">Keep</button>' +
+        '<button type="button" class="btn btn-ghost btn-sm" onclick="_coKeepArmed=false;renderCompaniesPage(_companiesPage)">Cancel</button>'
+      : '<button type="button" class="btn btn-secondary btn-sm" onclick="coCategoryOpen()" ' +
+          'title="Keep these as a list that new companies join when they match">' + icon('sparkle') + ' Make smart list</button>' +
+        '<button type="button" class="btn btn-secondary btn-sm" onclick="_coKeepArmed=true;renderCompaniesPage(_companiesPage)" ' +
+          'title="Save it as a list you can open again from the List menu">Keep this list</button>' +
+        '<button type="button" class="btn btn-secondary btn-sm" onclick="coClearShortlist()" title="Take it away; the companies stay">Clear</button>') +
+    '</span></div>';
+}
+
 
 function coFiltered() {
   const f = _coFilter, q = f.q.trim().toLowerCase();
   const lo = f.fitMin === '' ? -1 : Number(f.fitMin), hi = f.fitMax === '' ? 101 : Number(f.fitMax);
   return (_companies || []).filter(c => {
+    if (_coListView && !_coListView.order.has(c.id)) return false;
     if (f.status && (c.register_status || '') !== f.status) return false;
     if (f.industry && (c.industry || '') !== f.industry) return false;
     const fit = typeof c.fit === 'number' ? c.fit : 0;
@@ -3861,7 +4156,14 @@ function coFiltered() {
     if (f.people === 'no' && c.contact_count > 0) return false;
     if (q && !((c.name || '') + ' ' + (c.domain || '') + ' ' + (c.location || '')).toLowerCase().includes(q)) return false;
     return true;
-  }).sort((a, b) => (a.pick_status === 'skipped') - (b.pick_status === 'skipped'));   // skipped last, order kept
+  }).sort((a, b) => {
+    // A saved list: newest added first. Otherwise your agent's quick result
+    // first, in its order; then the rest, skipped last.
+    if (_coListView) return _coListView.order.get(a.id) - _coListView.order.get(b.id);
+    const sa = coInShort(a), sb = coInShort(b);
+    if (sa || sb) return sa && sb ? _coShort.order.get(a.id) - _coShort.order.get(b.id) : sa ? -1 : 1;
+    return (a.pick_status === 'skipped') - (b.pick_status === 'skipped');
+  });
 }
 
 // LinkedIn: the company's page, as its own homepage links it.
@@ -3901,6 +4203,7 @@ function renderCompanyTools() {
         '<label class="search co-search">' + icon('discover') +
           '<input class="form-input" id="co-q" type="search" placeholder="Search name, website, place" aria-label="Search companies" ' +
           'oninput="_coFilter.q=this.value;coRefilter()"></label>' +
+        '<div class="co-list-wrap" id="co-list" hidden></div>' +
         '<button type="button" class="icon-btn co-filter-btn" id="co-filter-btn" aria-label="Filters" aria-expanded="false" ' +
           'aria-controls="co-filters" title="Filters" onclick="coToggleFilters()">' + icon('filter') +
           '<span class="co-filter-n" id="co-filter-n" hidden></span></button>' +
@@ -3920,8 +4223,7 @@ function renderCompanyTools() {
             '<option value="">With or without people</option><option value="yes">Has people</option><option value="no">No people yet</option></select></label>' +
         '</div>' +
         '<div class="co-filter-foot">' +
-          '<label class="check-line" title="New companies from a search wait here until you pick them">' +
-            '<input type="checkbox" id="co-wait" onchange="setPickWait(this.checked)"> New companies wait for me to pick them</label>' +
+          '<span></span>' +
           '<button type="button" class="btn btn-ghost btn-sm" id="co-clear" onclick="coClearFilters()">Clear filters</button>' +
         '</div>' +
       '</div><div id="co-actions"></div>';
@@ -3933,7 +4235,8 @@ function renderCompanyTools() {
   }
   document.getElementById('co-status').innerHTML = opts(count('register_status'), _coFilter.status, 'Any status');
   document.getElementById('co-industry').innerHTML = opts(count('industry'), _coFilter.industry, 'Any industry');
-  document.getElementById('co-wait').checked = _coWait;
+  const lp = document.getElementById('co-list');
+  if (lp) { lp.hidden = !_coLists.length; lp.innerHTML = coListMenuHtml(); }
   coFilterBadge();
   renderCoActions();
 }
@@ -3967,7 +4270,7 @@ function coRefilter() {
 }
 
 function coClearFilters() {
-  _coFilter = {status: '', fitMin: '', fitMax: '', industry: '', people: '', q: ''};
+  _coFilter = {status: '', fitMin: '', fitMax: '', industry: '', people: '', q: '', list: _coFilter.list};
   const box = document.getElementById('companies-tools');
   if (box) box.innerHTML = '';
   renderCompanyTools();
@@ -4017,8 +4320,9 @@ async function setPickWait(on) {
     body: JSON.stringify({wait: on})});
   if (!data || !data.success) { showToast('Couldn\'t save that. Is the dashboard still running?', 'error'); return; }
   _coWait = on;
-  showToast(on ? 'New companies from a search will wait here for you to pick them.'
+  showToast(on ? 'New companies from a search will wait for you to pick them.'
                : 'New companies will be worked on as soon as they are found.', 'success');
+  if (document.getElementById('limits-body')) loadLimits();
 }
 
 function coToggle(id, i, ev) {
@@ -4035,33 +4339,40 @@ function coToggle(id, i, ev) {
   renderCompaniesPage(_companiesPage);
 }
 
+// The main table's rows: everything but your agent's quick result, which has its own card.
+function coRest() { return coFiltered().filter(c => !coInShort(c)); }
+
 function coTogglePage(on) {
-  const rows = coFiltered();
+  const rows = coRest();
   const start = _companiesPage * COMPANIES_PER_PAGE;
   for (const c of rows.slice(start, start + COMPANIES_PER_PAGE)) on ? _coSel.add(c.id) : _coSel.delete(c.id);
   _coSkipArmed = false;
   renderCompaniesPage(_companiesPage);
 }
 
-function coSelectAllMatching() { for (const c of coFiltered()) _coSel.add(c.id); renderCompaniesPage(_companiesPage); }
+function coSelectAllMatching() { for (const c of coRest()) _coSel.add(c.id); renderCompaniesPage(_companiesPage); }
 function coSelectNone() { _coSel.clear(); _coSkipArmed = false; renderCompaniesPage(_companiesPage); }
 
 function renderCompaniesPage(page) {
   const el = document.getElementById('companies-list');
   const data = coFiltered();
-  const pages = Math.max(1, Math.ceil(data.length / COMPANIES_PER_PAGE));
+  // Your agent's quick result is a card of its own, above the rest; the
+  // pages, the "select all on this page" box and the dividers are the rest's.
+  const short = data.filter(coInShort), rest = short.length ? data.filter(c => !coInShort(c)) : data;
+  const at = new Map(data.map((c, k) => [c.id, k]));
+  const pages = Math.max(1, Math.ceil(rest.length / COMPANIES_PER_PAGE));
   _companiesPage = Math.min(Math.max(0, page), pages - 1);
   const start = _companiesPage * COMPANIES_PER_PAGE;
-  const shown = data.slice(start, start + COMPANIES_PER_PAGE);
+  const shown = rest.slice(start, start + COMPANIES_PER_PAGE);
   const onPage = shown.filter(c => _coSel.has(c.id)).length;
   const allPage = shown.length > 0 && onPage === shown.length;
-  const allMatching = data.length > 0 && data.every(c => _coSel.has(c.id));
+  const allMatching = rest.length > 0 && rest.every(c => _coSel.has(c.id));
   let banner = '';
-  if (allPage && data.length > shown.length && !allMatching) {
+  if (allPage && rest.length > shown.length && !allMatching) {
     banner = '<div class="co-banner">All ' + shown.length + ' on this page are selected. ' +
-      '<button type="button" class="link-btn" onclick="coSelectAllMatching()">Select all ' + data.length + ' that match</button></div>';
-  } else if (allMatching && data.length > shown.length) {
-    banner = '<div class="co-banner">All ' + data.length + ' that match are selected. ' +
+      '<button type="button" class="link-btn" onclick="coSelectAllMatching()">Select all ' + rest.length + ' that match</button></div>';
+  } else if (allMatching && rest.length > shown.length) {
+    banner = '<div class="co-banner">All ' + rest.length + ' that match are selected. ' +
       '<button type="button" class="link-btn" onclick="coSelectNone()">Clear selection</button></div>';
   }
   if (!data.length) {
@@ -4070,40 +4381,51 @@ function renderCompaniesPage(page) {
     renderCoActions();
     return;
   }
-  let html = banner + '<div class="table-card"><table class="nowrap co-table"><thead><tr>' +
-    '<th class="co-check row-hit" onclick="if(event.target.tagName!==\'INPUT\')coTogglePage(' + !allPage + ')">' +
-      '<input type="checkbox" id="co-all" aria-label="Select all on this page"' + (allPage ? ' checked' : '') +
-      ' onchange="coTogglePage(this.checked)"></th><th>Company</th>' +
+  const cols = '<th>Company</th>' +
     '<th title="Company fit, 0-100: sector, decision maker, reachability, buying signal. Hover a score for why.">Fit</th>' +
     '<th title="Hover a status for why the company was or wasn\'t contacted">Status</th>' +
     '<th>Industry</th><th>Location</th><th class="num">Contacts</th><th>Added</th></tr></thead><tbody>';
-  const skippedTotal = data.filter(c => c.pick_status === 'skipped').length;
+  let html = '';
+  const shortOn = short.filter(c => _coSel.has(c.id)).length, shortAll = short.length > 0 && shortOn === short.length;
+  if (short.length) {
+    // The bar sits outside the part that scrolls sideways, so it always spans the card.
+    // Past its time, the result asks once what to do with it, over the list,
+    // rather than going away by itself.
+    const ask = _coShort.due && !_coKeepArmed;
+    html += '<div class="co-short-card' + (ask ? ' co-short-due' : '') + '">' + coShortHead(short.length) +
+      (ask ? '<div class="co-due" role="alertdialog" aria-labelledby="co-due-t">' +
+        '<div class="co-due-box"><b id="co-due-t">Keep this list?</b>' +
+        '<p>It has been here 3 days. Keep it, make it a smart list, or clear it.</p>' +
+        '<div class="co-due-acts">' +
+          '<button type="button" class="btn btn-primary btn-sm" onclick="_coKeepArmed=true;renderCompaniesPage(_companiesPage)">Keep this list</button>' +
+          '<button type="button" class="btn btn-secondary btn-sm" onclick="coCategoryOpen()">' + icon('sparkle') + ' Make smart list</button>' +
+          '<button type="button" class="btn btn-ghost btn-sm" onclick="coClearShortlist()">Clear it</button>' +
+        '</div></div></div>' : '') +
+      '<div class="co-short-scroll"' + (ask ? ' inert' : '') + '>' +
+      '<table class="nowrap co-table"><thead><tr><th class="co-check row-hit" onclick="if(event.target.tagName!==\'INPUT\')coToggleShort(' + !shortAll + ')">' +
+        '<input type="checkbox" id="co-all-short" aria-label="Select all from your agent"' + (shortAll ? ' checked' : '') +
+        ' onchange="coToggleShort(this.checked)"></th>' + cols +
+      short.map(c => coRow(c, at.get(c.id))).join('') + '</tbody></table></div></div>';
+    if (!rest.length) {
+      el.innerHTML = html;
+      const box = document.getElementById('co-all-short');
+      if (box) box.indeterminate = shortOn > 0 && !shortAll;
+      renderCoActions();
+      return;
+    }
+    html += '<h3 class="co-rest-head">Everything else <span class="muted">' + rest.length + '</span></h3>';
+  }
+  html += banner + '<div class="table-card"><table class="nowrap co-table"><thead><tr>' +
+    '<th class="co-check row-hit" onclick="if(event.target.tagName!==\'INPUT\')coTogglePage(' + !allPage + ')">' +
+      '<input type="checkbox" id="co-all" aria-label="Select all on this page"' + (allPage ? ' checked' : '') +
+      ' onchange="coTogglePage(this.checked)"></th>' + cols;
+  const skippedTotal = rest.filter(c => c.pick_status === 'skipped').length;
   shown.forEach((c, j) => {
-    if (c.pick_status === 'skipped' && (j === 0 ? start === 0 || data[start - 1].pick_status !== 'skipped' : shown[j - 1].pick_status !== 'skipped'))
+    const prev = j === 0 ? (start === 0 ? null : rest[start - 1]) : shown[j - 1];
+    if (_coListView && j === 0) html += coListHead(rest.length, 8);
+    if (!_coListView && c.pick_status === 'skipped' && (!prev || prev.pick_status !== 'skipped'))
       html += skippedDivider(skippedTotal, 8);
-    const i = _companies.indexOf(c);
-    const k = start + j;
-    const sel = _coSel.has(c.id);
-    const website = c.website || (c.domain ? 'https://' + c.domain : '');
-    const domain = safeHref(website)
-      ? '<a href="' + safeHref(website) + '" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">' +
-        escHtml(c.domain || website.replace(/^https?:\/\//i, '')) + '</a>'
-      : escHtml(c.domain);
-    const st = c.register_status || '';
-    const tone = st === 'Waiting for you' ? ' co-st-wait' : st === 'Skipped' ? ' co-st-skip' : '';
-    html += '<tr class="rowlink' + (sel ? ' selected' : '') + (c.pick_status === 'skipped' ? ' co-skipped' : '') + '">' +
-      '<td class="co-check row-hit" onclick="coToggle(' + jsq(c.id) + ',' + k + ',event)"><input type="checkbox" aria-label="Select ' +
-        escHtml(c.name || c.domain || 'company') + '"' + (sel ? ' checked' : '') + '></td>' +
-      '<td><div class="cell-stack"><span class="cell-main"><a class="rowmain" href="#companies" onclick="showCompanyContacts(' + i +
-        ');return false">' + escHtml(c.name || c.domain || 'Unnamed') + '</a></span>' +
-        '<span class="cell-sub">' + domain + '</span>' + coLinkedIn(c) + '</div></td>' +
-      '<td title="' + escHtml((c.fit_reasons || []).join(' · ')) + '">' +
-        (typeof c.fit === 'number' ? meterHtml(c.fit) : '') + '</td>' +
-      '<td class="' + tone.trim() + '" title="' + escHtml(c.register_why || '') + '">' + escHtml(st) + '</td>' +
-      '<td>' + (c.industry ? '<span class="tag">' + escHtml(c.industry) + '</span>' : '') + '</td>' +
-      '<td>' + escHtml(c.location) + '</td>' +
-      '<td class="num">' + (c.contact_count || 0) + '</td>' +
-      '<td class="muted">' + relTime(c.created_at) + '</td></tr>';
+    html += coRow(c, at.get(c.id));
   });
   const pager = pages > 1
     ? ' &nbsp; <button class="btn btn-ghost btn-sm" ' + (_companiesPage === 0 ? 'disabled ' : '') +
@@ -4114,12 +4436,42 @@ function renderCompaniesPage(page) {
     : '';
   const total = (_companies || []).length;
   el.innerHTML = html + '</tbody></table></div>' +
-    '<div class="table-foot">' + (start + 1) + '–' + Math.min(start + COMPANIES_PER_PAGE, data.length) +
-    ' of ' + data.length + (data.length < total ? ' matching (' + total + ' in all)' : ' compan' + (data.length === 1 ? 'y' : 'ies')) + pager + '</div>';
+    '<div class="table-foot">' + (start + 1) + '–' + Math.min(start + COMPANIES_PER_PAGE, rest.length) +
+    ' of ' + rest.length + (data.length < total ? ' matching (' + total + ' in all)' : ' compan' + (rest.length === 1 ? 'y' : 'ies')) + pager + '</div>';
   const all = document.getElementById('co-all');
   if (all) all.indeterminate = onPage > 0 && !allPage;
+  const allShort = document.getElementById('co-all-short');
+  if (allShort) allShort.indeterminate = shortOn > 0 && !shortAll;
   renderCoActions();
 }
+
+// One company row; ``k`` is its place in coFiltered() (for shift-click ranges).
+function coRow(c, k) {
+  const i = _companies.indexOf(c);
+  const sel = _coSel.has(c.id);
+  const website = c.website || (c.domain ? 'https://' + c.domain : '');
+  const domain = safeHref(website)
+    ? '<a href="' + safeHref(website) + '" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">' +
+      escHtml(c.domain || website.replace(/^https?:\/\//i, '')) + '</a>'
+    : escHtml(c.domain);
+  const st = c.register_status || '';
+  const tone = st === 'Waiting for you' ? ' co-st-wait' : st === 'Skipped' ? ' co-st-skip' : '';
+  return '<tr class="rowlink' + (sel ? ' selected' : '') + (c.pick_status === 'skipped' ? ' co-skipped' : '') + (coInList(c) ? ' co-short' : '') + '">' +
+    '<td class="co-check row-hit" onclick="coToggle(' + jsq(c.id) + ',' + k + ',event)"><input type="checkbox" aria-label="Select ' +
+      escHtml(c.name || c.domain || 'company') + '"' + (sel ? ' checked' : '') + '></td>' +
+    '<td><div class="cell-stack"><span class="cell-main"><a class="rowmain" href="#companies" onclick="showCompanyContacts(' + i +
+      ');return false">' + escHtml(c.name || c.domain || 'Unnamed') + '</a></span>' +
+      '<span class="cell-sub">' + domain + '</span>' + coLinkedIn(c) +
+      (coWhy(c) ? '<span class="cell-sub co-why">' + escHtml(coWhy(c)) + '</span>' : '') + '</div></td>' +
+    '<td title="' + escHtml((c.fit_reasons || []).join(' · ')) + '">' +
+      (typeof c.fit === 'number' ? meterHtml(c.fit) : '') + '</td>' +
+    '<td class="' + tone.trim() + '" title="' + escHtml(c.register_why || '') + '">' + escHtml(st) + '</td>' +
+    '<td>' + (c.industry ? '<span class="tag">' + escHtml(c.industry) + '</span>' : '') + '</td>' +
+    '<td>' + escHtml(c.location) + '</td>' +
+    '<td class="num">' + (c.contact_count || 0) + '</td>' +
+    '<td class="muted">' + relTime(c.created_at) + '</td></tr>';
+}
+
 
 // Where a company is, and changing it by hand: it sets its people's time zones.
 function coLocView(c) {
@@ -6944,14 +7296,32 @@ async function removeNeverEmail(id) {
 async function loadLimits() {
   const el = document.getElementById('limits-body');
   if (!el) return;
-  const [d, so, ap, mine, chat] = await Promise.all([api('/api/limits'), api('/api/standing-orders'),
-    api('/api/approver'), approverThisBrowser(), api('/api/chat-approvals')]);
+  const [d, so, ap, mine, chat, pick] = await Promise.all([api('/api/limits'), api('/api/standing-orders'),
+    api('/api/approver'), approverThisBrowser(), api('/api/chat-approvals'), api('/api/companies/pick-setting')]);
   if (!d) { el.innerHTML = offlineState(); return; }
   if (d.error) { el.innerHTML = emptyState(icon('alert'), 'Couldn\'t read the limits', escHtml(d.error)); return; }
   // The same grid (and gap) as the cards limitsHtml lays out below.
   _limits = d;
-  el.innerHTML = '<div class="secs one secs-stack">' + chatApprovalHtml(chat) + approverHtml(ap, mine) +
+  el.innerHTML = '<div class="secs one secs-stack">' + pickWaitHtml(pick) + chatApprovalHtml(chat) + approverHtml(ap, mine) +
     (so && !so.error ? ordersHtml(so) : '') + '</div>' + limitsHtml(d);
+}
+
+// ── New companies wait for you (state.companies_wait_for_pick) ──
+// Whether Sellbird starts on companies a search finds, or waits for you to pick them.
+
+function pickWaitHtml(p) {
+  if (!p || p.error) return '';
+  const on = !!p.wait;
+  return '<section class="sec span"><h2>New companies</h2><div class="w">' +
+    '<div class="row"><div class="grow"><p class="t">' + (on ? 'New companies wait for you to pick them' : 'Sellbird starts on new companies straight away') +
+    '</p><p class="s">' + (on
+      ? 'Companies a search finds wait on People → Companies as Waiting for you. Sellbird doesn\'t read their site, look for people or write to them until you press Work on these.' +
+        (p.waiting ? ' ' + plural(p.waiting, 'company is', 'companies are') + ' waiting now.' : '')
+      : 'Companies a search finds are worked on at once: Sellbird reads their site, looks for people and writes first emails (which still wait for your approval). Turn this on to choose which ones first.') +
+    '</p></div>' +
+    (on ? '<span class="tag good">On</span> <button class="btn btn-secondary btn-sm" onclick="setPickWait(false)">Turn off</button>'
+        : '<button class="btn btn-primary btn-sm" onclick="setPickWait(true)">Turn on</button>') +
+    '</div></div></section>';
 }
 
 // ── Approve in the chat (sellbird/chat_approvals.py) ──
@@ -8234,7 +8604,9 @@ setInterval(async () => {
 setInterval(() => {
   if (document.hidden || _locked) return;
   switch (currentTab) {
-    case 'today': loadToday(); loadTrend(); loadSetupStatus(); loadTodayActivity(); break;
+    case 'today': loadToday(); loadTrend(); loadSetupStatus(); loadTodayActivity(); loadWritingProgress('today-progress'); break;
+    // Only the progress card: it sits apart from the drafts, so it moves without losing your place.
+    case 'outbox': loadWritingProgress('outbox-progress'); break;
     case 'calendar': loadCalendar(); break;
     case 'numbers': loadNumbers(); break;
     case 'companies': if (!companyDrill) loadCompanies(); break;

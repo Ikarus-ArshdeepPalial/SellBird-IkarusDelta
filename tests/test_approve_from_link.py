@@ -409,3 +409,42 @@ def test_a_test_send_from_the_link_goes_where_you_say_and_approves_nothing(clien
         assert got["success"] and sent[0][0] == "other@example.net" and sent[0][1] == "[Test] edited"
         assert "test_to" in http.get(f"/api/approve/{ref}", headers=jar).json()
     assert _item(client, item_id)["status"] == "pending_review"
+
+
+# ── What the link was made for comes first ──
+
+
+def test_a_link_made_for_some_emails_marks_them_and_keeps_the_rest(client, agent, devices):  # noqa: F811
+    mine = _email(client, to="a@example.com")
+    other = _email(client, to="b@example.com")
+    jar = _remember(client)
+    url = agent.post("/api/approval-links", json={"outbox_ids": [mine, "not-waiting"]}).json()["url"]
+    ref = url.split("#ref=", 1)[1]
+    with _browser() as http:
+        view = http.get(f"/api/approve/{ref}", headers=jar).json()
+    assert view["focused"] is True
+    assert {e["id"]: e["focus"] for e in view["emails"]} == {mine: True, other: False}
+
+
+def test_a_link_for_everything_has_no_focus(client, agent, devices):  # noqa: F811
+    _email(client)
+    jar = _remember(client)
+    with _browser() as http:
+        view = http.get(f"/api/approve/{_ref(agent)}", headers=jar).json()
+    assert view["focused"] is False and not any(e["focus"] for e in view["emails"])
+
+
+def test_the_search_an_agent_asked_for_is_the_focus(client):  # noqa: F811
+    state = StateManager(str(client.db_path))
+    run(state.init_db())
+    run(state.add_outbox_item(prospect_id="", to_email="a@example.com", subject="Hi", body="Hi there",
+                              send_at=datetime.now(timezone.utc).isoformat()))
+    from sellbird import standing_orders as so
+    from types import SimpleNamespace
+    entry = run(so.add_request(state, SimpleNamespace(
+        action="request", reason="over budget", max_spend=1.0, max_new=10,
+        plan=SimpleNamespace(provider="serper", cities=[], preset="", queries=["x"], estimate=0.3, skipped=[])), "agent"))
+    link = run(approvals.create_link(state, "agent", focus_requests=[entry["id"]]))
+    view = run(approvals.link_view(state, link))
+    assert view["focused"] and [s["focus"] for s in view["searches"]] == [True]
+    assert [e["focus"] for e in view["emails"]] == [False]

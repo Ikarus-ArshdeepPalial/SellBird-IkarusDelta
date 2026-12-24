@@ -164,8 +164,11 @@ class Scout:
         self._own_domains: dict[str, bool] = {}
         self._challenged: set[str] = set()
 
-    async def run(self):
-        """Main prospecting flow: find leads matching ICP."""
+    async def run(self, known_only: bool = False):
+        """Main prospecting flow: find leads matching ICP. ``known_only`` looks
+        only at companies already on file (Apollo, Hunter, their own sites) and
+        runs no web searches: for companies you picked while prospecting is
+        paused for addresses it couldn't check."""
         logger.info("Scout: Starting prospecting cycle...")
 
         self.skills = self.brain.load_skills_for_agent("scout")
@@ -194,18 +197,22 @@ class Scout:
         # the mercy of Serper/Bing flakiness — cheapest, most reliable win
         # available before spending any queries.
         strategies.append(("known_companies", self._prospect_via_known_companies))
-        if self.config.channels.linkedin.enabled and self.env.linkedin_email:
+        if known_only:
+            pass
+        elif self.config.channels.linkedin.enabled and self.env.linkedin_email:
             strategies.append(("linkedin", self._prospect_via_linkedin))
         # Job boards first: hiring is the strongest intent signal, and the
         # strategy self-skips when python-jobspy isn't installed.
-        strategies.append(("hiring_boards", self._prospect_via_hiring_boards))
+        if not known_only:
+            strategies.append(("hiring_boards", self._prospect_via_hiring_boards))
         # Web search for LinkedIn profiles yields names without a company or
         # email, which Sellbird can't verify; it rides the same switch as the
         # LinkedIn channel (and its login) so it is off unless LinkedIn
         # prospecting is wanted, and doesn't spend the cycle's query budget.
-        if self.config.channels.linkedin.enabled and self.env.linkedin_email:
+        if not known_only and self.config.channels.linkedin.enabled and self.env.linkedin_email:
             strategies.append(("profile_search", self._prospect_via_profile_search))
-        strategies.append(("company_discovery", self._prospect_via_company_discovery))
+        if not known_only:
+            strategies.append(("company_discovery", self._prospect_via_company_discovery))
 
         for name, strategy in strategies:
             try:
