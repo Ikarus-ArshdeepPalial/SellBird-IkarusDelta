@@ -2745,3 +2745,29 @@ th.cc-act, td.cc-act { white-space: nowrap; }
 
 /* Which inbox an email on a person's page left from */
 .thread-email .te-from { padding: 8px 14px 0; font-size: 13px; color: var(--fg3); }
+
+/* ── The island: what a cycle is doing, in the middle of the top bar while it works ── */
+.brandrow { position: relative; }
+.island { position: absolute; left: 50%; top: 50%; translate: -50% -50%; z-index: 40;
+  display: inline-flex; align-items: center; gap: 10px; height: 34px; max-width: min(520px, 46vw); overflow: hidden;
+  padding: 0 16px 0 12px; border: 1px solid rgba(255,255,255,.07); border-radius: 999px;
+  background: #050607; color: #f2f4f6; font: 600 13px/1 var(--sans); cursor: pointer;
+  box-shadow: 0 6px 18px rgba(0,0,0,.3); animation: isl-in 260ms cubic-bezier(.2,.8,.2,1); }
+.island[hidden] { display: none; }
+.island:hover { box-shadow: 0 0 0 1px rgba(255,255,255,.12), 0 8px 22px rgba(0,0,0,.36); }
+.island:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.island .spinner { width: 13px; height: 13px; }
+.isl-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: #6FD19B; box-shadow: 0 0 0 3px rgba(111,209,155,.18); }
+.isl-warn .isl-dot { background: #F0BE6A; box-shadow: 0 0 0 3px rgba(240,190,106,.18); }
+.isl-warn .isl-side { color: #F0BE6A; }
+.isl-main { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.isl-side { flex: none; white-space: nowrap; padding-left: 10px; border-left: 1px solid rgba(255,255,255,.16); color: #a3acb4;
+  font-weight: 500; font-variant-numeric: tabular-nums; }
+.isl-bar { position: absolute; left: 14px; right: 14px; bottom: 2px; height: 2px; border-radius: 2px; background: rgba(255,255,255,.08); overflow: hidden; }
+.isl-bar > span { display: block; height: 100%; border-radius: inherit; background: #7FB3D1; transition: width 400ms ease; }
+@keyframes isl-in { from { opacity: 0; transform: scale(.9); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .island { animation: none; } .isl-bar > span { transition: none; } }
+@container app (max-width: 900px) {
+  .island { position: static; translate: none; margin: 0 auto; max-width: 100%; }
+  .isl-side, .isl-bar { display: none; }
+}
