@@ -4749,7 +4749,7 @@ function renderPpActions() {
       : (anyActive ? '<button type="button" class="btn btn-secondary btn-sm" onclick="_ppArmed=\'skip\';renderPpActions()">Skip</button>' : '') +
         (anySkipped ? '<button type="button" class="btn btn-secondary btn-sm" onclick="ppAct(\'unskip\')">Unskip</button>' : '') +
         (unverified ? '<button type="button" class="btn btn-secondary btn-sm" onclick="_ppArmed=\'verify\';renderPpActions()">Mark as verified</button>' : '') +
-        (verified ? '<button type="button" class="btn btn-secondary btn-sm" onclick="_ppArmed=\'unverify\';renderPpActions()">Mark as unverified</button>' : '') +
+        (verified ? '<button type="button" class="btn btn-danger btn-sm" onclick="_ppArmed=\'unverify\';renderPpActions()">Mark as unverified</button>' : '') +
         '<button type="button" class="btn btn-danger btn-sm" onclick="_ppArmed=\'never\';renderPpActions()">Never email</button>' +
         '<select class="form-input stage-move" aria-label="Move the selected people to a stage" onchange="ppAct(\'stage\',this.value)">' +
           '<option value="">Move to</option>' + stages.map(k => '<option value="' + k + '">' + escHtml(stageNames()[k]) + '</option>').join('') + '</select>' +
@@ -7533,9 +7533,10 @@ function trackHtml(e) {
   const at = iso => tzTime(e, iso, true);
   // Each time, behind one click so the box stays about as tall as the email.
   const list = (key, label, evs) => '<details data-k="' + escHtml(e.id + key) + '"><summary>' + label + '</summary><ul>' + evs.map(ev =>
-    '<li>' + at(ev.at) + (ev.auto === 2 ? ' <span class="muted">with a later email in this thread, counted there</span>'
-      : ev.auto ? ' <span class="muted">mail scanner, not counted</span>' : '') + '</li>').join('') + '</ul></details>';
-  const evs = e.events || [], opens = evs.filter(x => x.kind === 'open'), n = e.open_count || 0;
+    '<li>' + at(ev.at) + '</li>').join('') + '</ul></details>';
+  // Only what counts: opens that came with a later email of the thread, and
+  // mail scanners' clicks, are left out (state.record_track_events marks them).
+  const evs = (e.events || []).filter(x => !x.auto), opens = evs.filter(x => x.kind === 'open'), n = e.open_count || 0;
   // A box like the email's own, named after it.
   const box = inner => '<div class="thread-email trk-box"><div class="te-head">' + icon('usage') + '<b>' +
     (e.kind === 'own' ? 'Your email' : e.kind === 'reply' ? 'Reply' : 'Email ' + escHtml(String(e.step))) + '</b><span>tracking</span>' + tzHead(e.id) + '</div><div class="trk-in">' + inner + '</div></div>';
@@ -7552,8 +7553,12 @@ function trackHtml(e) {
   const links = e.track_links || [];
   if (links.length) h += '<div class="trk-list"><p>Links</p>' + links.map((u, i) => {
     const mine = evs.filter(x => x.kind === 'click' && x.link === i), real = mine.filter(x => !x.auto).length;
-    return '<div class="trk-link"><span title="' + escHtml(u) + '">' + escHtml(String(u).replace(/^https?:\/\/(www\.)?/i, '').replace(/\/$/, '')) + '</span>' +
-      (real ? '<b>' + (real === 1 ? '1 click' : real + ' clicks') + '</b>' : '<span class="muted">Not clicked</span>') + '</div>' + (mine.length ? list('c' + i, 'When', mine) : '');
+    const name = '<span title="' + escHtml(u) + '">' + escHtml(String(u).replace(/^https?:\/\/(www\.)?/i, '').replace(/\/$/, '')) + '</span>';
+    const count = real ? '<b>' + (real === 1 ? '1 click' : real + ' clicks') + '</b>' : '<span class="muted">Not clicked</span>';
+    // A clicked link opens on itself to show each click; one never clicked is just a row.
+    if (!mine.length) return '<div class="trk-link">' + name + count + '</div>';
+    return '<details class="trk-link-d" data-k="' + escHtml(e.id + 'c' + i) + '"><summary class="trk-link">' + name + count + '</summary><ul>' +
+      mine.map(ev => '<li>' + at(ev.at) + '</li>').join('') + '</ul></details>';
   }).join('') + '</div>';
   return box(h);
 }
